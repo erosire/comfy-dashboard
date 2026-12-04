@@ -2,11 +2,12 @@
 
 import type { PodEntry } from './types';
 
-/** Approximate byte size of a base64 payload (accounts for padding). */
-export function base64ByteSize(b64: string): number {
-    const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-    return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
-}
+// The base64 byte-size helper moved to @underload/comfy because the server
+// stream-capture path needs the SAME math as the browser preview path. It is
+// re-exported (not reimplemented) here so existing dashboard importers of
+// './pod-utils' (widget-utils.ts, the utils barrel, the stream tests) keep
+// working unchanged.
+export { base64ByteSize } from '@underload/comfy';
 
 /** Human-readable byte size (e.g. "512 B", "1.2 KB", "3.4 MB"). */
 export function formatByteSize(bytes: number): string {
