@@ -27,7 +27,7 @@ import React from 'react';
 import type { CloudPodListEntry, GenerationEntry, GenerationSummary, WorkflowRunRequest } from '../../../../api';
 import { GPU_LIST_POLL_INTERVAL_MS } from '../../../../config';
 import { cloudListPods, runWorkflow } from '../../../../api';
-import type { UINode } from '@underload/comfy';
+import type { UINode } from '@presource/comfy';
 import type { PodEntry, RunState } from './types';
 import { podLetter } from './pod-utils';
 

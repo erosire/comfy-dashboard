@@ -8,7 +8,7 @@
 // Extracted from the original CloudTab.tsx updateNodeWidget / toggleNodeBypass.
 
 import React from 'react';
-import { comfyNodeRegistry, type UINode } from '@underload/comfy';
+import { comfyNodeRegistry, type UINode } from '@presource/comfy';
 import { parseInputValue } from './widget-utils';
 
 export function useNodeTree() {

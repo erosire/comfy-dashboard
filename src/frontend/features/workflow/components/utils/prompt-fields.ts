@@ -9,7 +9,7 @@
 //
 // Extracted verbatim from the original CloudTab.tsx.
 
-import { comfyNodeRegistry, type UINode, type UIWidget } from '@underload/comfy';
+import { comfyNodeRegistry, type UINode, type UIWidget } from '@presource/comfy';
 import type { PromptWidgetRef } from './types';
 
 /** Where the selection lives inside the workflow json's `extra` object. */

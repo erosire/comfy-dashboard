@@ -4,14 +4,14 @@
 // (clampWidgetNumber), tooltip construction (widgetControlTitle) and the
 // data-type / node-name display helpers shared by the node cards.
 
-import type { DataType, UINode, UIWidget, WidgetDef } from '@underload/comfy';
-import { comfyNodeRegistry, getWidgetLabel } from '@underload/comfy';
+import type { DataType, UINode, UIWidget, WidgetDef } from '@presource/comfy';
+import { comfyNodeRegistry, getWidgetLabel } from '@presource/comfy';
 import { base64ByteSize } from './pod-utils';
 
 /**
  * Execution mode CSS class hints for visual styling. Relocated from the
  * removed nodes/node-type.ts (whose display-agnostic types moved to
- * `@underload/comfy` as ui-node.ts); these colors are dashboard theme values.
+ * `@presource/comfy` as ui-node.ts); these colors are dashboard theme values.
  */
 export const MODE_STYLES: Record<number, { color: string; muted: boolean }> = {
     0: { color: 'inherit', muted: false },

@@ -27,12 +27,11 @@
 # Dependency notes:
 # - Environment constants (host + ports) live in the local src/config.ts —
 #   the monorepo's @config/environment package cannot be published to npm.
-# - @underload/comfy resolves from npm (published to the public registry,
-#   same flow as @presource/*). Publish new versions with
-#   `npm publish --access public` from packages/underload/comfy in the
-#   monorepo.
+# - @presource/comfy is the shared ComfyUI node/workflow package, published to
+#   the public registry from packages/presource/comfy in the monorepo and
+#   consumed here and by the comfy server.
 # - Every dependency in package.json is published to the public registry;
-#   there is no unpublished workspace dependency to strip before install.
+#   there is no unpublished workspace dependency to strip or fetch.
 
 name: Deploy to GitHub Pages
 

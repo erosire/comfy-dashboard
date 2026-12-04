@@ -13,7 +13,7 @@
 // =============================================================================
 
 import { describe, it, expect } from 'vitest';
-import { parseWorkflowJson, renumberNodes, sortNodesDeep } from '@underload/comfy';
+import { parseWorkflowJson, renumberNodes, sortNodesDeep } from '@presource/comfy';
 import {
     buildWorkflowWithInputs,
     collectPromptWidgets,

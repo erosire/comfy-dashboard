@@ -4,7 +4,7 @@
 // component and its sub-components / hooks can import them from one place.
 
 import type { CloudPodQueueEntry, CloudStreamEvent, GenerationResultMeta } from '../../../../api';
-import type { UINode, UIWidget } from '@underload/comfy';
+import type { UINode, UIWidget } from '@presource/comfy';
 
 /**
  * A cloud pod mirrored by the dashboard, with its run state and its
@@ -60,7 +60,7 @@ export type RunState =
  */
 export type ViewerEntry = GenerationResultMeta & { generationId: string; resultIndex: number };
 
-// NOTE: BoundaryLink moved to @underload/comfy (workflow-parser.ts) — it is
+// NOTE: BoundaryLink moved to @presource/comfy (workflow-parser.ts) — it is
 // only used by the workflow parser's subgraph boundary rewriting.
 
 /** A selected PROMPT-tab field: which widget on which node (tree reference + its key). */

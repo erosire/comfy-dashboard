@@ -5,10 +5,10 @@
 //
 // NOTE: the ComfyUI-generic workflow machinery (UINode types, workflow
 // parsing, execution-order sorting/renumbering, API prompt assembly and
-// raw-JSON serialization) lives in `@underload/comfy` — import those
+// raw-JSON serialization) lives in `@presource/comfy` — import those
 // (parseWorkflowJson, sortNodesDeep, renumberNodes, workflowToApiPrompt,
 // uiNodesToApiPrompt, editorTreeToApiPrompt, flattenSubgraphNodes,
-// applyWidgetEditsToRaw, UINode & friends) from '@underload/comfy'.
+// applyWidgetEditsToRaw, UINode & friends) from '@presource/comfy'.
 
 export * from './types';
 export * from './constants';

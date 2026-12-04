@@ -20,7 +20,7 @@ import {
     renumberNodes,
     sortNodesDeep,
     type UINode
-} from '@underload/comfy';
+} from '@presource/comfy';
 import type { EditorContentTab, PromptWidgetRef } from './types';
 import {
     collectPromptWidgets,

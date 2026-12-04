@@ -9,7 +9,7 @@
 // glyph labels there).
 import React from 'react';
 import { DotIcon, BanIcon } from '@rightless/icons';
-import { MODE_LABELS } from '@underload/comfy';
+import { MODE_LABELS } from '@presource/comfy';
 
 export function modeToggleVisual(mode: number): React.ReactNode {
     // bypassed → ban (no-entry) glyph

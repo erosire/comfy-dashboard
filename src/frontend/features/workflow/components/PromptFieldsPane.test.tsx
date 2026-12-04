@@ -9,7 +9,7 @@ import React from 'react';
 import { act } from 'react-dom/test-utils';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UINode } from '@underload/comfy';
+import type { UINode } from '@presource/comfy';
 import { PromptFieldsPane } from './PromptFieldsPane';
 import {
     promptWidgetKey,

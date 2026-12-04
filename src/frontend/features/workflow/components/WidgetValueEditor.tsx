@@ -16,7 +16,7 @@ import styled from '@emotion/styled';
 // and JSON-editor done/invalid (▾ / ✕) controls
 import { ChevronDownIcon, CloseIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
-import type { WidgetDef } from '@underload/comfy';
+import type { WidgetDef } from '@presource/comfy';
 import {
     comfyNodeRegistry,
     POWER_LORA_LOADER_NODE_TYPE,
@@ -24,8 +24,8 @@ import {
     isPowerLoraEntry,
     isPowerLoraHeader,
     type PowerLoraEntry
-} from '@underload/comfy';
-import type { UINode, UIWidget } from '@underload/comfy';
+} from '@presource/comfy';
+import type { UINode, UIWidget } from '@presource/comfy';
 import { AutoGrowTextarea } from './AutoGrowTextarea';
 import { Badge } from './ui';
 import {

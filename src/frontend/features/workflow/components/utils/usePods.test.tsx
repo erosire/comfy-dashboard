@@ -17,7 +17,7 @@ import type {
     GenerationSummary
 } from '../../../../api';
 import { GPU_LIST_POLL_INTERVAL_MS } from '../../../../config';
-import type { UINode } from '@underload/comfy';
+import type { UINode } from '@presource/comfy';
 import { usePods, type UsePodsParams } from './usePods';
 import type { PodEntry } from './types';
 

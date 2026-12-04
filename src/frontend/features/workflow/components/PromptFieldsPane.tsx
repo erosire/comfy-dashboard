@@ -14,8 +14,8 @@ import { styledComponent } from '@presource/react';
 // remove control (replaces the ✕ font glyph)
 import { CloseIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
-import { comfyNodeRegistry } from '@underload/comfy';
-import type { UINode } from '@underload/comfy';
+import { comfyNodeRegistry } from '@presource/comfy';
+import type { UINode } from '@presource/comfy';
 import { nodeDisplayName, widgetLabel, type PromptFieldLabelMap, type PromptWidgetRef } from './utils';
 import { WidgetValueEditor } from './WidgetValueEditor';
 import { EmptyHint, NodeCard, NodeHeader, NodeId, NodeInputs, NodeList } from './ui';

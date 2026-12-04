@@ -26,7 +26,7 @@ import {
     renumberNodes,
     sortNodesDeep,
     type UINode
-} from '@underload/comfy';
+} from '@presource/comfy';
 import { collectPromptWidgets, promptWidgetKey } from './prompt-fields';
 
 /** Where the Input markings live inside the workflow json's `extra` object. */

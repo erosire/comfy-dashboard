@@ -19,7 +19,7 @@
 // =============================================================================
 
 import { describe, it, expect } from 'vitest';
-import { parseWorkflowJson, workflowToApiPrompt } from '@underload/comfy';
+import { parseWorkflowJson, workflowToApiPrompt } from '@presource/comfy';
 import { replacePreferenceVariables } from './components/utils';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

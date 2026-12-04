@@ -58,7 +58,7 @@ const fixtures = vi.hoisted(() => {
     // Minimal v1 workflow raw — same shape as
     // WorkflowDashboard.inputFields.test.ts makeWorkflow/makeUniversalDataInputNode:
     // a UniversalDataToImage feeder → PreviewImage sink. parseWorkflowJson
-    // (@underload/comfy) accepts this shape (proven by the existing tests).
+    // (@presource/comfy) accepts this shape (proven by the existing tests).
     const WORKFLOW_RAW: Record<string, unknown> = {
         version: 1,
         nodes: [

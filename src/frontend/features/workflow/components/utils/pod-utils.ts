@@ -2,12 +2,12 @@
 
 import type { PodEntry } from './types';
 
-// The base64 byte-size helper moved to @underload/comfy because the server
+// The base64 byte-size helper moved to @presource/comfy because the server
 // stream-capture path needs the SAME math as the browser preview path. It is
 // re-exported (not reimplemented) here so existing dashboard importers of
 // './pod-utils' (widget-utils.ts, the utils barrel, the stream tests) keep
 // working unchanged.
-export { base64ByteSize } from '@underload/comfy';
+export { base64ByteSize } from '@presource/comfy';
 
 /** Human-readable byte size (e.g. "512 B", "1.2 KB", "3.4 MB"). */
 export function formatByteSize(bytes: number): string {

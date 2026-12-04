@@ -5,8 +5,8 @@
 
 import React from 'react';
 import { theme } from '../../../styles';
-import { comfyNodeRegistry } from '@underload/comfy';
-import type { UINode } from '@underload/comfy';
+import { comfyNodeRegistry } from '@presource/comfy';
+import type { UINode } from '@presource/comfy';
 import {
     dataTypeColor,
     dataTypeLabel,
