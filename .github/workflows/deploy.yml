@@ -24,17 +24,15 @@
 # The old gh-pages branch becomes unused once this workflow is in place
 # (it no longer receives updates from this workflow).
 #
-# Dependency notes (unchanged from the previous workflow):
+# Dependency notes:
 # - Environment constants (host + ports) live in the local src/config.ts —
 #   the monorepo's @config/environment package cannot be published to npm.
 # - @underload/comfy resolves from npm (published to the public registry,
 #   same flow as @presource/*). Publish new versions with
 #   `npm publish --access public` from packages/underload/comfy in the
 #   monorepo.
-# - @underload/service is unpublished and only used by server/test code —
-#   never by the static Pages build — so the "Strip server-only dependency"
-#   step below removes it from package.json (scripts/ci-strip-dep.ts, run with
-#   vite-node) to keep `npm install` free of registry 404s.
+# - Every dependency in package.json is published to the public registry;
+#   there is no unpublished workspace dependency to strip before install.
 
 name: Deploy to GitHub Pages
 
@@ -65,16 +63,6 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-
-      # Committed script instead of an inline `EOF` heredoc: this monorepo only
-      # ever runs repo code through vite / vite-node / vitest (AGENTS.md
-      # "Runtime / runner policy" (a)), and vite-node is a declared
-      # devDependency of this package, so npx resolves it from the local
-      # node_modules/.bin in the standalone-mirror context of this workflow
-      # (which installs with npm, not yarn). The script is idempotent: a second
-      # run leaves package.json byte-identical.
-      - name: Strip server-only dependency
-        run: npx vite-node scripts/ci-strip-dep.ts
 
       # --legacy-peer-deps: npm's strict peer resolver crashes with
       # "Cannot read properties of null (reading 'edgesOut')" on this
