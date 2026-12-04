@@ -1,10 +1,12 @@
-// Direct ComfyUI dashboard API tests.
+// Comfy cloud API client tests.
 //
-// These tests lock the public request shape to the native websocket transport
-// and verify that the direct event stream reader preserves complete events.
+// The dashboard's cloud client is READ-ONLY: it lists the server's GPU keys
+// and active pods. Spawning, prompt submission and generation creation moved
+// to the server's run orchestration (POST /workflows/:id/run), so this module
+// deliberately exposes no write/stream calls.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cloudListPods, cloudPrompt, cloudReadNdjson } from './cloud';
+import { cloudListPods } from './cloud';
 
 // Each test installs its own deterministic response so no real pod is called.
 beforeEach(() => {
@@ -13,40 +15,6 @@ beforeEach(() => {
 
 afterEach(() => {
     vi.unstubAllGlobals();
-});
-
-describe('cloudPrompt', () => {
-    it('sends a native direct prompt request without transport-selection flags', async () => {
-        vi.mocked(fetch).mockResolvedValue(
-            new Response('{"type":"prompt_done","data":{}}\n', {
-                status: 200,
-                headers: { 'content-type': 'application/x-ndjson' }
-            })
-        );
-
-        await cloudPrompt('http://dashboard.example/v1/comfy', {
-            pod_url: 'https://pod.example',
-            prompt: { '3': { class_type: 'KSampler', inputs: {} } },
-            workflow_id: 'workflow-1',
-            generation_id: 'generation-1'
-        });
-
-        expect(vi.mocked(fetch).mock.calls).toEqual([
-            [
-                'http://dashboard.example/v1/comfy/cloud/prompt',
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        pod_url: 'https://pod.example',
-                        prompt: { '3': { class_type: 'KSampler', inputs: {} } },
-                        workflow_id: 'workflow-1',
-                        generation_id: 'generation-1'
-                    })
-                }
-            ]
-        ]);
-    });
 });
 
 describe('cloudListPods', () => {
@@ -116,25 +84,5 @@ describe('cloudListPods', () => {
         );
 
         await expect(cloudListPods('http://dashboard.example/v1/comfy')).rejects.toThrow('registry unavailable');
-    });
-});
-
-describe('cloudReadNdjson', () => {
-    it('reads the direct prompt events in exact stream order', async () => {
-        const response = new Response(
-            '{"type":"prompt_queued","data":{"prompt_id":"prompt-1"}}\n' +
-                '{"type":"execution_success","data":{"prompt_id":"prompt-1"}}\n' +
-                '{"type":"prompt_done","data":{}}\n',
-            { headers: { 'content-type': 'application/x-ndjson' } }
-        );
-
-        const events = [];
-        for await (const event of cloudReadNdjson(response)) events.push(event);
-
-        expect(events).toEqual([
-            { type: 'prompt_queued', data: { prompt_id: 'prompt-1' } },
-            { type: 'execution_success', data: { prompt_id: 'prompt-1' } },
-            { type: 'prompt_done', data: {} }
-        ]);
     });
 });

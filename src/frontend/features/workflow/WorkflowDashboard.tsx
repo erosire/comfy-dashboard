@@ -5,7 +5,10 @@
 //   Right content: workflow editor (drop, edit, submit)
 //
 // Integrates with DashboardStore for CRUD operations on workflows.
-// Manages pod lifecycle and prompt execution for cloud runs.
+// Runs are SERVER-OWNED: every control sends one intent command
+// (POST /workflows/:id/run via usePods) and the UI renders the polled
+// generation phase/status + server pod list. No client-side preference
+// resolution, spawning, submission or placement lives here.
 //
 // Originally CloudTab.tsx — split into the components/ folder (standalone
 // UI pieces) and components/utils/ (hooks & logic); everything is barreled
@@ -44,7 +47,8 @@ import {
     setViewerInputTargetId as rememberViewerInputTargetId,
     type GenerationSnapshot,
     type OutputViewMode,
-    type PodEntry
+    type PodEntry,
+    type RunIntent
 } from './components';
 
 export type WorkflowDashboardProps = {
@@ -65,7 +69,6 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             searchWorkflows,
             refreshGenerations,
             fetchGeneration,
-            generateWorkflow,
             deleteGeneration
         } = useDashboardStore();
 
@@ -82,19 +85,22 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         // Determine if we're editing a saved workflow (loaded from sidebar)
         const isEditingSaved = editingWorkflowId !== null && editor.rawJson !== null;
 
-        // ── Pods (lifecycle, heartbeat, generation sync) ─────────────
+        // ── Pods / runs (server-owned orchestration) ──────────────────
+        // Every control sends ONE intent payload to POST /:id/run and then
+        // refreshes the server-owned pod + generation snapshots. Preferences,
+        // spawning, submission and placement are NOT resolved here.
 
         const { pods, availableGpus, handleGenerate, handlePodGenerate, handleAutoGenerate } = usePods({
             baseUrl,
             nodes: editor.nodes,
             editingWorkflowId,
-            workflowName: store.selectedWorkflow?.name ?? null,
             generations: store.generations,
-            // Every generation snapshots the live editor json as its
-            // stored prompt — the lossless original the server converts
-            // to an API prompt at submission and "Create Workflow" copies.
+            // Every editor-driven run sends this lossless document as the
+            // prompt payload; the server resolves preferences + converts it.
             getCurrentRaw: editor.serializeCurrentRaw,
-            generateWorkflow
+            // Immediate post-202 refresh so the accepted generation appears
+            // before the next poll tick.
+            refreshGenerations
         });
 
         // The failed-generation dialog and its retry controls share the same
@@ -115,11 +121,11 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         });
 
         // ── Viewer rerun / create-workflow actions ────────────────────
-        // The OUTPUT list carries lightweight generation summaries — the
-        // generation's stored original workflow json (reruns resubmit it,
-        // "Create Workflow" copies it) is fetched on demand and cached
-        // per generation id while the workflow stays selected, so
-        // navigating back and forth never refetches.
+        // Reruns no longer upload a fetched prompt: the viewer sends the
+        // viewed generation's id and the server resubmits its stored document.
+        // The full entry is fetched on demand ONLY for "Fork Workflow", which
+        // copies that stored document verbatim into a new workflow; the copy
+        // is cached per generation id while the workflow stays selected.
 
         const viewerSnapshotCacheRef = React.useRef<Map<string, GenerationSnapshot>>(new Map());
         const [viewerActionBusy, setViewerActionBusy] = React.useState(false);
@@ -140,10 +146,9 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                 if (cached) return cached;
                 if (!editingWorkflowId) return null;
                 const full = await fetchGeneration(editingWorkflowId, generationId);
-                // The stored prompt IS the original workflow json — a
-                // lossless document, used verbatim for both reruns
-                // (the server converts it to an API prompt at submission)
-                // and workflow creation (a byte-for-byte copy).
+                // The stored prompt IS the original workflow json — a lossless
+                // document copied byte-for-byte by "Fork Workflow". Reruns do
+                // NOT read it; they send sourceGenerationId to the server.
                 const snapshot: GenerationSnapshot = full.prompt;
                 viewerSnapshotCacheRef.current.set(generationId, snapshot);
                 return snapshot;
@@ -168,9 +173,9 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         );
 
         // Selected dropdown target — null means "Default" (rerun the viewed
-        // image's own stored prompt). The module-level session memory keeps
-        // this choice when another gallery is opened or this viewer remounts;
-        // it still resets naturally on a full browser refresh.
+        // generation). The module-level session memory keeps this choice when
+        // another gallery is opened or this viewer remounts; it still resets
+        // naturally on a full browser refresh.
         const viewerInputTarget = useStateHook<string | null>(getViewerInputTargetId());
         const viewerInputTargetId = viewerInputTarget();
         const setViewerInputTargetId = React.useCallback((targetId: string | null) => {
@@ -184,6 +189,8 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         // URI / Universal Data Input widgets). The target workflow itself
         // is never modified, saved, or navigated to. Returns the injected
         // document plus the target's display name (for forking/naming).
+        // Input-field injection stays client-side for now; the resulting
+        // document is sent as the run's `prompt` payload.
         const buildViewerInputSnapshot = React.useCallback(
             async (targetWorkflowId: string): Promise<{ snapshot: GenerationSnapshot; name: string }> => {
                 const entry = viewer.viewerCurrent;
@@ -209,42 +216,23 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             [viewer.viewerCurrent, viewer.viewerMediaUrl, store.config.baseUrl]
         );
 
-        // Shared spine for the viewer rerun buttons. "Default": resubmit
-        // the viewed image's stored prompt. With an Input target armed:
-        // feed the image into an injected copy of that workflow instead.
-        // Either way the generation is recorded under the CURRENTLY
-        // VIEWED workflow (same as every other rerun).
-        const runGenerationSnapshot = React.useCallback(
-            async (generationId: string, run: (snapshot: GenerationSnapshot) => void) => {
-                if (viewerActionBusy) return;
-                setViewerActionBusy(true);
-                try {
-                    // Failed generations and successful viewer entries both
-                    // reuse the stored lossless workflow document; this creates
-                    // a new generation without mutating the failed record.
-                    const snapshot = await getViewerGenerationSnapshot(generationId);
-                    if (snapshot) run(snapshot);
-                } catch (err: any) {
-                    alert(`Failed to regenerate: ${err.message ?? String(err)}`);
-                } finally {
-                    setViewerActionBusy(false);
-                }
-            },
-            [viewerActionBusy, getViewerGenerationSnapshot]
-        );
-
-        const runViewerGeneration = React.useCallback(
-            async (run: (snapshot: GenerationSnapshot) => void) => {
+        // Shared spine for the viewer rerun buttons. "Default" sends the
+        // viewed generation's id — the server owns its stored document, so no
+        // prompt is uploaded. With an Input target armed, the fed in-memory
+        // copy of that workflow is sent as the run's `prompt` document.
+        // Either way the generation is recorded under the CURRENTLY VIEWED
+        // workflow (same as every other rerun).
+        const runViewerIntent = React.useCallback(
+            async (run: (intent: RunIntent) => void) => {
                 const generationId = viewer.viewerCurrent?.generationId;
                 if (!generationId || viewerActionBusy) return;
                 setViewerActionBusy(true);
                 try {
                     if (viewerInputTargetId) {
                         const { snapshot } = await buildViewerInputSnapshot(viewerInputTargetId);
-                        run(snapshot);
+                        run({ prompt: snapshot });
                     } else {
-                        const snapshot = await getViewerGenerationSnapshot(generationId);
-                        if (snapshot) run(snapshot);
+                        run({ sourceGenerationId: generationId });
                     }
                 } catch (err: any) {
                     alert(`Failed to regenerate: ${err.message ?? String(err)}`);
@@ -252,74 +240,67 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                     setViewerActionBusy(false);
                 }
             },
-            [
-                viewer.viewerCurrent,
-                viewerActionBusy,
-                viewerInputTargetId,
-                buildViewerInputSnapshot,
-                getViewerGenerationSnapshot
-            ]
+            [viewer.viewerCurrent, viewerActionBusy, viewerInputTargetId, buildViewerInputSnapshot]
         );
 
         // A failed generation's plus button opens the existing GPU picker, but
-        // selection is tagged so the chosen GPU receives the failed snapshot
-        // rather than the current editor contents or a viewer snapshot.
+        // selection is tagged so the chosen GPU runs the failed generation by
+        // id instead of the current editor contents or a viewer generation.
         const handleGenerationLogGenerate = React.useCallback(() => {
             setGpuPickerTarget('generation-log');
         }, []);
 
-        // Existing pod buttons retry the failed generation directly, preserving
-        // the same pod reuse semantics as the result viewer and footer.
+        // Existing pod buttons retry the failed generation directly: the run
+        // command sends its id (sourceGenerationId) + this pod, and the server
+        // resubmits the stored document.
         const handleGenerationLogPodGenerate = React.useCallback(
             (pod: PodEntry) => {
                 const generationId = generationLog.logTarget;
                 if (!generationId) return;
-                void runGenerationSnapshot(generationId, (snapshot) => void handlePodGenerate(pod, snapshot));
+                void handlePodGenerate(pod, { sourceGenerationId: generationId });
             },
-            [generationLog.logTarget, runGenerationSnapshot, handlePodGenerate]
+            [generationLog.logTarget, handlePodGenerate]
         );
 
         // ── GPU selection dialog state ──────────────────────────────
         // Footer "New" and viewer "New" both open this picker; the chosen
-        // GPU is forwarded to usePods.handleGenerate.
+        // GPU is forwarded to usePods.handleGenerate as placement 'new'.
         const handleGpuSelected = React.useCallback(
             (gpu: string) => {
                 if (gpuPickerTarget === 'footer') {
-                    // Fire and forget — the spawned pod button reports state.
+                    // Fire and forget — the server lists the pod when spawned.
                     void handleGenerate(gpu);
                 } else if (gpuPickerTarget === 'viewer') {
-                    // Fire and forget — the spawned pod button reports state.
-                    void runViewerGeneration((snapshot) => void handleGenerate(gpu, snapshot));
+                    void runViewerIntent((intent) => void handleGenerate(gpu, intent));
                 } else if (gpuPickerTarget === 'generation-log') {
-                    // Retry uses the failed generation's stored workflow json,
-                    // then spawns a fresh pod through the normal New path.
+                    // Retry the failed generation by id on a fresh GPU pod.
                     const generationId = generationLog.logTarget;
                     if (generationId) {
-                        void runGenerationSnapshot(generationId, (snapshot) => void handleGenerate(gpu, snapshot));
+                        void handleGenerate(gpu, { sourceGenerationId: generationId });
                     }
                 }
                 setGpuPickerTarget(null);
             },
-            [gpuPickerTarget, generationLog.logTarget, handleGenerate, runViewerGeneration, runGenerationSnapshot]
+            [gpuPickerTarget, generationLog.logTarget, handleGenerate, runViewerIntent]
         );
 
         const handleViewerGenerate = React.useCallback(() => {
-            // Viewer "New" now routes through the same GPU picker.
+            // Viewer "New" routes through the same GPU picker.
             setGpuPickerTarget('viewer');
         }, []);
 
         const handleViewerPodGenerate = React.useCallback(
             (pod: PodEntry) => {
-                // Fire and forget — the pod button reports state.
-                void runViewerGeneration((snapshot) => void handlePodGenerate(pod, snapshot));
+                // Fire and forget — the server-owned queue reports state.
+                void runViewerIntent((intent) => void handlePodGenerate(pod, intent));
             },
-            [runViewerGeneration, handlePodGenerate]
+            [runViewerIntent, handlePodGenerate]
         );
 
         const handleViewerAutoGenerate = React.useCallback(() => {
-            // Fire and forget — the picked pod's button reports state.
-            void runViewerGeneration((snapshot) => void handleAutoGenerate(snapshot));
-        }, [runViewerGeneration, handleAutoGenerate]);
+            // Fire and forget — the SERVER picks the least-loaded pod.
+            void runViewerIntent((intent) => void handleAutoGenerate(intent));
+        }, [runViewerIntent, handleAutoGenerate]);
 
         const handleViewerForkWorkflow = React.useCallback(async () => {
             const generationId = viewer.viewerCurrent?.generationId;
@@ -521,7 +502,8 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                 />
 
                 {/* GPU picker dialog — opened by the footer/viewer "New"
-                    buttons; choosing a GPU triggers the actual spawn. */}
+                    buttons; the picked GPU is sent as run intent and the
+                    SERVER spawns/reuses the pod. */}
                 {gpuPickerTarget && (
                     <GpuSelectDialog
                         onSelect={handleGpuSelected}

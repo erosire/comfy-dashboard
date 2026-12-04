@@ -21,6 +21,10 @@
 //     with output, red = failed OR completed but produced no items,
 //     grey = pending/processing), with the generation time in brackets
 //     next to the id when known.
+//   - A pending/processing generation renders the SERVER-owned `phase`
+//     (preparing… / spawning… / submitting… / running…) next to the id in
+//     LIST rows and inside the THUMB placeholder, so the server's actual
+//     orchestration work is visible. Settled rows show no phase chip.
 //   - Every generation WITH results carries a media-kind badge (VIDEO /
 //     AUDIO / IMAGE) next to the id — the dominant kind of its result
 //     items by priority video > audio > image, so a mixed run (a graph
@@ -52,7 +56,7 @@ import { arrayCreate, arrayEach } from '@presource/core';
 // delete control (replaces the ✕ font glyph)
 import { CloseIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
-import type { GenerationSummary } from '../../../api';
+import type { GenerationPhase, GenerationSummary } from '../../../api';
 import type { MediaKind, OutputViewMode } from './utils';
 import { generationMediaKind } from './utils';
 import { EmptyHint } from './ui';
@@ -155,6 +159,57 @@ const GenDeleteBtn = styled('button')({
     flex: '0 0 auto',
     transition: `background-color ${theme.transition}, color ${theme.transition}, border-color ${theme.transition}`
 });
+
+// ── Server phase badge ────────────────────────────────────────────────
+//
+// The server owns the run pipeline; a pending/processing generation carries
+// the phase it is currently in (preparing → spawning → submitting → running).
+// Rendering it turns the old opaque "running…" into the server's actual work.
+
+const PHASE_LABEL: Record<GenerationPhase, string> = {
+    preparing: 'preparing…',
+    spawning: 'spawning…',
+    submitting: 'submitting…',
+    running: 'running…',
+    completed: 'completed',
+    failed: 'failed'
+};
+
+/**
+ * The phase to render for a generation: only runs the server is still
+ * working on (pending/processing) show one — completed/failed keep their
+ * color/log behavior. Null when the server did not report a phase.
+ */
+function activePhase(gen: GenerationSummary): GenerationPhase | null {
+    if (gen.status !== 'pending' && gen.status !== 'processing') return null;
+    return gen.phase ?? null;
+}
+
+// GenPhaseBadge — small muted chip next to the id in LIST rows.
+const GenPhaseBadge = styled('span')({
+    flex: '0 0 auto',
+    fontSize: theme.fontSize.xs,
+    fontWeight: 600,
+    lineHeight: 1,
+    padding: '2px 5px',
+    borderRadius: theme.radiusSm,
+    color: theme.textDim,
+    backgroundColor: theme.surface3,
+    border: `1px solid ${theme.border}`,
+    whiteSpace: 'nowrap' as const
+});
+
+// Rendered only while a phase exists; the data-testid is shared by the list
+// badge and the thumbnail placeholder (one view renders at a time).
+const GenPhase: React.FC<{ gen: GenerationSummary }> = ({ gen }) => {
+    const phase = activePhase(gen);
+    if (!phase) return null;
+    return (
+        <GenPhaseBadge data-testid={`gen-phase-${gen.id}`} title={`Server phase: ${phase}`}>
+            {PHASE_LABEL[phase]}
+        </GenPhaseBadge>
+    );
+};
 
 // ── Thumbnail (masonry) view ──────────────────────────────────────────
 
@@ -382,6 +437,10 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                                 <span style={{ color: theme.textFaint, fontWeight: 400 }}> ({gen.generatedTime})</span>
                             )}
                         </ThumbName>
+                        {/* Server-owned phase — one chip per card while the
+                            server is still preparing/spawning/submitting/
+                            running the generation. */}
+                        <GenPhase gen={gen} />
                         <GenKindBadge kind={mediaKind} genId={gen.id} />
                         <GenDeleteBtn
                             className="sg-danger"
@@ -478,6 +537,9 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                                 </span>
                             )}
                         </QueueItemName>
+                        {/* The server's current phase while the run is pending —
+                            spawning / submitting / running are visible here. */}
+                        <GenPhase gen={gen} />
                         <GenKindBadge kind={mediaKind} genId={gen.id} />
                         <GenDivider />
                         {/* Delete — stopPropagation so the click doesn't fall

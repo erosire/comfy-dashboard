@@ -23,13 +23,13 @@
 //     prompt; with an Input workflow selected, a copy of THAT workflow
 //     with the viewed image fed into its Input fields.
 //   - New + GPU-labeled pod buttons + Auto (bottom bar): rerun — New opens
-//     the GPU picker dialog and the picked GPU spawns a fresh pod, each
-//     pod button queues the job on an existing pod, Auto (right end,
-//     visible only while a pod is ready) queues it on the least-loaded
-//     ready pod. They mirror the footer's generation controls; with a
-//     dropdown target armed they run the fed copy instead of the viewed
-//     image's own prompt, and the generation saves on the workflow being
-//     viewed.
+//     the GPU picker dialog and asks the server to spawn a pod on the picked
+//     GPU, each pod button reuses that server-listed pod, Auto (right end,
+//     visible only while a pod exists) lets the SERVER pick the least-loaded
+//     pod. Every rerun sends the viewed generation id (sourceGenerationId);
+//     with a dropdown target armed they send the fed document instead. They
+//     mirror the footer's generation controls, and the generation saves on
+//     the workflow being viewed.
 //
 // Extracted from the original CloudTab.tsx viewer modal.
 
@@ -41,7 +41,6 @@ import {
     POD_RING_TRACK,
     VIEWER_SWIPE_THRESHOLD_PX,
     getViewerAudioMuted,
-    pickLeastLoadedPod,
     podButtonLabel,
     podButtonQueueBadge,
     podLetter,
@@ -64,12 +63,12 @@ export type ResultViewerProps = {
     onNavigate: (delta: 1 | -1) => void;
     /** Spawned cloud pods — each renders as a GPU-labeled rerun button. */
     pods?: PodEntry[];
-    /** Open the GPU picker — the picked GPU spawns a fresh pod rerunning
-     *  the viewed image's prompt. */
+    /** Open the GPU picker — the picked GPU starts a server-side run that
+     *  spawns a pod and reruns the viewed generation. */
     onGenerate?: () => void;
-    /** Rerun the viewed image's prompt on an existing pod. */
+    /** Rerun the viewed generation on an existing server-listed pod. */
     onPodGenerate?: (pod: PodEntry) => void;
-    /** Rerun the viewed image's prompt on the least-loaded ready pod. */
+    /** Let the SERVER pick the least-loaded pod for the rerun. */
     onAutoGenerate?: () => void;
     /**
      * Fork the viewed image's prompt into a new workflow — with "Default"
@@ -115,8 +114,9 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
     const rootRef = React.useRef<HTMLDivElement>(null);
     // Touch-start point for swipe navigation (null while no gesture is live).
     const touchRef = React.useRef<{ x: number; y: number } | null>(null);
-    // The pod Auto would queue on — mirrors the footer's load balancer.
-    const autoTarget = pickLeastLoadedPod(pods);
+    // Auto is a server-side placement: render it while any server-listed pod
+    // exists. The least-loaded choice is NOT computed in the browser.
+    const hasReadyPod = pods.length > 0;
     // Only images can feed workflow Inputs (the base64 data stream).
     const canFeedInputs = current?.type === 'image';
     // Name of the selected Input workflow — arming context for the rerun
@@ -471,13 +471,13 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
             )}
 
             {/* Rerun controls — bottom bar: New (opens the GPU picker; the
-                picked GPU spawns a fresh pod), one GPU-labeled button per
-                spawned pod to New's right (queues the viewed image's prompt
-                on that pod), then Auto at the right end (queues it on the
-                least-loaded ready pod; visible only while such a pod
-                exists). Mirrors the footer's New/pod/Auto styling: loading
-                ring while spawning / jobs in flight, settled-state border
-                colors; every pod uses the native ComfyUI websocket transport. */}
+                server starts a run with placement 'new'), one GPU-labeled
+                button per server-listed pod to New's right (reuses that pod),
+                then Auto at the right end (the SERVER picks the least-loaded
+                pod; visible only while a pod exists). Mirrors the footer's
+                New/pod/Auto styling: loading ring while jobs are in flight,
+                settled-state border colors; every pod uses the native ComfyUI
+                websocket transport. */}
             {onGenerate && (
                 <div
                     onClick={(e) => e.stopPropagation()}
@@ -515,13 +515,12 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                         +
                     </BtnPrimary>
                     {pods.map((p) => {
-                        const isSpawning = p.status === 'spawning';
                         // The server-reported queue is the ONLY in-flight
                         // source — mirrors FooterActions.
                         const inFlight = p.queue.length;
-                        const isLoading = isSpawning || inFlight > 0;
+                        const isLoading = inFlight > 0;
                         const letter = podLetter(p.podNumber);
-                        const isDisabled = actionBusy || isSpawning || !p.pod_url;
+                        const isDisabled = actionBusy;
                         // Match the footer's run-state border colors while
                         // the overlaid badge carries the separate queue count.
                         const borderColor = isLoading
@@ -538,18 +537,16 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                                 onClick={() => onPodGenerate?.(p)}
                                 disabled={isDisabled}
                                 title={
-                                    isSpawning
-                                        ? `Pod ${letter}${p.gpu ? ` (${p.gpu})` : ''} — starting up…`
-                                        : inFlight > 0
-                                          ? `Pod ${letter} — ${inFlight} job${inFlight !== 1 ? 's' : ''} ` +
-                                            `in flight on ${p.pod_url} — click to queue ` +
-                                            (inputTargetName
-                                                ? `the fed run ("${inputTargetName}")`
-                                                : "this image's prompt")
-                                          : inputTargetName
-                                            ? `Feed this image into "${inputTargetName}"'s Inputs — ` +
-                                              `queue the run on ${p.pod_url} (the generation saves on this workflow)`
-                                            : `Queue this image's prompt on ${p.pod_url}`
+                                    inFlight > 0
+                                        ? `Pod ${letter} — ${inFlight} job${inFlight !== 1 ? 's' : ''} ` +
+                                          `in flight on ${p.pod_url} — click to queue ` +
+                                          (inputTargetName
+                                              ? `the fed run ("${inputTargetName}")`
+                                              : "this image's prompt")
+                                        : inputTargetName
+                                          ? `Feed this image into "${inputTargetName}"'s Inputs — ` +
+                                            `queue the run on ${p.pod_url} (the generation saves on this workflow)`
+                                          : `Queue this image's prompt on ${p.pod_url}`
                                 }
                                 borderStyle="solid"
                                 borderColor={borderColor}
@@ -565,21 +562,19 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                             </PodButton>
                         );
                     })}
-                    {/* Auto — same load balancer as the footer, rendered
-                        only while a ready pod exists to take the job. */}
-                    {onAutoGenerate && autoTarget && (
+                    {/* Auto — server-side placement (the request says only
+                        "auto"); rendered only while a server-listed pod exists. */}
+                    {onAutoGenerate && hasReadyPod && (
                         <Btn
                             className="sg-hover"
                             onClick={onAutoGenerate}
                             disabled={actionBusy}
                             title={
                                 inputTargetName
-                                    ? `Feed this image into "${inputTargetName}"'s Inputs — queue the run on ` +
-                                      `Pod ${podLetter(autoTarget.podNumber)}, the least-loaded pod ` +
-                                      `(${autoTarget.queue.length} job${autoTarget.queue.length !== 1 ? 's' : ''} in flight; ` +
+                                    ? `Feed this image into "${inputTargetName}"'s Inputs — ` +
+                                      'run on the least-loaded pod (chosen by the server; ' +
                                       'the generation saves on this workflow)'
-                                    : `Queue this image's prompt on Pod ${podLetter(autoTarget.podNumber)} — ` +
-                                      `the least-loaded pod (${autoTarget.queue.length} job${autoTarget.queue.length !== 1 ? 's' : ''} in flight)`
+                                    : "Queue this image's prompt on the least-loaded pod — chosen by the server"
                             }
                             data-testid="viewer-auto-generate"
                         >

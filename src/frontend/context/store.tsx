@@ -1,6 +1,8 @@
 // Context store for the comfy-dashboard.
 //
-// Manages the reactive state for workflows, queue, and server status.
+// Manages the reactive state for workflows and their generations. Runs are
+// server-owned: the UI sends one intent command (usePods) and then polls the
+// generation/pod lists, so there is no local queue/status store anymore.
 // Uses plain React context + useState (same pattern as the story-generator).
 
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
@@ -11,15 +13,11 @@ import {
     fetchWorkflow,
     createWorkflow as createWorkflowApi,
     updateWorkflow as updateWorkflowApi,
-    generateWorkflow as generateWorkflowApi,
     fetchGenerations as fetchGenerationsApi,
     fetchGeneration as fetchGenerationApi,
-    updateGeneration as updateGenerationApi,
-    deleteGeneration as deleteGenerationApi,
-    fetchQueue,
-    fetchStatus
+    deleteGeneration as deleteGenerationApi
 } from '../api';
-import type { WorkflowMeta, Workflow, QueueItem, ServerStatus, GenerationEntry, GenerationSummary, GenerationResultItem } from '../api';
+import type { WorkflowMeta, Workflow, GenerationEntry, GenerationSummary } from '../api';
 
 // ── localStorage helpers ──────────────────────────────────────────────
 const STORAGE_KEY_WORKFLOWS = 'comfyDashboard:workflows';
@@ -114,8 +112,6 @@ export type DashboardStore = {
     selectedId: string | null;
     selectedWorkflow: Workflow | null;
     searchQuery: string;
-    queue: QueueItem[];
-    status: ServerStatus | null;
     generations: GenerationSummary[];
     config: {
         baseUrl: string;
@@ -134,12 +130,13 @@ type DashboardStoreContextValue = {
     selectWorkflow: (id: string | null) => Promise<void>;
     searchWorkflows: (query: string) => Promise<void>;
     refreshWorkflows: () => Promise<void>;
-    refreshQueue: () => Promise<void>;
-    refreshStatus: () => Promise<void>;
     refreshGenerations: (workflowId: string) => Promise<void>;
+    /**
+     * Read one generation's full entry (prompt + result). Only the viewer's
+     * "Fork Workflow" copy path needs the stored document now — runs send
+     * sourceGenerationId and the server resubmits its own copy.
+     */
     fetchGeneration: (workflowId: string, generateId: string) => Promise<GenerationEntry>;
-    generateWorkflow: (workflowId: string, prompt?: Record<string, unknown>, name?: string) => Promise<GenerationEntry>;
-    updateGeneration: (workflowId: string, generateId: string, body: Partial<Pick<GenerationEntry, 'status' | 'result' | 'generatedTime' | 'completedDate' | 'error'>>) => Promise<void>;
     deleteGeneration: (workflowId: string, generateId: string) => Promise<void>;
 };
 
@@ -165,8 +162,6 @@ export const DashboardStoreProvider: React.FC<{
         selectedId: initialStore?.selectedId ?? loadSelectedIdFromStorage(),
         selectedWorkflow: initialStore?.selectedWorkflow ?? null,
         searchQuery: initialStore?.searchQuery ?? '',
-        queue: initialStore?.queue ?? [],
-        status: initialStore?.status ?? null,
         generations: initialStore?.generations ?? [],
         config: { ...DEFAULT_CONFIG, ...configOverrides }
     }));
@@ -204,24 +199,6 @@ export const DashboardStoreProvider: React.FC<{
                 ...prev,
                 loadWarning: `Could not reach server: ${err instanceof Error ? err.message : String(err)}`
             }));
-        }
-    }, [store.config.baseUrl, setStore]);
-
-    const refreshQueue = useCallback(async () => {
-        try {
-            const { queue } = await fetchQueue(`${store.config.baseUrl}/queue`);
-            setStore((prev) => ({ ...prev, queue }));
-        } catch {
-            // Queue fetch failures are non-fatal — keep stale data.
-        }
-    }, [store.config.baseUrl, setStore]);
-
-    const refreshStatus = useCallback(async () => {
-        try {
-            const status = await fetchStatus(`${store.config.baseUrl}/status`);
-            setStore((prev) => ({ ...prev, status }));
-        } catch {
-            // Status failures are non-fatal.
         }
     }, [store.config.baseUrl, setStore]);
 
@@ -333,28 +310,6 @@ export const DashboardStoreProvider: React.FC<{
         [store.config.baseUrl, setStore]
     );
 
-    const generateWorkflow = useCallback(
-        async (workflowId: string, prompt?: Record<string, unknown>, name?: string) => {
-            const { generation } = await generateWorkflowApi(`${store.config.baseUrl}`, workflowId, prompt, name);
-            // The server updates meta.modifiedDate when this generation file is
-            // created. Mirror that timestamp locally immediately so the active
-            // workflow moves to the top without waiting for another list fetch.
-            setStore((prev) => ({
-                ...prev,
-                workflows: touchWorkflowInList(prev.workflows, workflowId, generation.createdDate)
-            }));
-            // Refresh generations after creating one
-            try {
-                const { generations } = await fetchGenerationsApi(`${store.config.baseUrl}`, workflowId);
-                setStore((prev) => ({ ...prev, generations }));
-            } catch {
-                // Non-fatal
-            }
-            return generation;
-        },
-        [store.config.baseUrl, setStore]
-    );
-
     const refreshGenerations = useCallback(async (workflowId: string) => {
         try {
             const { generations } = await fetchGenerationsApi(`${store.config.baseUrl}`, workflowId);
@@ -365,28 +320,13 @@ export const DashboardStoreProvider: React.FC<{
     }, [store.config.baseUrl, setStore]);
 
     // Fetch a single generation's full data (prompt + result). The list
-    // endpoint returns lightweight summaries, and result media streams via
-    // generationResultUrl(), so the remaining use is when an agent needs
-    // the snapshotted prompt to submit.
+    // endpoint returns lightweight summaries, result media streams via
+    // generationResultUrl(), and runs send sourceGenerationId — the one
+    // remaining consumer is the viewer's "Fork Workflow" verbatim copy.
     const fetchGeneration = useCallback(async (workflowId: string, generateId: string): Promise<GenerationEntry> => {
         const { generation } = await fetchGenerationApi(`${store.config.baseUrl}`, workflowId, generateId);
         return generation;
     }, [store.config.baseUrl]);
-
-    const updateGeneration = useCallback(async (
-        workflowId: string,
-        generateId: string,
-        body: Partial<Pick<GenerationEntry, 'status' | 'result' | 'generatedTime' | 'completedDate' | 'error'>>
-    ) => {
-        await updateGenerationApi(`${store.config.baseUrl}`, workflowId, generateId, body);
-        // Refresh generations after update
-        try {
-            const { generations } = await fetchGenerationsApi(`${store.config.baseUrl}`, workflowId);
-            setStore((prev) => ({ ...prev, generations }));
-        } catch {
-            // Non-fatal
-        }
-    }, [store.config.baseUrl, setStore]);
 
     // Delete a generation — drop it from the local list right away, then
     // confirm with a refresh (the delete also removes the .log trail on
@@ -414,12 +354,8 @@ export const DashboardStoreProvider: React.FC<{
             selectWorkflow,
             searchWorkflows,
             refreshWorkflows,
-            refreshQueue,
-            refreshStatus,
             refreshGenerations,
             fetchGeneration,
-            generateWorkflow,
-            updateGeneration,
             deleteGeneration
         }}>
             {children}

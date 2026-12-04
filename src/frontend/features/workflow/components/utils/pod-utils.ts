@@ -54,22 +54,7 @@ export function podButtonQueueBadge(pod: PodEntry, inFlight: number): string | n
     return String(inFlight);
 }
 
-/**
- * "Auto" load-balancer pick — the eligible pod with the SMALLEST in-flight
- * queue (the server-reported `queue` length — nothing is counted locally).
- * Eligibility mirrors the pod buttons themselves: status 'ready'
- * with a resolved pod_url (listed pods are alive — the server's registry
- * drops dead ones, so there is nothing local to strike against). Ties go to
- * the oldest pod (array order == spawn order). Null when nothing can take
- * a job — the Auto button stays disabled until a pod is ready.
- */
-export function pickLeastLoadedPod(pods: PodEntry[]): PodEntry | null {
-    let best: PodEntry | null = null;
-    for (const p of pods) {
-        if (p.status !== 'ready' || !p.pod_url) continue;
-        if (!best || p.queue.length < best.queue.length) {
-            best = p;
-        }
-    }
-    return best;
-}
+// NOTE: there is intentionally NO client-side placement helper here. "Auto"
+// used to pick the least-loaded pod in the browser; the server now owns that
+// decision (POST /workflows/:id/run with placement: 'auto'), and the dashboard
+// only needs to know whether ANY server-listed pod exists to show the button.

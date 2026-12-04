@@ -111,13 +111,13 @@ export type GenerationLogDialogProps = {
     copied: boolean;
     /** Copies the displayed text to the clipboard. */
     onCopy: () => void;
-    /** Opens the GPU picker and spawns a new pod for the failed snapshot. */
+    /** Opens the GPU picker; the server runs the failed generation on a new pod. */
     onGenerate?: () => void;
-    /** Queues the failed snapshot on a selected existing pod. */
+    /** Runs the failed generation on a selected existing server-listed pod. */
     onPodGenerate?: (pod: PodEntry) => void;
-    /** Existing server-listed pods that can accept the failed snapshot. */
+    /** Existing server-listed pods that can accept the failed generation. */
     pods?: PodEntry[];
-    /** Disables retry controls while the failed snapshot is being submitted. */
+    /** Disables retry controls while the run command is in flight. */
     actionBusy?: boolean;
     onClose: () => void;
 };
@@ -170,7 +170,8 @@ export const GenerationLogDialog: React.FC<GenerationLogDialogProps> = ({
                 {retryAvailable && (
                     <GenerationRetryActions data-testid="generation-log-retry-actions">
                         {/* Plus delegates GPU choice to the existing picker;
-                            the selected GPU then spawns a fresh pod. */}
+                            the selected GPU starts a server-side run with
+                            placement 'new'. */}
                         {onGenerate && (
                             <BtnPrimary
                                 className="sg-primary"
@@ -183,12 +184,11 @@ export const GenerationLogDialog: React.FC<GenerationLogDialogProps> = ({
                             </BtnPrimary>
                         )}
 
-                        {/* Each existing pod queues the same failed snapshot on
-                            its persistent ComfyUI websocket instead of spawning. */}
+                        {/* Each existing pod reuses that server-listed pod for
+                            the failed generation's rerun (placement 'reuse'). */}
                         {onPodGenerate && pods.map((pod) => {
-                            const isSpawning = pod.status === 'spawning';
                             const inFlight = pod.queue.length;
-                            const isLoading = isSpawning || inFlight > 0;
+                            const isLoading = inFlight > 0;
                             const letter = podLetter(pod.podNumber);
                             const borderColor = isLoading
                                 ? POD_RING_TRACK
@@ -202,12 +202,8 @@ export const GenerationLogDialog: React.FC<GenerationLogDialogProps> = ({
                                     key={pod.id}
                                     className={isLoading ? 'sg-hover sg-ring-loading' : 'sg-hover'}
                                     onClick={() => onPodGenerate(pod)}
-                                    disabled={actionBusy || isSpawning || !pod.pod_url}
-                                    title={
-                                        isSpawning
-                                            ? `Pod ${letter}${pod.gpu ? ` (${pod.gpu})` : ''} — starting up…`
-                                            : `Retry this generation on Pod ${letter} over the ComfyUI websocket`
-                                    }
+                                    disabled={actionBusy}
+                                    title={`Retry this generation on Pod ${letter} over the ComfyUI websocket`}
                                     borderStyle="solid"
                                     borderColor={borderColor}
                                     data-testid={`generation-log-pod-${pod.podNumber}`}

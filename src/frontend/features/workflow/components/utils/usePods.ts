@@ -1,66 +1,40 @@
-// Cloud pod lifecycle — pod creation/reuse for the New / GPU-labeled pod
-// / Auto buttons, and the server pod-list poll that owns pod button
-// liveness AND queue state.
+// Server-owned run controls — the dashboard side of the pod/run workflow.
 //
-// Extracted from the original CloudTab.tsx. Behaviour notes:
-//   - New is NEVER blocked: the GPU picker dialog (GpuSelectDialog) asks
-//     for a GPU from the API's available_gpus response, and every pick
-//     spawns a fresh pod for that GPU. Per-pod status lives on the pod
-//     button (labeled e.g. "4090" + a badge with the queued job count).
-//   - Pods accept concurrent jobs: each click queues another job; the
-//     server rides all of them on the pod's one persistent websocket and
-//     scopes events by prompt_id. "Auto" queues on the least-loaded ready
-//     pod (see pickLeastLoadedPod).
-//   - THE SERVER TRACKS EVERYTHING (pod-socket.ts): every cloud instance
-//     it created and each instance's queue (prompt ids, queued/running
-//     status, workflow/generation ids). The UI PULLS this from GET
-//     /v1/comfy/cloud and keeps NO queue bookkeeping of its own:
-//       * badge counts and the Auto balancer read each entry's
-//         server-reported `queue` length verbatim;
-//       * a successful submit triggers an immediate list refresh so the
-//         accepted job shows without waiting for the next poll tick;
-//       * the server terminates idle pods itself (empty queue + idle
-//         timeout) and unreachable pods (socket death) — both leave the
-//         list, so the buttons mirror the list and nothing else.
-//   - Run-state SETTLE (the done/error border ring): queue entries vanish
-//     server-side at the run's terminal event, so a poll sees "entry gone"
-//     but not WHY. The vanished generation ids are remembered in
-//     settleWatchRef (per pod) and evaluated against the generations poll:
-//     all settled → done, any failed → error, foreign ids (other
-//     workflows) → no local verdict. This is comparison of two API
-//     snapshots, not own state.
+// The dashboard is a VIEWER/CONTROLLER only. Every user action becomes ONE
+// intent payload on POST /v1/comfy/workflows/:id/run (api/comfy.ts
+// runWorkflow):
+//   - New / GPU pick → { prompt, gpu, placement: 'new' }
+//   - pod button     → { prompt, podUrl, placement: 'reuse' }
+//   - Auto           → { prompt, placement: 'auto' }
+//   - viewer rerun / failed retry → { sourceGenerationId, ...same placement }
+// The server resolves preferences, spawns/reuses the pod, creates the
+// generation, submits the prompt and advances the generation's `phase`.
+// The client never performs any of that (no preference fetch, no cloud
+// create, no cloud prompt, no generation snapshot create, no least-loaded
+// placement).
+//
+// What the UI still owns:
+//   - GET /v1/comfy/cloud polling: pod button liveness, GPU keys and the
+//     per-pod queue badge (server-tracked queue length, read verbatim).
+//   - The derived run-state RING on those buttons, settled only from the
+//     server's queue snapshot draining + the polled generation statuses.
+//   - Pod numbering/letters, used purely as display labels.
+// After a run is accepted (202) the hook refreshes the pod registry and the
+// generation list immediately so the server's new state appears without
+// waiting for the next poll tick.
 
 import React from 'react';
-import type { CloudPodListEntry, GenerationEntry, GenerationSummary } from '../../../../api';
+import type { CloudPodListEntry, GenerationEntry, GenerationSummary, WorkflowRunRequest } from '../../../../api';
 import { GPU_LIST_POLL_INTERVAL_MS } from '../../../../config';
-import { cloudCreate, cloudListPods, cloudPrompt, fetchPreferenceVariables } from '../../../../api';
+import { cloudListPods, runWorkflow } from '../../../../api';
 import type { UINode } from '@underload/comfy';
 import type { PodEntry, RunState } from './types';
-import { podLetter, pickLeastLoadedPod } from './pod-utils';
-import { replacePreferenceVariables } from './workflow-prompt';
-
-/**
- * Local-timestamp suffix for default generation names: YYYYMMDD-HHMMSS
- * (browser-local time — the same shape the server uses for its own
- * timestamped ids).
- */
-function localTimestampFile(date: Date): string {
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return (
-        date.getFullYear().toString() +
-        pad(date.getMonth() + 1) +
-        pad(date.getDate()) +
-        '-' +
-        pad(date.getHours()) +
-        pad(date.getMinutes()) +
-        pad(date.getSeconds())
-    );
-}
+import { podLetter } from './pod-utils';
 
 /**
  * Normalize a pod URL for cross-side comparisons. The server registry keys
- * pods by URL.toString() (a bare host gains a trailing slash), while the UI
- * stores the spawner's Location verbatim — raw string equality would miss.
+ * pods by URL.toString() (a bare host gains a trailing slash), while the
+ * server's run echo may carry either form — raw string equality would miss.
  */
 function normalizePodUrl(url: string): string {
     try {
@@ -70,14 +44,30 @@ function normalizePodUrl(url: string): string {
     }
 }
 
+/**
+ * A client-side document payload (v0.4/v1 editor format) — today's way to
+ * send the live editor page, or the viewer's input-fed copy of a target
+ * workflow, to the server as the run's `prompt`.
+ */
+export type GenerationSnapshot = Record<string, unknown>;
+
+/**
+ * Intent shared by every run control. Exactly one of the two is sent:
+ *   - sourceGenerationId — rerun/retry an existing generation; the server
+ *     already stores its document, so no prompt is uploaded;
+ *   - prompt — a document payload (live editor page or input-fed copy).
+ */
+export type RunIntent = {
+    prompt?: GenerationSnapshot;
+    sourceGenerationId?: string;
+};
+
 export type UsePodsParams = {
     baseUrl: string;
     /** The live editor tree — guards editor-driven runs (need a workflow). */
     nodes: UINode[];
     /** Id of the workflow being edited (store.selectedId). */
     editingWorkflowId: string | null;
-    /** Name of the workflow being edited — names new generations by default. */
-    workflowName: string | null;
     /**
      * Polled generations (store.generations) — the verdict source for
      * settling a pod's run state once its server-reported queue drains.
@@ -85,24 +75,17 @@ export type UsePodsParams = {
     generations: GenerationSummary[];
     /**
      * Serialize the CURRENT editor page (same snapshot Clone takes:
-     * raw json + widget edits + PROMPT field selection). This ORIGINAL
-     * workflow json is what gets snapshotted as the generation's stored
-     * `prompt` — kept lossless; the server converts it to the flat API
-     * prompt when submitting to a pod (POST /v1/comfy/cloud/prompt).
+     * raw json + widget edits + PROMPT field selection). Sent as the run's
+     * document payload; the server resolves preferences and converts it to
+     * the flat API prompt.
      */
     getCurrentRaw?: () => Record<string, unknown> | null;
-    generateWorkflow: (workflowId: string, prompt?: Record<string, unknown>, name?: string) => Promise<GenerationEntry>;
+    /**
+     * Store generation refresher — called immediately after the server
+     * accepts a run so the new entry appears before the next poll tick.
+     */
+    refreshGenerations?: (workflowId: string) => Promise<void>;
 };
-
-/**
- * Snapshot override for the result viewer's rerun buttons: the source
- * generation's stored original workflow json — resubmitted as-is, so
- * chained reruns always carry the same lossless document. Also used by
- * the viewer's Input-feeding path: an in-memory copy of another
- * workflow's document with the viewed image fed into its Input fields
- * (the generation is still recorded under the workflow being viewed).
- */
-export type GenerationSnapshot = Record<string, unknown>;
 
 /**
  * Verdict for a pod whose server-reported queue drained: all watched
@@ -186,12 +169,12 @@ function reconcilePodQueue(
     return { ...pod, queue: nextQueue };
 }
 
-export function usePods({ baseUrl, nodes, editingWorkflowId, workflowName, generations, getCurrentRaw, generateWorkflow }: UsePodsParams) {
+export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCurrentRaw, refreshGenerations }: UsePodsParams) {
     const [pods, setPods] = React.useState<PodEntry[]>([]);
     // GPU choices are server configuration, so the picker reads this state
     // from GET /v1/comfy/cloud instead of importing or duplicating secrets.
     const [availableGpus, setAvailableGpus] = React.useState<string[]>([]);
-    // Monotonic counter for naming generation pods ("#1", "#2", …)
+    // Monotonic counter for naming pod buttons ("A", "B", …) — display only.
     const podCounterRef = React.useRef(0);
     const podsRef = React.useRef(pods);
     podsRef.current = pods;
@@ -231,8 +214,8 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, workflowName, gener
     // GET /v1/comfy/cloud returns every pod whose persistent websocket the
     // server still holds, each with its server-tracked queue. The pod
     // buttons are a pure mirror:
-    //   * unknown listed pods are ADDED as ready buttons (spawned
-    //     elsewhere, page refresh) — queue included;
+    //   * unknown listed pods are ADDED as ready buttons (spawned by the
+    //     run orchestration, another client, or a page refresh);
     //   * local pods that STOP being listed are REMOVED (idle-timeout or
     //     unreachable termination — both are definitive server verdicts);
     //   * listed known pods get their `queue` replaced verbatim and their
@@ -252,9 +235,7 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, workflowName, gener
         // Additions are computed against the freshest state (ref) — a slow
         // poll must not re-add a pod the user lost since; the commit below
         // re-dedupes atomically.
-        const knownUrls = new Set(
-            podsRef.current.filter((p) => p.pod_url).map((p) => normalizePodUrl(p.pod_url))
-        );
+        const knownUrls = new Set(podsRef.current.map((p) => normalizePodUrl(p.pod_url)));
         const additions: PodEntry[] = [];
         for (const serverPod of serverPods) {
             const normalized = normalizePodUrl(serverPod.pod_url);
@@ -277,32 +258,22 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, workflowName, gener
         }
 
         setPods((prev) => {
-            // Removals: resolved pods the server stopped listing.
-            // Placeholders (pod_url === '' — create still in flight) are
-            // invisible to the server list and never judged.
-            const removed: PodEntry[] = [];
-            const kept = prev.filter((p) => {
-                if (!p.pod_url) return true;
-                if (serverUrls.has(normalizePodUrl(p.pod_url))) return true;
-                removed.push(p);
-                return false;
-            });
+            // Removals: pods the server stopped listing. The registry is the
+            // only liveness source — absence is a definitive server verdict.
+            const kept = prev.filter((p) => serverUrls.has(normalizePodUrl(p.pod_url)));
 
             // Queue reconcile: replace each kept pod's queue with the
             // server answer and settle/advance its run-state ring.
             const merged = kept.map((p) => {
-                if (!p.pod_url) return p;
                 const serverPod = serverByUrl.get(normalizePodUrl(p.pod_url));
                 if (!serverPod) return p;
                 return reconcilePodQueue(p, serverPod, generationsRef.current, settleWatchRef.current);
             });
 
             // Re-dedupe the additions against the commit-time state: a pod
-            // added between the fetch and this commit (spawn resolution,
-            // earlier poll) must not duplicate.
-            const prevUrls = new Set(
-                merged.filter((p) => p.pod_url).map((p) => normalizePodUrl(p.pod_url))
-            );
+            // added between the fetch and this commit (earlier poll) must
+            // not duplicate.
+            const prevUrls = new Set(merged.map((p) => normalizePodUrl(p.pod_url)));
             const fresh = additions.filter((a) => {
                 const normalized = normalizePodUrl(a.pod_url);
                 if (prevUrls.has(normalized)) return false;
@@ -311,19 +282,7 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, workflowName, gener
             });
 
             const queueChanged = merged.some((p, i) => p !== kept[i]);
-            if (removed.length === 0 && fresh.length === 0 && !queueChanged) return prev;
-            if (removed.length > 0) {
-                console.warn(
-                    `[Pods] Server no longer holds ${removed.length} pod(s) — removing button(s): ` +
-                        removed.map((p) => `Pod#${p.podNumber} (${p.pod_url})`).join(', ')
-                );
-            }
-            if (fresh.length > 0) {
-                console.log(
-                    `[Pods] Server reported ${fresh.length} unknown pod(s) — adding buttons: ` +
-                        fresh.map((a) => a.pod_url).join(', ')
-                );
-            }
+            if (kept.length === prev.length && fresh.length === 0 && !queueChanged) return prev;
             return [...merged, ...fresh];
         });
     }, [baseUrl]);
@@ -347,219 +306,97 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, workflowName, gener
         return () => clearInterval(interval);
     }, [refreshPods]);
 
-    // ── Run a generation on a cloud pod ────────────────────────────
-    // Shared by "New" (spawns a fresh pod), "#N" (reuses a pod), "Auto"
-    // (load-balances onto the least-loaded pod) and the result viewer's
-    // rerun buttons.
-    //
-    // 1. Takes the snapshot document: the CURRENT editor serialization
-    //    (every widget edit included) by default, or a stored generation's
-    //    own original workflow json for viewer reruns. Either way the
-    //    ORIGINAL workflow json — lossless.
-    // 2. Snapshots it via the workflow generation API (same place as
-    //    before: POST /v1/comfy/workflows/:id/generate, with the document
-    //    in the request body) — edited == stored == executed.
-    // 3. Submits the snapshot to POST /v1/comfy/cloud/prompt with the
-    //    pod_url + workflow/generation ids. THE SERVER converts the
-    //    workflow json to the flat API prompt (workflowToApiPrompt),
-    //    consumes the pod's stream and updates the generation json by
-    //    itself — this call returns immediately (202).
-    // 4. Client-side we are done: the server now owns the pod's queue
-    //    entry (extra_data carries the workflow/generation ids), so an
-    //    immediate pod-list refresh reflects the accepted job; the
-    //    continuous polls keep the queue + generations up to date.
-
-    const runGenerationOnPod = React.useCallback(
-        async (podUrl: string, podId?: string, generationOverride?: GenerationSnapshot) => {
-            const snapshot = generationOverride ?? getCurrentRaw?.() ?? null;
-            if (!editingWorkflowId || !snapshot) return;
-
-            // Resolve the default preference profile at the UI boundary so
-            // the server receives a self-contained workflow document rather
-            // than a second preference payload. A preference API outage is
-            // treated as an empty profile, which still removes every token.
-            let preferences: Record<string, unknown> = {};
-            try {
-                preferences = await fetchPreferenceVariables(baseUrl);
-            } catch {
-                preferences = {};
+    // ── The ONE run command ───────────────────────────────────────────
+    // Translate a RunIntent into the document/source half of the request.
+    // A source rerun sends NO prompt (the server owns the stored document);
+    // otherwise the explicit payload document wins, then the live editor.
+    const resolveIntent = React.useCallback(
+        (intent?: RunIntent): Pick<WorkflowRunRequest, 'prompt' | 'sourceGenerationId'> | null => {
+            if (intent?.sourceGenerationId) {
+                return { sourceGenerationId: intent.sourceGenerationId };
             }
-            const preparedSnapshot = replacePreferenceVariables(snapshot, preferences);
-
-            // Step 1+2 — snapshot the already-prepared workflow json into a
-            // generation file. The generation is named after the workflow +
-            // current local timestamp by default (the server falls back to
-            // its own timestamp id when no name is passed).
-            const generationName = workflowName ? `${workflowName}_${localTimestampFile(new Date())}` : undefined;
-            const generation = await generateWorkflow(editingWorkflowId, preparedSnapshot, generationName);
-            console.log(`[Generate] Created generation ${generation.id} — submitting to ${podUrl}`);
-
-            try {
-                // Step 3 — submit the already-prepared workflow and be done.
-                // The server owns the native websocket, the POST /prompt
-                // connection AND the pod's queue entry from this point; the
-                // client only mirrors the server answers.
-                await cloudPrompt(baseUrl, {
-                    pod_url: podUrl,
-                    prompt: generation.prompt,
-                    workflow_id: editingWorkflowId,
-                    generation_id: generation.id,
-                    extra_data: {
-                        workflow_id: editingWorkflowId,
-                        generation_id: generation.id
-                    }
-                });
-                // Accepted — pull the fresh queue NOW (the 202 already
-                // implies the server-side queue entry; the next poll tick
-                // is up to GPU_LIST_POLL_INTERVAL_MS away).
-                refreshPods().catch(() => undefined);
-            } catch (err: any) {
-                const message = err.message ?? String(err);
-                // Submission itself failed — surface an error on the
-                // button; the next successful poll still owns the truth.
-                if (podId) {
-                    setPods((prev) =>
-                        prev.map((p) =>
-                            p.id === podId && p.queue.length === 0
-                                ? { ...p, run: { status: 'error', events: [], message } }
-                                : p
-                        )
-                    );
-                }
-                throw err;
-            }
+            const document = intent?.prompt ?? getCurrentRaw?.() ?? null;
+            if (!document) return null;
+            return { prompt: document };
         },
-        [baseUrl, editingWorkflowId, workflowName, getCurrentRaw, generateWorkflow, refreshPods]
+        [getCurrentRaw]
     );
 
-    // ── New workflow ───────────────────────────────────────────────
-    // Creates a cloud pod first, then runs a new generation snapshot on it
-    // via POST /v1/comfy/cloud/prompt. The GPU is picked by the user in
-    // the New-pod dialog (GpuSelectDialog) — the button appears
-    // IMMEDIATELY on pick — in "spawning" state (spinner) while the
-    // pod_url is being resolved — then flips to ready. Clicking a ready
-    // pod button does the same thing but reuses that pod (skipping pod
-    // creation).
-    //
-    // New is NEVER blocked: every pick spawns a fresh pod, as fast
-    // as the user can click. Per-pod status (spawning, running, done/error)
-    // lives on the individual pod button, not on New.
-    //
-    // gpu: the GPU key chosen from the API-backed dialog — sent to
-    // POST /v1/comfy/cloud, whose server walks that GPU's spawner server
-    // list (comfyCloudServiceEndpoint) in order.
-    // generationOverride: rerun with a stored generation snapshot (result
-    // viewer) instead of building from the editor tree.
+    // Submit the intent and hand ownership to the server. The 202 answer is
+    // the ONLY client-side acknowledgement: from here on the pod registry
+    // and generation list are refreshed from server answers, and progress is
+    // rendered from the polled generation `phase`/status.
+    const submitRun = React.useCallback(
+        async (request: WorkflowRunRequest): Promise<GenerationEntry | null> => {
+            if (!editingWorkflowId) return null;
+            const generation = await runWorkflow(baseUrl, editingWorkflowId, request);
+            console.log(
+                `[Generate] Server accepted run ${generation.id} ` +
+                    `(phase=${generation.phase ?? 'unknown'}, pod=${generation.podUrl ?? 'pending'})`
+            );
+            // Server-owned state changed: pull the pod registry (spawn/reuse)
+            // and the generation list immediately, then let the polls continue.
+            refreshPods().catch(() => undefined);
+            refreshGenerations?.(editingWorkflowId).catch(() => undefined);
+            return generation;
+        },
+        [baseUrl, editingWorkflowId, refreshPods, refreshGenerations]
+    );
 
-    const handleGenerate = React.useCallback(async (gpu: string, generationOverride?: GenerationSnapshot) => {
-        if (!editingWorkflowId || (!generationOverride && nodes.length === 0)) return;
-
-        // Step 1 — register the pod entry immediately so the pod
-        // button shows up while the pod_url is still being resolved. The
-        // requested GPU is stored right away — the button labels itself
-        // from it even before the server answers.
-        podCounterRef.current += 1;
-        const podNumber = podCounterRef.current;
-        const podEntry: PodEntry = {
-            id: `gen-pod-${Date.now()}-${podNumber}`,
-            podNumber,
-            name: podLetter(podNumber),
-            gpu,
-            pod_url: '',
-            status: 'spawning',
-            queue: [],
-            run: { status: 'idle' }
-        };
-        setPods((prev) => [...prev, podEntry]);
-
-        // Step 2 — create the cloud pod on the requested GPU (the server
-        // falls through that GPU's spawner list and 503s when none can
-        // spawn it — the error text carries the per-server attempts).
-        console.log(`[Generate] Spawning Pod#${podNumber} on gpu=${gpu}...`);
-        let podUrl: string;
-        try {
-            const result = await cloudCreate(baseUrl, { gpu });
-            podUrl = result.pod_url;
-            if (!podUrl) {
-                throw new Error('Pod spawn response did not contain pod_url');
-            }
-        } catch (err: any) {
-            // Spawn failed — no pod_url ever existed; remove the button.
-            setPods((prev) => prev.filter((p) => p.id !== podEntry.id));
-            alert(`Failed to spawn ${gpu} pod: ${err.message ?? String(err)}`);
-            return;
-        }
-        console.log(`[Generate] Pod#${podNumber} spawned: ${podUrl} (ComfyUI websocket)`);
-
-        // Step 3 — pod_url exists: the pod is now usable. Merge race: the
-        // server pod-list poll may have already added this pod's button
-        // (normalized URL match) while the spawn request was in flight —
-        // drop that duplicate so exactly one button survives.
-        setPods((prev) => {
-            const normalized = normalizePodUrl(podUrl);
-            return prev
-                .filter((p) => p.id === podEntry.id || !p.pod_url || normalizePodUrl(p.pod_url) !== normalized)
-                .map((p) => (p.id === podEntry.id ? { ...p, pod_url: podUrl, status: 'ready' } : p));
-        });
-
-        // Step 4 — snapshot + submit for server-side processing.
-        // A failure here keeps the pod — its button shows the run error
-        // and stays reusable.
-        try {
-            await runGenerationOnPod(podUrl, podEntry.id, generationOverride);
-        } catch (err: any) {
-            alert(`Failed to generate: ${err.message ?? String(err)}`);
-        }
-    }, [nodes.length, editingWorkflowId, baseUrl, runGenerationOnPod]);
-
-    // ── Pod button: same as New but reuses an existing pod_url ─────
-    // NEVER blocked while running: each click queues ANOTHER job on the
-    // pod. The server marks each submission with its own prompt_id, tracks
-    // it in the pod's queue list, and demultiplexes the shared pod stream
-    // by it, so every generation json only receives its own job's events.
-    //
-    // generationOverride: rerun with a stored generation snapshot (result
-    // viewer) instead of building from the editor tree.
-
-    const handlePodGenerate = React.useCallback(
-        async (pod: PodEntry, generationOverride?: GenerationSnapshot) => {
-            if (!editingWorkflowId || (!generationOverride && nodes.length === 0)) return;
-            if (!pod.pod_url || pod.status !== 'ready') return;
+    // ── New / GPU pick: spawn a fresh pod on the chosen GPU ─────────
+    // gpu: the GPU key chosen from the API-backed dialog — sent to the run
+    // endpoint, whose server walks that GPU's spawner server list. The pod
+    // button appears when the server lists the pod, not before.
+    const handleGenerate = React.useCallback(
+        async (gpu: string, intent?: RunIntent) => {
+            // Editor-driven runs need a loaded workflow; source reruns and
+            // explicit document payloads carry their own document.
+            if (!editingWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
+            const documentIntent = resolveIntent(intent);
+            if (!documentIntent) return;
             try {
-                console.log(`[Pod#${pod.podNumber}] Queueing job on ${pod.pod_url}`);
-                await runGenerationOnPod(pod.pod_url, pod.id, generationOverride);
+                await submitRun({ ...documentIntent, gpu, placement: 'new' });
             } catch (err: any) {
                 alert(`Failed to generate: ${err.message ?? String(err)}`);
             }
         },
-        [nodes.length, editingWorkflowId, runGenerationOnPod]
+        [nodes.length, editingWorkflowId, resolveIntent, submitRun]
     );
 
-    // ── Auto button: queue on the least-loaded ready pod ───────────
-    // The load balancer — never spawns anything; just delegates to the
-    // pod button path with pickLeastLoadedPod's choice (least-loaded by
-    // the SERVER-REPORTED queue). No-ops when no pod is ready (the button
-    // renders disabled then anyway).
-    //
-    // generationOverride: rerun with a stored generation snapshot (result
-    // viewer) instead of building from the editor tree.
-
-    const handleAutoGenerate = React.useCallback(
-        async (generationOverride?: GenerationSnapshot) => {
-            // Read through the ref — a click must see the freshest queue
-            // depths, not the counts from the last render's closure.
-            const pod = pickLeastLoadedPod(podsRef.current);
-            if (!pod) {
-                console.log('[Auto] No ready pod — click "New" to spawn one first.');
-                return;
+    // ── Pod button: reuse a specific server-listed pod ──────────────
+    // Never blocked while running — the server queues each accepted run
+    // behind the others on the pod and tracks it in its own queue.
+    const handlePodGenerate = React.useCallback(
+        async (pod: PodEntry, intent?: RunIntent) => {
+            if (!editingWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
+            if (!pod.pod_url || pod.status !== 'ready') return;
+            const documentIntent = resolveIntent(intent);
+            if (!documentIntent) return;
+            try {
+                await submitRun({ ...documentIntent, podUrl: pod.pod_url, placement: 'reuse' });
+            } catch (err: any) {
+                alert(`Failed to generate: ${err.message ?? String(err)}`);
             }
-            console.log(
-                `[Auto] Pod#${pod.podNumber} picked — least loaded ` +
-                    `(${pod.queue.length} job${pod.queue.length !== 1 ? 's' : ''} in flight)`
-            );
-            await handlePodGenerate(pod, generationOverride);
         },
-        [handlePodGenerate]
+        [nodes.length, editingWorkflowId, resolveIntent, submitRun]
+    );
+
+    // ── Auto: let the SERVER choose the pod ─────────────────────────
+    // No client-side load balancing: the request says only "auto" and the
+    // server picks the least-loaded (or spawns) pod. The button's visibility
+    // is a separate presentation concern owned by the callers.
+    const handleAutoGenerate = React.useCallback(
+        async (intent?: RunIntent) => {
+            if (!editingWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
+            const documentIntent = resolveIntent(intent);
+            if (!documentIntent) return;
+            try {
+                await submitRun({ ...documentIntent, placement: 'auto' });
+            } catch (err: any) {
+                alert(`Failed to generate: ${err.message ?? String(err)}`);
+            }
+        },
+        [nodes.length, editingWorkflowId, resolveIntent, submitRun]
     );
 
     // Return the API-derived GPU keys with the pod handlers so the dashboard

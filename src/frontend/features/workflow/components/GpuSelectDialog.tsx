@@ -57,7 +57,7 @@ const GpuActions = styledComponent('div', {
 });
 
 export type GpuSelectDialogProps = {
-    /** The picked API-provided GPU key — handed to the spawn flow. */
+    /** The picked API-provided GPU key — sent as the run's `gpu` intent. */
     onSelect: (gpu: string) => void;
     onCancel: () => void;
     /** GPU keys returned by GET /v1/comfy/cloud, never a local fallback list. */

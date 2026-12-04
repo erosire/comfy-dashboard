@@ -111,8 +111,6 @@ const fixtures = vi.hoisted(() => {
 //   - fetchWorkflows: BootstrapLayer's bootstrap refresh
 //   - fetchWorkflow: the selection detail loader (WorkflowDashboard.tsx
 //     selectWorkflow flow)
-//   - fetchQueue/fetchStatus: store refresh hooks (defensive — nothing
-//     calls them on mount today, but a stray call must not hit the network)
 //   - cloudListPods: usePods' pod-registry poll (fires once on mount,
 //     then every GPU_LIST_POLL_INTERVAL_MS — cleared on unmount)
 vi.mock('../../api', async (importOriginal) => {
@@ -121,13 +119,6 @@ vi.mock('../../api', async (importOriginal) => {
         ...actual,
         fetchWorkflows: vi.fn(async () => ({ workflows: [fixtures.WORKFLOW_META] })),
         fetchWorkflow: vi.fn(async () => ({ workflow: fixtures.WORKFLOW_DETAIL })),
-        fetchQueue: vi.fn(async () => ({ queue: [] })),
-        fetchStatus: vi.fn(async () => ({
-            connected: true,
-            queueSize: 0,
-            activeJobs: 0,
-            uptime: 0
-        })),
         cloudListPods: vi.fn(async () => ({ available_gpus: [], pods: [] }))
     };
 });

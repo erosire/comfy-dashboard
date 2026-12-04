@@ -8,6 +8,8 @@
 //   3. Pending/processing rows stay inert (no log, no viewer yet).
 //   4. The GenerationLogDialog renders the fetched log in a read-only text
 //      box, wires its Copy button, and dismisses from the backdrop.
+//   5. Pending/processing generations render the SERVER-owned phase
+//      (preparing/spawning/submitting/running) in both views.
 // =============================================================================
 
 import React from 'react';
@@ -208,4 +210,62 @@ describe('GenerationLogDialog', () => {
         expect(onGenerate).toHaveBeenCalledTimes(1);
         expect(onPodGenerate).toHaveBeenCalledTimes(1);
     });
+});
+
+// ── Server-owned phase rendering ───────────────────────────────────────
+//
+// While the server prepares/spawns/submits/runs a generation, the OUTPUT
+// pane shows its phase next to the id (list) or in the thumbnail placeholder
+// (thumbs). Completed/failed rows keep their existing color/log behavior and
+// a pending row without a phase keeps the generic label.
+
+const spawningGen = makeGen({
+    id: 'gen-spawning',
+    status: 'pending',
+    phase: 'spawning',
+    completedDate: null,
+    generatedTime: null
+});
+const submittingGen = makeGen({
+    id: 'gen-submitting',
+    status: 'processing',
+    phase: 'submitting',
+    completedDate: null,
+    generatedTime: null
+});
+const runningGen = makeGen({
+    id: 'gen-running',
+    status: 'processing',
+    phase: 'running',
+    completedDate: null,
+    generatedTime: null
+});
+
+describe('GenerationsPane — server phase', () => {
+    it.each(['list', 'thumbs'] as const)(
+        '%s view renders the exact server phase for pending/processing generations',
+        (view) => {
+            render(
+                <GenerationsPane
+                    generations={[spawningGen, submittingGen, runningGen, pendingGen, okGen]}
+                    onOpenViewer={vi.fn()}
+                    onShowLog={vi.fn()}
+                    onDeleteGeneration={vi.fn()}
+                    view={view}
+                    isMobile={false}
+                    getResultMediaUrl={() => '/media'}
+                />
+            );
+
+            const phaseText = (id: string) =>
+                container.querySelector(`[data-testid="gen-phase-${id}"]`)?.textContent;
+
+            expect(phaseText(spawningGen.id)).toBe('spawning…');
+            expect(phaseText(submittingGen.id)).toBe('submitting…');
+            expect(phaseText(runningGen.id)).toBe('running…');
+            // No server phase reported / settled rows: nothing rendered.
+            expect(phaseText(pendingGen.id)).toBeUndefined();
+            expect(phaseText(okGen.id)).toBeUndefined();
+        }
+    );
 });

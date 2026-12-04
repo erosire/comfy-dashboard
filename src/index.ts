@@ -15,30 +15,25 @@ export {
     createWorkflow,
     updateWorkflow,
     deleteWorkflow,
-    fetchQueue,
-    queueWorkflow,
-    fetchStatus,
-    generateWorkflow,
+    runWorkflow,
     fetchGenerations,
     fetchGeneration,
-    updateGeneration,
+    deleteGeneration,
     generationResultUrl
 } from './frontend/api';
-export { cloudCreate, cloudListPods, cloudPrompt, cloudReadNdjson } from './frontend/api/cloud';
+export { cloudListPods } from './frontend/api/cloud';
 export type {
     WorkflowMeta,
     Workflow,
     WorkflowNode,
-    QueueItem,
-    ServerStatus,
     GenerationEntry,
     GenerationSummary,
+    GenerationPhase,
     GenerationResultItem,
-    GenerationResultMeta
+    GenerationResultMeta,
+    WorkflowRunRequest
 } from './frontend/api';
 export type {
-    CloudCreateRequest,
-    CloudCreateResult,
     CloudPodListEntry,
     CloudPodListResult,
     CloudStreamEvent

@@ -5,7 +5,7 @@
 // which offers the API-provided GPU keys (the server secret currently
 // configures a single 'Modal' key — see runtime/secret/private/modal/comfy.ts;
 // the fixtures below use illustrative '4090'/'6000' keys) and hands the
-// pick to usePods.handleGenerate (POST /v1/comfy/cloud with {gpu}).
+// pick to usePods.handleGenerate (the run command's `gpu` + placement 'new').
 //
 // Verifies:
 //   1. The dialog renders exactly the API-provided GPU options and reports the

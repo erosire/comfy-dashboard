@@ -15,22 +15,21 @@ import type { UINode, UIWidget } from '@underload/comfy';
  * websocket per pod, each with the server-tracked queue list). A pod the
  * server stops listing has a terminated socket (its reconnect schedule
  * already failed server-side) and its button is removed on the next poll —
-// there are no client-side probes, strikes, or error states.
+ * there are no client-side probes, strikes, or error states. Pod spawning is
+ * server-owned too: a button only exists once the server lists the pod, so
+ * every entry here is ready.
  */
 export type PodEntry = {
     id: string;
     podNumber: number;
     name: string;
-    /**
-     * Empty ONLY while the create request is in flight ('spawning') — the
-     * server list cannot judge such placeholders yet (the poll skips them).
-     */
     pod_url: string;
-    status: 'spawning' | 'ready';
+    /** Server-listed pods are always ready — spawning is server-owned now. */
+    status: 'ready';
     /**
-     * The GPU the pod was spawned on (for example, "4090" or "6000") — chosen in the
-     * New-pod dialog and sent to POST /v1/comfy/cloud as `gpu`. Drives the
-     * pod button's label ("4090" plus a badge with the queued job count).
+     * The GPU the pod was spawned on (for example, "4090" or "6000") — the
+     * server echoes it in the pod list. Drives the pod button's label
+     * ("4090" plus a badge with the queued job count).
      * Undefined only for pods predating GPU selection.
      */
     gpu?: string;
@@ -40,7 +39,7 @@ export type PodEntry = {
      * server's authoritative list (prompt ids, queued/running status,
      * workflow/generation ids). NEVER mutated client-side: submissions
      * appear via the immediate list refresh after the 202 accept, then via
-     * the regular poll. Badges and the Auto load balancer read its length.
+     * the regular poll. Badges read its length.
      */
     queue: CloudPodQueueEntry[];
 };

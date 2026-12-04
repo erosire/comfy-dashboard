@@ -1,5 +1,11 @@
 // API client for the ComfyUI dashboard endpoints.
 //
+// The dashboard is a VIEWER/CONTROLLER only: it sends user intent (the live
+// editor document, a source generation id, a GPU/pod, or "auto" placement)
+// in ONE run command and then renders server-owned state. Preference
+// resolution, pod spawn/reuse decisions, prompt submission and least-loaded
+// placement all happen server-side behind POST /workflows/:id/run.
+//
 // Routes (see src/server/endpoints/comfy-dashboard.yaml):
 //
 // Workflow collection:
@@ -11,11 +17,12 @@
 //   PATCH  /v1/comfy/workflows/:id   → { workflow: Workflow }
 //   DELETE /v1/comfy/workflows/:id   → { success: boolean, id: string }
 //
+// Generation orchestration (the single run command):
+//   POST   /v1/comfy/workflows/:id/run                     → 202 { generation: GenerationEntry }
+//
 // Generations (lightweight list + full single-entry fetch):
 //   GET    /v1/comfy/workflows/:id/generate                → { generations: GenerationSummary[] }
-//   POST   /v1/comfy/workflows/:id/generate                → { generation: GenerationEntry }
 //   GET    /v1/comfy/workflows/:id/generate/:generate_id   → { generation: GenerationEntry }
-//   PUT    /v1/comfy/workflows/:id/generate/:generate_id   → { generation: GenerationEntry }
 //   DELETE /v1/comfy/workflows/:id/generate/:generate_id   → { success: boolean, id: string }
 //
 // Generation result media (streamable binary — <img src> / <video src> ready):
@@ -23,14 +30,6 @@
 //
 // Generation log (the run's timestamped event trail, for debugging):
 //   GET    /v1/comfy/workflows/:id/generate/:generate_id/log           → { log: string }
-//
-// Queue (legacy helpers — this distribution's server has no queue endpoint):
-//   GET /v1/comfy/queue              → { queue: QueueItem[] }
-//   POST /v1/comfy/queue             → { id: string, message: string }
-//   DELETE /v1/comfy/queue/:id       → { success: boolean }
-//
-// Status (legacy helper — this distribution's server has no status endpoint):
-//   GET /v1/comfy/status             → { status: ServerStatus }
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -64,24 +63,19 @@ export type Workflow = WorkflowMeta & {
     raw: Record<string, unknown>; // the raw ComfyUI workflow JSON
 };
 
-export type QueueItem = {
-    id: string;
-    workflowId: string;
-    workflowName: string;
-    status: 'queued' | 'running' | 'completed' | 'failed';
-    queuedAt: string;
-    startedAt?: string;
-    completedAt?: string;
-    error?: string;
-};
-
-export type ServerStatus = {
-    connected: boolean;
-    queueSize: number;
-    activeJobs: number;
-    uptime: number;
-    version?: string;
-};
+/**
+ * Server-owned orchestration phase of a run. The server walks
+ * preparing → spawning → submitting → running → completed/failed; the
+ * dashboard renders it verbatim while a generation is pending/processing
+ * (no client-side phase inference).
+ */
+export type GenerationPhase =
+    | 'preparing'
+    | 'spawning'
+    | 'submitting'
+    | 'running'
+    | 'completed'
+    | 'failed';
 
 export type GenerationResultItem = {
     type: 'image' | 'video' | 'audio';
@@ -119,6 +113,20 @@ export type GenerationEntry = {
      */
     prompt: Record<string, unknown>;
     result: GenerationResultItem[];
+    /**
+     * Server-owned orchestration phase (see GenerationPhase) — where the
+     * server's run pipeline currently is. Optional so records written by an
+     * older server build still parse; render it only when present.
+     */
+    phase?: GenerationPhase;
+    /** True while the server holds a run request it has not finished preparing. */
+    runRequested?: boolean;
+    /** Pod URL the server spawned or reused for this run, once chosen. */
+    podUrl?: string;
+    /** ComfyUI prompt id assigned when the server submitted to the pod. */
+    promptId?: string;
+    /** ISO timestamp when the server started executing the run. */
+    startedDate?: string;
 };
 
 /**
@@ -145,6 +153,46 @@ export type GenerationSummary = {
     resultCount: number;
     /** Per-result display metadata — everything except the heavy url payload. */
     resultItems: GenerationResultMeta[];
+    /** Server-owned orchestration phase — rendered verbatim while pending. */
+    phase?: GenerationPhase;
+    /** True while the server holds a run request it has not finished preparing. */
+    runRequested?: boolean;
+    /** Pod URL the server spawned or reused for this run, once chosen. */
+    podUrl?: string;
+    /** ComfyUI prompt id assigned when the server submitted to the pod. */
+    promptId?: string;
+    /** ISO timestamp when the server started executing the run. */
+    startedDate?: string;
+};
+
+/**
+ * Body of the single run command — POST /workflows/:id/run.
+ *
+ * The dashboard sends USER INTENT only:
+ *   - `prompt` — the live editor document (v0.4/v1 editor format), sent as
+ *     a document payload for today's input-feeding/editor runs;
+ *   - `sourceGenerationId` — rerun/retry an existing generation (the server
+ *     already stores its document, so no prompt is sent);
+ *   - `gpu` + `placement: 'new'` — spawn a fresh pod on that GPU;
+ *   - `podUrl` + `placement: 'reuse'` — run on a specific existing pod;
+ *   - `placement: 'auto'` — let the server pick the least-loaded pod.
+ * Optional `name`, `profile` and `podUrl` are forwarded as-is when present.
+ */
+export type WorkflowRunRequest = {
+    /** Live editor document to run; omit for a stored/source generation. */
+    prompt?: Record<string, unknown>;
+    /** Existing generation id for rerun/retry — the server owns its document. */
+    sourceGenerationId?: string;
+    /** Optional generation name chosen by the caller. */
+    name?: string;
+    /** Optional preference profile resolved server-side. */
+    profile?: string;
+    /** GPU to spawn a fresh pod on (`placement: 'new'`). */
+    gpu?: string;
+    /** Explicit existing pod to reuse (`placement: 'reuse'`). */
+    podUrl?: string;
+    /** Placement intent — the server makes the actual pod decision. */
+    placement?: 'auto' | 'new' | 'reuse';
 };
 
 // ── API Functions ──────────────────────────────────────────────────────
@@ -249,108 +297,38 @@ export async function deleteWorkflow(
     return (await response.json()) as { success: boolean; id: string };
 }
 
-// Fetch the current queue.
-export async function fetchQueue(baseUrl: string): Promise<{ queue: QueueItem[] }> {
-    const response = await fetch(baseUrl);
-    if (!response.ok) {
-        let message = `Failed to fetch queue (HTTP ${response.status})`;
-        try {
-            const data = await response.json();
-            if (data?.error) message = data.error;
-        } catch { /* ignore */ }
-        throw new Error(message);
-    }
-    const data = await response.json() as { queue: QueueItem[] };
-    return { queue: Array.isArray(data.queue) ? data.queue : [] };
-}
-
-// Queue a workflow for generation.
-export async function queueWorkflow(
-    baseUrl: string,
-    body: { workflowId: string; params?: Record<string, unknown> }
-): Promise<{ id: string; message: string }> {
-    const response = await fetch(baseUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-    });
-    if (!response.ok) {
-        let message = `Failed to queue workflow (HTTP ${response.status})`;
-        try {
-            const data = await response.json();
-            if (data?.error) message = data.error;
-        } catch { /* ignore */ }
-        throw new Error(message);
-    }
-    return (await response.json()) as { id: string; message: string };
-}
-
-// Cancel a queue item.
-export async function cancelQueueItem(
-    baseUrl: string,
-    id: string
-): Promise<{ success: boolean }> {
-    const url = `${baseUrl}/${encodeURIComponent(id)}`;
-    const response = await fetch(url, { method: 'DELETE' });
-    if (!response.ok) {
-        let message = `Failed to cancel queue item (HTTP ${response.status})`;
-        try {
-            const data = await response.json();
-            if (data?.error) message = data.error;
-        } catch { /* ignore */ }
-        throw new Error(message);
-    }
-    return (await response.json()) as { success: boolean };
-}
-
-// Fetch server status.
-export async function fetchStatus(baseUrl: string): Promise<ServerStatus> {
-    const response = await fetch(baseUrl);
-    if (!response.ok) {
-        throw new Error(`Failed to fetch status (HTTP ${response.status})`);
-    }
-    return (await response.json()) as ServerStatus;
-}
-
-// Generate a workflow — creates a generation file on the server.
-// When `prompt` is provided it is snapshotted instead of the stored
-// workflow.json — the UI passes its serialized ORIGINAL workflow json
-// (v0.4/v1 editor format with every edit), so the generation captures
-// exactly the document visible at click time, lossless. The server
-// converts it to the flat API prompt when submitting to a pod.
-// When `name` is provided it names the generation (the server uses it as
-// the generation id after sanitizing it to a safe file base name); when
-// omitted, the server falls back to its timestamped default.
-export async function generateWorkflow(
+// ── Run command (the ONE orchestration call) ─────────────────────────
+//
+// POST /workflows/:id/run — accepts 202 with the freshly created generation
+// entry. The server owns everything after this point: preference
+// resolution, pod spawn/reuse (or least-loaded placement for 'auto'),
+// prompt submission and generation/log updates. The dashboard only polls
+// the server-owned generation/pod state to render progress.
+//
+// The request carries intent only:
+//   { prompt?, sourceGenerationId?, gpu?, podUrl?, placement?, name?, profile? }
+// JSON keys are camelCase (unlike the legacy cloud prompt body).
+export async function runWorkflow(
     baseUrl: string,
     workflowId: string,
-    prompt?: Record<string, unknown>,
-    name?: string
-): Promise<{ generation: GenerationEntry }> {
-    const url = `${baseUrl}/workflows/${encodeURIComponent(workflowId)}/generate`;
-    // Only attach a JSON body when at least one optional field is provided.
-    const payload: { prompt?: Record<string, unknown>; name?: string } = {};
-    if (prompt) payload.prompt = prompt;
-    if (name) payload.name = name;
-    const response = await fetch(
-        url,
-        Object.keys(payload).length > 0
-            ? {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(payload)
-              }
-            : { method: 'POST' }
-    );
+    request: WorkflowRunRequest
+): Promise<GenerationEntry> {
+    const url = `${baseUrl}/workflows/${encodeURIComponent(workflowId)}/run`;
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request)
+    });
     if (!response.ok) {
-        let message = `Failed to generate workflow (HTTP ${response.status})`;
+        let message = `Failed to run workflow (HTTP ${response.status})`;
         try {
             const data = await response.json();
             if (data?.error) message = data.error;
         } catch { /* ignore */ }
         throw new Error(message);
     }
-    return (await response.json()) as { generation: GenerationEntry };
+    const data = (await response.json()) as { generation: GenerationEntry };
+    return data.generation;
 }
 
 // Fetch all generations for a workflow (lightweight summaries — no prompt or
@@ -375,8 +353,11 @@ export async function fetchGenerations(
 }
 
 // Fetch a single generation's full data (prompt, result) by id.
-// Called when previewing a generation's outputs — the list endpoint only
-// returns lightweight summaries, so the full entry is fetched on demand.
+//
+// Read helper retained for the viewer's "Fork Workflow" action, which copies
+// the stored lossless document verbatim into a new workflow. Reruns/retries no
+// longer fetch it — they send `sourceGenerationId` to runWorkflow and the
+// server resubmits its own stored document.
 export async function fetchGeneration(
     baseUrl: string,
     workflowId: string,
@@ -413,10 +394,10 @@ export function generationResultUrl(
 
 // Fetch a generation's .log event trail — the timestamped line-per-event
 // record the server writes next to the generation json while it processes
-// the run (see POST /v1/comfy/cloud/prompt). Failed runs surface their
-// terminal error here; generations without a .log file get a trail
-// synthesized from their json (status + error), so a log always comes
-// back. Opened from a failed generation on the OUTPUT tab for debugging.
+// the run. Failed runs surface their terminal error here; generations
+// without a .log file get a trail synthesized from their json (status +
+// error), so a log always comes back. Opened from a failed generation on
+// the OUTPUT tab for debugging.
 export async function fetchGenerationLog(
     baseUrl: string,
     workflowId: string,
@@ -436,33 +417,9 @@ export async function fetchGenerationLog(
     return { log: typeof data.log === 'string' ? data.log : '' };
 }
 
-// Update a generation entry (PUT) — e.g. with results after agent completion.
-export async function updateGeneration(
-    baseUrl: string,
-    workflowId: string,
-    generateId: string,
-    body: Partial<Pick<GenerationEntry, 'status' | 'result' | 'generatedTime' | 'completedDate' | 'error'>>
-): Promise<{ generation: GenerationEntry }> {
-    const url = `${baseUrl}/workflows/${encodeURIComponent(workflowId)}/generate/${encodeURIComponent(generateId)}`;
-    const response = await fetch(url, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-    });
-    if (!response.ok) {
-        let message = `Failed to update generation (HTTP ${response.status})`;
-        try {
-            const data = await response.json();
-            if (data?.error) message = data.error;
-        } catch { /* ignore */ }
-        throw new Error(message);
-    }
-    return (await response.json()) as { generation: GenerationEntry };
-}
-
 // Delete a generation snapshot (json + its sibling .log event trail).
 // Deleting a still-processing generation does not cancel its pod run —
-// the server's background stream consumer simply stops updating the file.
+// the server's background orchestrator simply stops updating the file.
 export async function deleteGeneration(
     baseUrl: string,
     workflowId: string,
@@ -479,32 +436,4 @@ export async function deleteGeneration(
         throw new Error(message);
     }
     return (await response.json()) as { success: boolean; id: string };
-}
-
-// Poll a URL at intervals until a stop condition is met.
-export type PollFinalResult<T> =
-    | { status: 'data'; data: T }
-    | { status: 'error'; error: string }
-    | { status: 'stopped' };
-
-export async function pollLoop<T>(params: {
-    fetch: () => Promise<T>;
-    pollIntervalMs: number;
-    shouldStop: () => boolean;
-    onData: (data: T) => void;
-}): Promise<PollFinalResult<T>> {
-    const { fetch: fetchData, pollIntervalMs, shouldStop, onData } = params;
-
-    while (true) {
-        if (shouldStop()) return { status: 'stopped' };
-
-        try {
-            const data = await fetchData();
-            onData(data);
-        } catch (err) {
-            return { status: 'error', error: String(err) };
-        }
-
-        await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-    }
 }

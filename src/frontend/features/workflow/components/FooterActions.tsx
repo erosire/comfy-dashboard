@@ -5,28 +5,24 @@
 //           generations pane.
 //   Right — the generation controls, now shown on EVERY tab (PROMPT /
 //           JSON / OUTPUT): the primary New button (opens the GPU picker
-//           dialog — the picked GPU spawns a fresh pod), one GPU-labeled
-//           button per spawned pod (queue another generation on an
-//           existing pod, skipping pod creation), then the "Auto" load
-//           balancer at the very end (queues onto the least-loaded ready
-//           pod; visible only while such a pod exists). Example row:
+//           dialog — the picked GPU asks the server to spawn a fresh pod),
+//           one GPU-labeled button per server-listed pod (run on that pod),
+//           then the "Auto" placement at the very end (the SERVER picks the
+//           least-loaded pod; visible only while a pod exists). Example row:
 //           [+][4090][4090 + badge 3][6000 + badge 1][Auto].
 //
-// Pod buttons appear the moment a GPU is picked (loading border ring
-// while the pod_url resolves), labeled with the GPU name plus the queued
-// job count badge while busy ("3" = three jobs in flight). Every button
-// represents a native ComfyUI websocket connection and carries its own
-// status: circular loading while spawning / while jobs are in flight, and
-// a colored border for the last settled result. Button LIVENESS is owned
-// by the server pod-list poll in usePods (a pod whose socket the server
-// stopped holding simply disappears — no client-side probing).
+// Pod buttons appear when GET /v1/comfy/cloud lists the pod (the server owns
+// spawning), labeled with the GPU name plus the queued job count badge while
+// busy ("3" = three jobs in flight). Circular ring = jobs in flight; colored
+// border = last settled result. Button LIVENESS is owned by the server
+// pod-list poll in usePods (a pod whose socket the server stopped holding
+// simply disappears — no client-side probing).
 
 import React from 'react';
 import { theme } from '../../../styles';
 import { Btn, BtnPrimary, PodButton, PodQueueBadge } from './ui';
 import {
     POD_RING_TRACK,
-    pickLeastLoadedPod,
     podButtonLabel,
     podButtonQueueBadge,
     podLetter,
@@ -40,9 +36,9 @@ export type FooterActionsProps = {
     /** The loaded node count — New, Auto and pod buttons need a workflow. */
     nodeCount: number;
     onPodGenerate: (pod: PodEntry) => void;
-    /** Open the GPU picker (GpuSelectDialog) — the picked GPU spawns a pod. */
+    /** Open the GPU picker (GpuSelectDialog) — the picked GPU starts a run. */
     onGenerate: () => void;
-    /** Queue on the least-loaded ready pod (no-op target when none ready). */
+    /** Ask the server to place the run on the least-loaded pod. */
     onAutoGenerate: () => void;
     /** Active content tab controls whether the OUTPUT-only view toggle renders. */
     contentTab: EditorContentTab;
@@ -61,7 +57,9 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
     outputView,
     onOutputViewChange
 }) => {
-    const autoTarget = pickLeastLoadedPod(pods);
+    // Auto is a server-side placement: the button only needs to know that a
+    // server-listed pod exists. The least-loaded choice is NOT computed here.
+    const hasReadyPod = pods.length > 0;
     return (
         <div style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' as const }}>
             {/* The list/thumbnail control belongs only to the OUTPUT page;
@@ -86,11 +84,10 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
 
             {/* Right: New, the pod buttons, then Auto — generation controls
                 are available on every tab. New opens the GPU picker dialog
-                (GpuSelectDialog); the picked GPU spawns a fresh cloud pod,
-                snapshots the workflow, and streams the run back via POST
-                /v1/comfy/cloud/prompt. Never blocked — every pick spawns
-                another pod. Wrapped in an arrow — the handler takes NO
-                argument (the click event is not a rerun prompt override). */}
+                (GpuSelectDialog); the picked GPU sends placement 'new' to the
+                run endpoint, and the server spawns the pod. Wrapped in an
+                arrow — the handler takes NO argument (the click event is not
+                a rerun intent). */}
             <BtnPrimary
                 className="sg-primary"
                 onClick={() => onGenerate()}
@@ -100,16 +97,15 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
                 +
             </BtnPrimary>
 
-            {/* API-provided GPU labels with a numeric queue badge: queue another generation
-                on an existing native ComfyUI websocket. */}
+            {/* API-provided GPU labels with a numeric queue badge: reuse that
+                server-listed pod for the next run. */}
             {pods.map((p) => {
-                const isSpawning = p.status === 'spawning';
                 // The server-reported queue (GET /v1/comfy/cloud) is the
                 // ONLY in-flight source — nothing is counted client-side.
                 const inFlight = p.queue.length;
-                const isLoading = isSpawning || inFlight > 0;
+                const isLoading = inFlight > 0;
                 const letter = podLetter(p.podNumber);
-                const isDisabled = isSpawning || nodeCount === 0 || !p.pod_url;
+                const isDisabled = nodeCount === 0;
                 // Keep the settled run state and active queue state visible in
                 // the styled button while leaving the badge to show only N.
                 const borderColor = isLoading
@@ -126,11 +122,9 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
                         onClick={() => onPodGenerate(p)}
                         disabled={isDisabled}
                         title={
-                            isSpawning
-                                ? `Pod ${letter}${p.gpu ? ` (${p.gpu})` : ''} — starting up…`
-                                : inFlight > 0
-                                  ? `Pod ${letter} (ComfyUI websocket) — ${inFlight} job${inFlight !== 1 ? 's' : ''} ` +
-                                    `in flight on ${p.pod_url} — click to queue another`
+                            inFlight > 0
+                                ? `Pod ${letter} (ComfyUI websocket) — ${inFlight} job${inFlight !== 1 ? 's' : ''} ` +
+                                  `in flight on ${p.pod_url} — click to queue another`
                                 : `Queue a new generation on ${p.pod_url} over the ComfyUI websocket`
                         }
                         borderStyle="solid"
@@ -148,13 +142,12 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
                 );
             })}
 
-            {/* AUTO: the load balancer — queues the next generation on the
-                ready pod with the smallest in-flight queue (A02 → A03 when
-                A is the least loaded). Renders only while such a pod
-                exists; with no pods there's nothing to balance.
-                Wrapped in an arrow — the handler's optional first param is
-                a rerun prompt override, NOT the click event. */}
-            {autoTarget && (
+            {/* AUTO: server-side placement — the request says only "auto" and
+                the server picks the least-loaded pod. Renders only while a
+                server-listed pod exists; with no pods there's nothing to
+                balance. Wrapped in an arrow — the handler's optional first
+                param is a rerun intent, NOT the click event. */}
+            {hasReadyPod && (
                 <Btn
                     className="sg-hover"
                     onClick={() => onAutoGenerate()}
@@ -162,8 +155,7 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
                     title={
                         nodeCount === 0
                             ? 'Load a workflow first'
-                            : `Queue on Pod ${podLetter(autoTarget.podNumber)} — the least-loaded pod ` +
-                              `(${autoTarget.queue.length} job${autoTarget.queue.length !== 1 ? 's' : ''} in flight)`
+                            : 'Run on the least-loaded pod — chosen by the server'
                     }
                     data-testid="auto-generate"
                 >
