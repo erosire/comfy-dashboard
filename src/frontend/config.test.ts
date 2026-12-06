@@ -7,7 +7,15 @@
 
 import { describe, expect, it } from 'vitest';
 import { LOCAL_AREA_NETWORK_HOST_NAME, LOCAL_AREA_NETWORK_DATABASE_PORT } from '../config';
-import { GENERATION_STATUS_POLL_INTERVAL_MS, GPU_LIST_POLL_INTERVAL_MS, resolveDefaultBaseUrl } from './config';
+import {
+    BASE_URL_PARAM,
+    GENERATION_STATUS_POLL_INTERVAL_MS,
+    GPU_LIST_POLL_INTERVAL_MS,
+    isMixedContentBlocked,
+    resolveBaseUrl,
+    resolveBaseUrlOverride,
+    resolveDefaultBaseUrl
+} from './config';
 
 describe('frontend polling configuration', () => {
     it('uses a three-second interval for both server state lists', () => {
@@ -64,3 +72,48 @@ describe('resolveDefaultBaseUrl', () => {
 });
 
 
+
+describe('runtime baseUrl override', () => {
+    it('pins an HTTPS endpoint and trims trailing slashes', () => {
+        expect(resolveBaseUrl('dashboard.example.com', '?baseUrl=https://home.erosire.com/v1/comfy///')).toBe(
+            'https://home.erosire.com/v1/comfy'
+        );
+    });
+
+    it('accepts http and rejects every other scheme', () => {
+        expect(resolveBaseUrlOverride('?baseUrl=http://127.0.0.1:9000/v1/comfy')).toBe(
+            'http://127.0.0.1:9000/v1/comfy'
+        );
+        expect(resolveBaseUrlOverride('?baseUrl=javascript:alert(1)')).toBeNull();
+        expect(resolveBaseUrlOverride('?baseUrl=ftp://192.168.50.109/v1/comfy')).toBeNull();
+        expect(resolveBaseUrlOverride('?baseUrl=not a url')).toBeNull();
+        expect(resolveBaseUrlOverride('?baseUrl=')).toBeNull();
+    });
+
+    it('falls back to the host-aware default without an override', () => {
+        expect(resolveBaseUrlOverride('')).toBeNull();
+        expect(resolveBaseUrl('localhost', '')).toBe('http://localhost:9000/v1/comfy');
+        expect(resolveBaseUrl('dashboard.example.com', '')).toBe(
+            `http://${LOCAL_AREA_NETWORK_HOST_NAME}:9000/v1/comfy`
+        );
+    });
+
+    it('reads the production query parameter name', () => {
+        expect(BASE_URL_PARAM).toBe('baseUrl');
+    });
+});
+
+describe('isMixedContentBlocked', () => {
+    const LAN_API = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:9000/v1/comfy`;
+
+    it('flags a plain-http LAN API on an HTTPS page', () => {
+        expect(isMixedContentBlocked(LAN_API, 'https:')).toBe(true);
+    });
+
+    it('does not flag outbound HTTPS, HTTP pages or loopback', () => {
+        expect(isMixedContentBlocked('https://home.erosire.com/v1/comfy', 'https:')).toBe(false);
+        expect(isMixedContentBlocked(LAN_API, 'http:')).toBe(false);
+        expect(isMixedContentBlocked('http://localhost:9000/v1/comfy', 'https:')).toBe(false);
+        expect(isMixedContentBlocked('http://127.0.0.1:9000/v1/comfy', 'https:')).toBe(false);
+    });
+});

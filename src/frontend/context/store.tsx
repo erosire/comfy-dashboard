@@ -6,7 +6,7 @@
 // Uses plain React context + useState (same pattern as the story-generator).
 
 import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
-import { GENERATION_STATUS_POLL_INTERVAL_MS, resolveDefaultBaseUrl } from '../config';
+import { GENERATION_STATUS_POLL_INTERVAL_MS, getPageProtocol, isMixedContentBlocked, resolveBaseUrl } from '../config';
 import {
     deleteWorkflow as deleteWorkflowApi,
     fetchWorkflows,
@@ -143,8 +143,9 @@ type DashboardStoreContextValue = {
 const DEFAULT_CONFIG: DashboardStore['config'] = {
     // Host-aware default from frontend/config.ts: localhost-hosted pages keep
     // API calls on the localhost domain; LAN/domain-hosted pages (and
-    // non-browser imports) fall back to the LAN service IP.
-    baseUrl: resolveDefaultBaseUrl(),
+    // non-browser imports) fall back to the LAN service IP. An explicit
+    // `?baseUrl=` pins any other (including HTTPS) endpoint.
+    baseUrl: resolveBaseUrl(),
     // Keep the store's exposed timing metadata aligned with the generation
     // polling hook, whose actual interval is sourced from frontend/config.ts.
     pollIntervalMs: GENERATION_STATUS_POLL_INTERVAL_MS
@@ -195,9 +196,12 @@ export const DashboardStoreProvider: React.FC<{
                 loadWarning: undefined
             }));
         } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
             setStore((prev) => ({
                 ...prev,
-                loadWarning: `Could not reach server: ${err instanceof Error ? err.message : String(err)}`
+                loadWarning: isMixedContentBlocked(prev.config.baseUrl, getPageProtocol())
+                    ? `Could not reach server: ${reason}. This page is HTTPS but the server address is HTTP (${prev.config.baseUrl}), so the browser blocks it as mixed content. Open the dashboard over HTTP on the LAN, or pin an HTTPS endpoint with ?baseUrl=https://…`
+                    : `Could not reach server: ${reason}`
             }));
         }
     }, [store.config.baseUrl, setStore]);

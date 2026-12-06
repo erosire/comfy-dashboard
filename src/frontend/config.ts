@@ -9,9 +9,13 @@ import { LOCAL_AREA_NETWORK_HOST_NAME, LOCAL_AREA_NETWORK_DATABASE_PORT } from '
 
 // Fallback dashboard-service URL used when the page is NOT served from the
 // loopback domain — the LAN deployment address of the dashboard service.
-// Plain http: the underload service serves no TLS listener at all. Port 9000 is
-// the Rust-native gateway default, which is now also hosted by
+// Plain http: neither the TypeScript underload service nor the Rust
+// `typecrate-services` listener serves TLS by itself. Port 9000 is the
+// Rust-native gateway default, which is now also hosted by
 // `typecrate-services`, so the LAN address is reachable from another device.
+// On an HTTPS page the browser blocks this address as mixed content (and warns
+// about it first); point the page at an HTTPS endpoint -- a TLS proxy/tunnel in
+// front of the gateway, or a future TLS listener -- with `?baseUrl=` below.
 const LAN_BASE_URL = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:${LOCAL_AREA_NETWORK_DATABASE_PORT}/v1/comfy`;
 
 // Loopback dashboard-service URL used when the page IS served from localhost:
@@ -30,6 +34,68 @@ export const resolveDefaultBaseUrl = (hostname?: string): string => {
     const host = hostname ?? (typeof window === 'undefined' ? '' : window.location.hostname);
     return host === 'localhost' ? LOCALHOST_BASE_URL : LAN_BASE_URL;
 };
+
+// Runtime override: `?baseUrl=https://api.example/v1/comfy` (or any absolute
+// http/https URL) pins the dashboard service for this load. This is the escape
+// hatch for an HTTPS-hosted page: browsers block -- and warn about -- an HTTPS
+// page fetching the default plain-http LAN address (mixed content), so an
+// operator serving the API over TLS (its own listener, a reverse proxy or a
+// tunnel) points the page at that address without rebuilding the bundle.
+// The value is trusted only as a server ADDRESS; the page never sends it a
+// secret. Invalid values are ignored, so a crafted link cannot select a
+// non-http(s) scheme or an unparsable target.
+export const BASE_URL_PARAM = 'baseUrl';
+
+// Scheme + non-empty host only. Trailing slashes are trimmed because every
+// request builder appends `/workflows`, `/{id}` or `/cloud` directly.
+const normalizeBaseUrl = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.hostname.length === 0) {
+        return null;
+    }
+    return parsed.toString().replace(/\/+$/, '');
+};
+
+// The `?baseUrl=` override, or null when absent/invalid. `search` is
+// injectable so tests do not depend on the jsdom address bar.
+export const resolveBaseUrlOverride = (search?: string): string | null => {
+    const source = search ?? (typeof window === 'undefined' ? '' : window.location.search);
+    const raw = new URLSearchParams(source).get(BASE_URL_PARAM);
+    return raw === null ? null : normalizeBaseUrl(raw);
+};
+
+// The base URL the dashboard actually dials: the explicit override, else the
+// host-aware default above.
+export const resolveBaseUrl = (hostname?: string, search?: string): string =>
+    resolveBaseUrlOverride(search) ?? resolveDefaultBaseUrl(hostname);
+
+// Browser mixed-content rule: an HTTPS page can fetch HTTP only from loopback
+// (potentially trustworthy). A plain-http LAN address is blocked (and, until
+// the browser blocks it, warned about in the console exactly as the operator
+// sees it). Used to turn the bare "Failed to fetch" into an actionable message.
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
+
+export const isMixedContentBlocked = (baseUrl: string, pageProtocol: string): boolean => {
+    if (pageProtocol !== 'https:') return false;
+    try {
+        const parsed = new URL(baseUrl);
+        return parsed.protocol === 'http:' && !LOOPBACK_HOSTNAMES.has(parsed.hostname);
+    } catch {
+        return false;
+    }
+};
+
+// The page's own protocol, SSR-safe (a non-browser import is never a
+// mixed-content situation).
+export const getPageProtocol = (): string =>
+    typeof window === 'undefined' ? 'http:' : window.location.protocol;
 
 // The pod registry response contains the available GPUs and each pod's
 // server-managed in-flight prompt count, so this controls GPU/process-list

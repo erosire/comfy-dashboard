@@ -19,7 +19,7 @@ import { useStateHook } from '@presource/react';
 import type { WorkflowMeta } from '../../api';
 import { fetchWorkflow as fetchWorkflowApi, generationResultUrl } from '../../api';
 import { ComfyDashboard } from '../../components';
-import { resolveDefaultBaseUrl } from '../../config';
+import { resolveBaseUrl } from '../../config';
 import { useDashboardStore } from '../../context';
 import {
     DashboardHeaderControls,
@@ -58,7 +58,7 @@ export type WorkflowDashboardProps = {
 export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
     // Default mirrors the store's host-aware resolution (frontend/config.ts):
     // localhost pages use the localhost domain, everything else the LAN IP.
-    ({ baseUrl = resolveDefaultBaseUrl() }) => {
+    ({ baseUrl = resolveBaseUrl() }) => {
         const {
             store,
             createWorkflow,
