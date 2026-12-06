@@ -41,9 +41,10 @@ export const resolveDefaultBaseUrl = (hostname?: string): string => {
 // page fetching the default plain-http LAN address (mixed content), so an
 // operator serving the API over TLS (its own listener, a reverse proxy or a
 // tunnel) points the page at that address without rebuilding the bundle.
-// The value is trusted only as a server ADDRESS; the page never sends it a
-// secret. Invalid values are ignored, so a crafted link cannot select a
-// non-http(s) scheme or an unparsable target.
+// A link can therefore point the page at another API host, so only open
+// dashboard links you trust. Invalid values are ignored, so a crafted link
+// cannot select a non-http(s) scheme or an unparsable target; the dashboard
+// itself has no stored credential to leak.
 export const BASE_URL_PARAM = 'baseUrl';
 
 // Scheme + non-empty host only. Trailing slashes are trimmed because every
