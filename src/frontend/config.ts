@@ -9,7 +9,8 @@ import { LOCAL_AREA_NETWORK_HOST_NAME, LOCAL_AREA_NETWORK_DATABASE_PORT } from '
 
 // Fallback dashboard-service URL used when the page is NOT served from the
 // loopback domain — the LAN deployment address of the dashboard service.
-// Plain http: the underload service serves no TLS listener at all.
+// Plain http: the underload service serves no TLS listener at all. Port 6000 is
+// the Rust-native gateway default (TypeScript keeps 5000; both can run).
 const LAN_BASE_URL = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:${LOCAL_AREA_NETWORK_DATABASE_PORT}/v1/comfy`;
 
 // Loopback dashboard-service URL used when the page IS served from localhost:

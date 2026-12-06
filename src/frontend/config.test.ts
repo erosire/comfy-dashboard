@@ -21,8 +21,14 @@ describe('frontend polling configuration', () => {
 describe('resolveDefaultBaseUrl', () => {
     // Exact URLs resolved per host domain — the LAN fallback is the default,
     // localhost is the one domain that swaps the IP for the loopback name.
-    const LOCALHOST_URL = `http://localhost:${LOCAL_AREA_NETWORK_DATABASE_PORT}/v1/comfy`;
-    const LAN_URL = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:${LOCAL_AREA_NETWORK_DATABASE_PORT}/v1/comfy`;
+    // Literals pin the Rust gateway's port so a config drift cannot silently
+    // follow the constant.
+    const LOCALHOST_URL = 'http://localhost:6000/v1/comfy';
+    const LAN_URL = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:6000/v1/comfy`;
+
+    it('pins the Rust gateway default port', () => {
+        expect(LOCAL_AREA_NETWORK_DATABASE_PORT).toBe(6000);
+    });
 
     it('uses the localhost domain when the page host domain is localhost', () => {
         expect(resolveDefaultBaseUrl('localhost')).toBe(LOCALHOST_URL);

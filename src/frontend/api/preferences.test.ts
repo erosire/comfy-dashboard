@@ -4,7 +4,7 @@
 // body used by the runtime endpoint. No real server is contacted.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LOCAL_AREA_NETWORK_HOST_NAME, LOCAL_AREA_NETWORK_DATABASE_PORT } from '../../config';
+import { LOCAL_AREA_NETWORK_HOST_NAME } from '../../config';
 import {
     addPreferenceVariables,
     fetchPreferenceVariables,
@@ -22,8 +22,14 @@ afterEach(() => {
 
 describe('preferenceVariablesUrl', () => {
     it('keeps the configured host and port while switching to the preferences route', () => {
-        expect(preferenceVariablesUrl(`http://${LOCAL_AREA_NETWORK_HOST_NAME}:${LOCAL_AREA_NETWORK_DATABASE_PORT}/v1/comfy`)).toBe(
-            `http://${LOCAL_AREA_NETWORK_HOST_NAME}:${LOCAL_AREA_NETWORK_DATABASE_PORT}/v1/preferences/variables`
+        expect(preferenceVariablesUrl(`http://${LOCAL_AREA_NETWORK_HOST_NAME}:6000/v1/comfy`)).toBe(
+            `http://${LOCAL_AREA_NETWORK_HOST_NAME}:6000/v1/preferences/variables`
+        );
+    });
+
+    it('keeps preferences on the same loopback gateway origin', () => {
+        expect(preferenceVariablesUrl('http://localhost:6000/v1/comfy')).toBe(
+            'http://localhost:6000/v1/preferences/variables'
         );
     });
 
