@@ -23,11 +23,11 @@ describe('resolveDefaultBaseUrl', () => {
     // localhost is the one domain that swaps the IP for the loopback name.
     // Literals pin the Rust gateway's port so a config drift cannot silently
     // follow the constant.
-    const LOCALHOST_URL = 'http://localhost:6000/v1/comfy';
-    const LAN_URL = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:6000/v1/comfy`;
+    const LOCALHOST_URL = 'http://localhost:9000/v1/comfy';
+    const LAN_URL = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:9000/v1/comfy`;
 
-    it('pins the Rust gateway default port', () => {
-        expect(LOCAL_AREA_NETWORK_DATABASE_PORT).toBe(6000);
+    it('pins the Rust gateway port', () => {
+        expect(LOCAL_AREA_NETWORK_DATABASE_PORT).toBe(9000);
     });
 
     it('uses the localhost domain when the page host domain is localhost', () => {

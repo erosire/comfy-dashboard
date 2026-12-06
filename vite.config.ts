@@ -33,8 +33,11 @@ export default defineConfig({
         // ambient in src/vite-env.d.ts for `tsc --noEmit`.
         __APP_VERSION__: JSON.stringify(pkg.version),
     },
-    // Keep the development server on the requested dashboard port without affecting preview or production builds.
+    // Keep the development server on the requested dashboard port without affecting production builds.
+    // `host: true` publishes the dev server on every interface, so a browser on the LAN can load
+    // the dashboard and let it reach the Comfy service at the LAN address.
     server: {
+        host: true,
         port: 8100,
         // Never watch the service's shared writable data root: chokidar
         // holding files under temporary/database while the underload service
@@ -42,6 +45,10 @@ export default defineConfig({
         watch: {
             ignored: ['**/temporary/**']
         }
+    },
+    // `vite preview` has its own host setting; keep the built dashboard LAN-served too.
+    preview: {
+        host: true,
     },
     build: {
         outDir: 'dist',

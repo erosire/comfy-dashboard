@@ -7,10 +7,11 @@
 // /cloud or /cloud/prompt with a write body.
 //
 // All calls go through the dashboard service at baseUrl (default resolved by
-// frontend/config.ts resolveDefaultBaseUrl() — http://localhost:6000/v1/comfy
+// frontend/config.ts resolveDefaultBaseUrl() — http://localhost:9000/v1/comfy
 // when the page's host domain is localhost, otherwise the LAN deployment
-// http://192.168.50.109:6000/v1/comfy). Port 6000 is the Rust-native gateway;
-// the TypeScript service keeps 5000 so both can run concurrently.
+// http://192.168.50.109:9000/v1/comfy). Port 9000 is the Rust-native gateway,
+// hosted by `typecrate-services`; the TypeScript service keeps 5000 so both can
+// run concurrently.
 // See src/server/endpoints/comfy-dashboard.yaml.
 //
 // Routes:
