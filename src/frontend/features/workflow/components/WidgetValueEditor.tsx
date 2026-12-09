@@ -26,7 +26,7 @@ import {
     type PowerLoraEntry
 } from '@presource/comfy';
 import type { UINode, UIWidget } from '@presource/comfy';
-import { AutoGrowTextarea } from './AutoGrowTextarea';
+import { CopyableTextarea } from './CopyableTextarea';
 import { Badge } from './ui';
 import {
     clampWidgetNumber,
@@ -200,13 +200,14 @@ const Base64DataUriValue: React.FC<{
     if (showRaw) {
         return (
             <>
-                <AutoGrowTextarea
+                <CopyableTextarea
                     value={text}
                     onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
                     readOnly={false}
                     placeholder={placeholder}
                     title="Full base64 payload — large values make this field slow to render"
                     data-testid={testId}
+                    copyTestId={testId ? `${testId}-copy` : undefined}
                 />
                 <DataUriAction
                     type="button"
@@ -527,7 +528,7 @@ const JsonObjectDraftEditor: React.FC<{
 
     return (
         <>
-            <AutoGrowTextarea
+            <CopyableTextarea
                 value={draft}
                 onChange={(e) => commit(e.target.value)}
                 readOnly={false}
@@ -537,6 +538,7 @@ const JsonObjectDraftEditor: React.FC<{
                 }
                 style={isValid ? undefined : { borderColor: theme.danger }}
                 data-testid={testId ? `${testId}-draft` : undefined}
+                copyTestId={testId ? `${testId}-copy` : undefined}
             />
             <DataUriAction
                 type="button"
@@ -765,13 +767,14 @@ export const WidgetValueEditor: React.FC<{
     }
 
     return (
-        <AutoGrowTextarea
+        <CopyableTextarea
             value={text}
             onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
             readOnly={false}
             placeholder={def?.placeholder}
             title={title}
             data-testid={testId}
+            copyTestId={testId ? `${testId}-copy` : undefined}
         />
     );
 };

@@ -284,7 +284,10 @@ describe('WidgetValueEditor — STRING & fallbacks', () => {
 
         expect(container.querySelector<HTMLSelectElement>('select')).toBeNull();
         expect(container.querySelector<HTMLInputElement>('input[type=number]')).toBeNull();
-        expect(container.querySelector<HTMLButtonElement>('button')).toBeNull();
+        // The only button is the textarea's copy affordance — not a widget toggle.
+        const buttons = container.querySelectorAll<HTMLButtonElement>('button');
+        expect(buttons).toHaveLength(1);
+        expect(buttons[0].getAttribute('aria-label')).toBe('Copy text');
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('anything');
     });
 

@@ -4,6 +4,7 @@
 
 export * from './ui';
 export * from './AutoGrowTextarea';
+export * from './CopyableTextarea';
 export * from './WidgetValueEditor';
 export * from './SubgraphNodeCard';
 export * from './WorkflowNodeCard';
