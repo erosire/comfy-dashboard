@@ -12,16 +12,16 @@
 //
 // Viewer actions (optional, dashboard-wired):
 //   - Workflow dropdown (top-left): picks WHERE the viewed image is fed
-//     by Fork Workflow / the rerun buttons — "Default" uses the viewed
-//     image's own prompt; every other entry is a saved workflow that
-//     declares Inputs — the viewed image's base64 data stream is written
-//     into an in-memory copy of that workflow's marked Input fields
-//     (Data URI / Universal Data Input widgets). Selection only; the
-//     target workflow is never modified.
-//   - "Fork Workflow" (right of the dropdown): saves a new workflow —
-//     with "Default", a verbatim copy of the viewed image's snapshotted
-//     prompt; with an Input workflow selected, a copy of THAT workflow
-//     with the viewed image fed into its Input fields.
+//     by Fork / the rerun buttons — "Default" uses the viewed image's own
+//     prompt; every other entry is a saved workflow that declares Inputs —
+//     the viewed image's base64 data stream is written into an in-memory
+//     copy of that workflow's marked Input fields (Data URI / Universal Data
+//     Input widgets). Selection only; the target workflow is never modified.
+//   - "Fork" (right of the dropdown): saves a new workflow — with
+//     "Default", a verbatim copy of the viewed image's snapshotted prompt;
+//     with an Input workflow selected, a copy of THAT workflow with the
+//     viewed image fed into its Input fields. (Internally still the
+//     fork-workflow callback / viewer-fork-workflow test id.)
 //   - New + GPU-labeled pod buttons + Auto (bottom bar): rerun — New opens
 //     the GPU picker dialog and asks the server to spawn a pod on the picked
 //     GPU, each pod button reuses that server-listed pod, Auto (right end,
@@ -30,13 +30,20 @@
 //     with a dropdown target armed they send the fed document instead. They
 //     mirror the footer's generation controls, and the generation saves on
 //     the workflow being viewed.
+//   - Mobile: the X (top-right) is the ONLY always-visible control. The
+//     first tap anywhere else reveals the dropdown, Fork, rerun/pod bar,
+//     arrows and Delete; it must not close the viewer. Delete reports the
+//     current generationId and the parent closes the viewer before opening
+//     the confirmed generation-delete dialog (its overlay would otherwise
+//     sit above that z-index-1000 dialog).
 //
 // Extracted from the original CloudTab.tsx viewer modal.
 
 import React from 'react';
+import { styledComponent } from '@presource/react';
 import { CloseIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
-import { Btn, BtnPrimary, PodButton, PodQueueBadge } from './ui';
+import { Btn, BtnDanger, BtnPrimary, PodButton, PodQueueBadge } from './ui';
 import {
     POD_RING_TRACK,
     VIEWER_SWIPE_THRESHOLD_PX,
@@ -89,9 +96,27 @@ export type ResultViewerProps = {
     inputTargetId?: string | null;
     /** Change the dropdown selection. */
     onInputTargetChange?: (workflowId: string | null) => void;
+    /**
+     * Mobile-only Delete (bottom-right, revealed with the rest of the
+     * chrome): reports the CURRENT entry's generationId. The parent closes
+     * this viewer FIRST and then opens the existing confirmation dialog —
+     * the viewer overlay (z-index 2000) would otherwise sit above it
+     * (z-index 1000) and hold a stale pre-delete snapshot.
+     */
+    onDeleteGeneration?: (generationId: string) => void;
     /** True while an action resolves (disables the action buttons). */
     actionBusy?: boolean;
 };
+
+// Mobile Delete dock — anchored bottom-right. The rerun bar (below) yields
+// the right 100px on mobile so the destructive control never sits on top of
+// the pod buttons, even when that bar wraps on a narrow screen.
+const ViewerMobileDeleteDock = styledComponent('div', {
+    position: 'absolute',
+    right: 12,
+    bottom: 20,
+    zIndex: 1
+});
 
 export const ResultViewer: React.FC<ResultViewerProps> = ({
     isMobile,
@@ -109,11 +134,23 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
     inputTargets = [],
     inputTargetId = null,
     onInputTargetChange,
+    onDeleteGeneration,
     actionBusy = false
 }) => {
     const rootRef = React.useRef<HTMLDivElement>(null);
     // Touch-start point for swipe navigation (null while no gesture is live).
     const touchRef = React.useRef<{ x: number; y: number } | null>(null);
+    // Mobile chrome starts HIDDEN (except the top-right X): dropdown, Fork,
+    // rerun/pod bar, arrows and Delete appear on the first tap anywhere else.
+    // One-way reveal per viewer mount — the viewer unmounts on close, so no
+    // reset or persistence is needed. Desktop ignores this flag entirely.
+    const [mobileOptionsVisible, setMobileOptionsVisible] = React.useState(false);
+    const optionsVisible = !isMobile || mobileOptionsVisible;
+    // Reveal helper used by both the backdrop and the edge-to-edge content:
+    // on mobile the first tap only reveals; it never closes the viewer.
+    const revealMobileOptions = React.useCallback(() => {
+        if (isMobile) setMobileOptionsVisible(true);
+    }, [isMobile]);
     // Auto is a server-side placement: render it while any server-listed pod
     // exists. The least-loaded choice is NOT computed in the browser.
     const hasReadyPod = pods.length > 0;
@@ -146,7 +183,16 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 // and page scroll leaking from behind the modal.
                 touchAction: 'none'
             }}
-            onClick={onClose}
+            onClick={() => {
+                // Mobile: the first tap on the backdrop reveals the hidden
+                // chrome and NEVER closes the viewer (only X closes). Desktop
+                // keeps the existing backdrop-close behavior.
+                if (isMobile) {
+                    revealMobileOptions();
+                    return;
+                }
+                onClose();
+            }}
             onKeyDown={(e) => {
                 if (e.key === 'Escape') onClose();
                 if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
@@ -183,10 +229,12 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 if (absY >= absX) onNavigate(dy < 0 ? 1 : -1);
                 else onNavigate(dx < 0 ? 1 : -1);
             }}
+            data-testid="viewer-root"
             tabIndex={0}
         >
-            {/* Left arrow */}
-            {entriesCount > 1 && (
+            {/* Left arrow — hidden with the rest of the mobile chrome until
+                the reveal tap. */}
+            {optionsVisible && entriesCount > 1 && (
                 <button
                     onClick={(e) => {
                         e.stopPropagation();
@@ -217,9 +265,16 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 </button>
             )}
 
-            {/* Content — edge to edge on mobile, framed on desktop */}
+            {/* Content — edge to edge on mobile, framed on desktop.
+                On mobile a tap on the media itself REVEALS the hidden chrome
+                (and never closes the viewer); stopPropagation keeps the
+                backdrop handler out either way. */}
             <div
-                onClick={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                    e.stopPropagation();
+                    revealMobileOptions();
+                }}
+                data-testid="viewer-content"
                 style={
                     isMobile
                         ? {
@@ -298,8 +353,9 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 ) : null}
             </div>
 
-            {/* Right arrow */}
-            {entriesCount > 1 && (
+            {/* Right arrow — hidden with the rest of the mobile chrome until
+                the reveal tap. */}
+            {optionsVisible && entriesCount > 1 && (
                 <button
                     onClick={(e) => {
                         e.stopPropagation();
@@ -336,8 +392,15 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 the ✕ font glyph. */}
             {isMobile ? (
                 <button
-                    onClick={onClose}
+                    onClick={(e) => {
+                        // X is the one always-visible control: stop the tap
+                        // from reaching the root reveal handler — it ONLY
+                        // closes the viewer.
+                        e.stopPropagation();
+                        onClose();
+                    }}
                     aria-label="Close"
+                    data-testid="viewer-close"
                     style={{
                         position: 'absolute',
                         top: 12,
@@ -376,11 +439,12 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 ("Default" uses the viewed image's own prompt; a workflow
                 with Inputs arms feeding the viewed image's base64 stream
                 into an in-memory copy of that workflow — the target is
-                never modified), then "Fork Workflow" at its right: with
+                never modified), then "Fork" at its right: with
                 "Default" it saves a verbatim copy of the image's prompt;
                 with a target selected it saves a copy of THAT workflow
-                with the image fed into its Input fields. */}
-            {((inputTargets.length > 0 && onInputTargetChange) || onForkWorkflow) && (
+                with the image fed into its Input fields. Hidden on mobile
+                until the reveal tap. */}
+            {optionsVisible && ((inputTargets.length > 0 && onInputTargetChange) || onForkWorkflow) && (
                 <div
                     onClick={(e) => e.stopPropagation()}
                     style={{
@@ -464,7 +528,7 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                                 gap: 6
                             }}
                         >
-                            Fork Workflow
+                            Fork
                         </button>
                     )}
                 </div>
@@ -477,22 +541,27 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 pod; visible only while a pod exists). Mirrors the footer's
                 New/pod/Auto styling: loading ring while jobs are in flight,
                 settled-state border colors; every pod uses the native ComfyUI
-                websocket transport. */}
-            {onGenerate && (
+                websocket transport. Hidden on mobile until the reveal tap. */}
+            {optionsVisible && onGenerate && (
                 <div
                     onClick={(e) => e.stopPropagation()}
                     style={{
                         position: 'absolute',
+                        // Mobile: leave the right 100px to the revealed Delete
+                        // dock so the bottom-right destructive control never
+                        // overlaps the pod buttons. Desktop keeps the centered
+                        // bar unchanged.
                         bottom: 20,
-                        left: '50%',
-                        transform: 'translateX(-50%)',
+                        left: isMobile ? 12 : '50%',
+                        right: isMobile ? 100 : undefined,
+                        transform: isMobile ? 'none' : 'translateX(-50%)',
                         display: 'flex',
                         flexDirection: 'row',
                         alignItems: 'center',
                         justifyContent: 'center',
                         gap: 8,
                         flexWrap: 'wrap',
-                        maxWidth: '90vw',
+                        maxWidth: isMobile ? 'none' : '90vw',
                         padding: '8px 14px',
                         borderRadius: theme.radiusMd,
                         border: '1px solid rgba(255,255,255,0.25)',
@@ -582,6 +651,31 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                         </Btn>
                     )}
                 </div>
+            )}
+
+            {/* Mobile Delete — part of the revealed chrome (hidden with the
+                rerun bar etc. until the first tap), bottom-right while that
+                bar yields it the right edge. Like every other option it only
+                reports intent: the parent closes this viewer BEFORE opening
+                the confirmed generation-delete flow, because this overlay's
+                z-index (2000) is above the dialog's (1000) and the snapshot
+                held here becomes stale on delete. */}
+            {isMobile && optionsVisible && onDeleteGeneration && current && (
+                <ViewerMobileDeleteDock data-testid="viewer-delete-dock">
+                    <BtnDanger
+                        className="sg-danger"
+                        title="Delete this generation and all of its results"
+                        data-testid="viewer-delete"
+                        onClick={(e) => {
+                            // Do not independently close/reveal — Delete is a
+                            // normal option tap (the reveal is already on).
+                            e.stopPropagation();
+                            onDeleteGeneration(current.generationId);
+                        }}
+                    >
+                        Delete
+                    </BtnDanger>
+                </ViewerMobileDeleteDock>
             )}
         </div>
     );

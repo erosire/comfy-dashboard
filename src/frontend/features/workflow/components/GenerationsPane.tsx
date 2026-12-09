@@ -17,6 +17,10 @@
 //           mid-page).
 //
 // Shared conventions:
+//   - A generation's label is `title ?? id`: the name click opens the rename
+//     edit view (the id itself and every route/asset path stay stable), and
+//     a custom title replaces the id while keeping the time suffix. The name
+//     click stops propagation so it never opens the viewer/log.
 //   - The id text carries the status purely by color (green = completed
 //     with output, red = failed OR completed but produced no items,
 //     grey = pending/processing), with the generation time in brackets
@@ -136,7 +140,9 @@ const QueueItemName = styled('div')({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap' as const,
     flex: '1 1 auto',
-    minWidth: 0
+    minWidth: 0,
+    // The name is the rename affordance — click opens the edit modal.
+    cursor: 'pointer'
 });
 
 // GenDeleteBtn — compact ✕ at the far right of a generation's row.
@@ -294,7 +300,9 @@ const ThumbName = styled('span')({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap' as const,
     flex: '1 1 auto',
-    minWidth: 0
+    minWidth: 0,
+    // The name is the rename affordance — click opens the edit modal.
+    cursor: 'pointer'
 });
 
 // ── Media-kind badge ──────────────────────────────────────────────────
@@ -344,6 +352,12 @@ export type GenerationsPaneProps = {
     onOpenViewer: (generationId: string) => void;
     /** Opens the generation's .log event trail dialog (failed/error runs). */
     onShowLog: (generationId: string) => void;
+    /**
+     * Opens the rename edit view for a generation's DISPLAY title. The
+     * second argument is the title currently shown (`title ?? id`), used to
+     * seed the input (fully selected) — the id itself never changes.
+     */
+    onRenameGeneration: (generationId: string, currentTitle: string) => void;
     /** Asks to delete a generation (the caller confirms first — destructive). */
     onDeleteGeneration: (generationId: string) => void;
     /** Presentation mode — compact list rows or the thumbnail grid. */
@@ -358,6 +372,7 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
     generations,
     onOpenViewer,
     onShowLog,
+    onRenameGeneration,
     onDeleteGeneration,
     view,
     isMobile,
@@ -431,8 +446,19 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                         </ThumbMedia>
                     )}
                     <ThumbOverlay>
-                        <ThumbName title={tooltip} style={{ color: statusColor }}>
-                            {gen.id}
+                        <ThumbName
+                            title={tooltip}
+                            style={{ color: statusColor }}
+                            data-testid={`gen-rename-${gen.id}`}
+                            // Rename affordance: stop the card's open-viewer /
+                            // log handler from firing, and seed the edit view
+                            // with the currently displayed title (id fallback).
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onRenameGeneration(gen.id, gen.title ?? gen.id);
+                            }}
+                        >
+                            {gen.title ?? gen.id}
                             {gen.generatedTime && (
                                 <span style={{ color: theme.textFaint, fontWeight: 400 }}> ({gen.generatedTime})</span>
                             )}
@@ -528,8 +554,19 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                             </GenMenuBars>
                         </GenMenuGrip>
                         <GenDivider />
-                        <QueueItemName title={tooltip} style={{ color: statusColor }}>
-                            {gen.id}
+                        <QueueItemName
+                            title={tooltip}
+                            style={{ color: statusColor }}
+                            data-testid={`gen-rename-${gen.id}`}
+                            // Rename affordance: stop the row's open-viewer /
+                            // log handler from firing, and seed the edit view
+                            // with the currently displayed title (id fallback).
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onRenameGeneration(gen.id, gen.title ?? gen.id);
+                            }}
+                        >
+                            {gen.title ?? gen.id}
                             {gen.generatedTime && (
                                 <span style={{ color: theme.textFaint, fontWeight: 400 }}>
                                     {' '}

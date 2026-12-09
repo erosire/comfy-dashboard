@@ -78,6 +78,7 @@ function renderPane(
             generations={[failedGen, noOutputGen, okGen, pendingGen]}
             onOpenViewer={spies.onOpenViewer}
             onShowLog={spies.onShowLog}
+            onRenameGeneration={vi.fn()}
             onDeleteGeneration={vi.fn()}
             view={view}
             isMobile={false}
@@ -250,6 +251,7 @@ describe('GenerationsPane — server phase', () => {
                     generations={[spawningGen, submittingGen, runningGen, pendingGen, okGen]}
                     onOpenViewer={vi.fn()}
                     onShowLog={vi.fn()}
+                    onRenameGeneration={vi.fn()}
                     onDeleteGeneration={vi.fn()}
                     view={view}
                     isMobile={false}

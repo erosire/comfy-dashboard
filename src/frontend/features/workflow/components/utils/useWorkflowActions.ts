@@ -9,7 +9,7 @@
 // Extracted from the original CloudTab.tsx.
 
 import React from 'react';
-import type { Workflow, WorkflowMeta } from '../../../../api';
+import type { GenerationEntry, Workflow, WorkflowMeta } from '../../../../api';
 
 export type UseWorkflowActionsParams = {
     /** Id of the workflow being edited (store.selectedId). */
@@ -25,6 +25,11 @@ export type UseWorkflowActionsParams = {
     deleteWorkflow: (id: string) => Promise<void>;
     /** Deletes a generation snapshot of the workflow being edited. */
     deleteGeneration: (workflowId: string, generateId: string) => Promise<void>;
+    /**
+     * Renames a generation's display title (PUT .../generate/{id}).
+     * Resolves only once the server accepted the change.
+     */
+    updateGeneration: (workflowId: string, generateId: string, title: string) => Promise<GenerationEntry>;
     updateWorkflow: (
         id: string,
         body: { name?: string; description?: string; raw?: Record<string, unknown>; tags?: string[] }
@@ -41,6 +46,7 @@ export function useWorkflowActions({
     getCurrentRaw,
     deleteWorkflow,
     deleteGeneration,
+    updateGeneration,
     updateWorkflow,
     selectWorkflow,
     resetEditor
@@ -112,6 +118,73 @@ export function useWorkflowActions({
 
     const cancelDeleteGeneration = React.useCallback(() => setDeleteGenerationTarget(null), []);
 
+    // ── Rename generation (OUTPUT tab display title) ─────────────────
+    // Clicking a generation's NAME opens the same style of edit modal as the
+    // workflow title. The modal is seeded with the CURRENT display title
+    // (`title ?? id`) and selects it all, so Enter replaces the whole label.
+    // Blank/whitespace Enter is a CANCEL: close without calling the server,
+    // leaving the previous title (custom or id fallback) untouched.
+
+    // Id of the generation being renamed — null while the modal is closed.
+    const [generationRenameTarget, setGenerationRenameTarget] = React.useState<string | null>(null);
+    const [generationRenameValue, setGenerationRenameValue] = React.useState('');
+
+    // Monotonic rename-SESSION token. Opening, cancelling, blank-cancelling
+    // and submitting each claim a new session by bumping this ref; an awaited
+    // PUT may only close/clear/alert while its captured token is still current.
+    // A target-id comparison is NOT enough: reopening the SAME generation
+    // (cancel → click its name again) must also invalidate the old request.
+    // The stale HTTP request itself is never cancelled or rolled back — the
+    // server may still persist it; only this modal session is protected.
+    const generationRenameRequestRef = React.useRef(0);
+
+    const openGenerationRename = React.useCallback((generateId: string, currentTitle: string) => {
+        // A newly opened editor owns the modal from this point on, so any
+        // still-pending submit (same or different target) becomes stale.
+        generationRenameRequestRef.current += 1;
+        setGenerationRenameTarget(generateId);
+        setGenerationRenameValue(currentTitle);
+    }, []);
+
+    const submitGenerationRename = React.useCallback(async () => {
+        if (!editingWorkflowId || !generationRenameTarget) return;
+        // Claim this submit as the current session; an earlier in-flight
+        // submit can no longer close, clear, or alert over the state below.
+        const requestId = ++generationRenameRequestRef.current;
+        const trimmed = generationRenameValue.trim();
+        // Blank input means "cancel", NOT "reset to id" — no mutation.
+        if (!trimmed) {
+            setGenerationRenameTarget(null);
+            setGenerationRenameValue('');
+            return;
+        }
+        try {
+            await updateGeneration(editingWorkflowId, generationRenameTarget, trimmed);
+            // The user cancelled or opened another rename while this request
+            // was in flight — that newer session owns the modal, so a stale
+            // success must not close or clear its value. The PUT result was
+            // still mirrored into the store by updateGeneration (server truth).
+            if (requestId !== generationRenameRequestRef.current) return;
+            setGenerationRenameTarget(null);
+            setGenerationRenameValue('');
+        } catch (err: any) {
+            // A stale failure must not alert after the user moved on to a
+            // later rename session.
+            if (requestId !== generationRenameRequestRef.current) return;
+            // Keep the modal open with the entered text so the user can retry
+            // or cancel; the previous title is still the rendered one.
+            alert(`Failed to rename generation: ${err.message ?? String(err)}`);
+        }
+    }, [editingWorkflowId, generationRenameTarget, generationRenameValue, updateGeneration]);
+
+    const cancelGenerationRename = React.useCallback(() => {
+        // Closing the editor invalidates any in-flight submit for the same
+        // modal; a later open (even of the same generation) gets a new token.
+        generationRenameRequestRef.current += 1;
+        setGenerationRenameTarget(null);
+        setGenerationRenameValue('');
+    }, []);
+
     // ── Rename workflow ────────────────────────────────────────────
 
     const openRename = React.useCallback(() => {
@@ -149,6 +222,12 @@ export function useWorkflowActions({
         deleteGenerationTarget,
         handleDeleteGeneration,
         confirmDeleteGeneration,
-        cancelDeleteGeneration
+        cancelDeleteGeneration,
+        generationRenameTarget,
+        generationRenameValue,
+        setGenerationRenameValue,
+        openGenerationRename,
+        submitGenerationRename,
+        cancelGenerationRename
     };
 }

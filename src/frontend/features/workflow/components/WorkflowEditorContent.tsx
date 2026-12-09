@@ -59,6 +59,8 @@ export type WorkflowEditorContentProps = {
     onOpenViewer: (generationId: string) => void;
     /** Opens a failed/error generation's .log event trail dialog. */
     onShowGenerationLog: (generationId: string) => void;
+    /** Opens the rename edit view for a generation's display title. */
+    onRenameGeneration: (generationId: string, currentTitle: string) => void;
     /** Asks to delete a generation (confirmation dialog opened by the caller). */
     onDeleteGeneration: (generationId: string) => void;
     /** OUTPUT-tab presentation mode (list rows vs thumbnail grid). */
@@ -95,6 +97,7 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
     generations,
     onOpenViewer,
     onShowGenerationLog,
+    onRenameGeneration,
     onDeleteGeneration,
     outputView,
     getResultMediaUrl,
@@ -180,6 +183,7 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
                             generations={generations}
                             onOpenViewer={onOpenViewer}
                             onShowLog={onShowGenerationLog}
+                            onRenameGeneration={onRenameGeneration}
                             onDeleteGeneration={onDeleteGeneration}
                             view={outputView}
                             isMobile={isMobile}

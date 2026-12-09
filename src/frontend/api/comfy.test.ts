@@ -6,7 +6,7 @@
 // multi-step spawn/snapshot/submit sequence.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runWorkflow } from './comfy';
+import { runWorkflow, updateGeneration } from './comfy';
 import type { GenerationEntry } from './comfy';
 
 beforeEach(() => {
@@ -109,5 +109,55 @@ describe('runWorkflow', () => {
                 placement: 'new'
             })
         ).rejects.toThrow('no spawner for gpu 4090');
+    });
+});
+
+// ── Generation rename (display title only) ─────────────────────────────
+//
+// PUT .../generate/{generateId} with exactly `{ title }` — the same
+// update-generation route convention as the server (merged field, updated
+// full entry back). The id/routes/result paths/log stay untouched.
+describe('updateGeneration', () => {
+    it('PUTs the trimmed display title and returns the merged generation entry', async () => {
+        const renamed: GenerationEntry = {
+            ...generation,
+            title: 'Portrait sweep'
+        };
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify({ generation: renamed }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        const result = await updateGeneration('http://dashboard.example/v1/comfy', 'workflow 1', 'generate 1', {
+            title: 'Portrait sweep'
+        });
+
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            [
+                'http://dashboard.example/v1/comfy/workflows/workflow%201/generate/generate%201',
+                {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ title: 'Portrait sweep' })
+                }
+            ]
+        ]);
+        expect(result).toEqual({ generation: renamed });
+        expect(result.generation.title).toBe('Portrait sweep');
+    });
+
+    it('throws the server error message when the rename is rejected', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify({ error: 'generation not found' }), {
+                status: 404,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        await expect(
+            updateGeneration('http://dashboard.example/v1/comfy', 'workflow-1', 'missing', { title: 'x' })
+        ).rejects.toThrow('generation not found');
     });
 });

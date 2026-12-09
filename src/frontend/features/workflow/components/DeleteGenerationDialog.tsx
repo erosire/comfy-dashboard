@@ -38,6 +38,10 @@ export const DeleteGenerationDialog: React.FC<DeleteGenerationDialogProps> = ({ 
                 borderRadius: theme.radiusLg,
                 padding: 20,
                 minWidth: 320,
+                // Cap the panel so the long deletion message wraps into a
+                // compact centered card instead of stretching to the full
+                // viewport width.
+                maxWidth: 480,
                 boxShadow: '0 8px 32px rgba(0,0,0,0.4)'
             }}
         >

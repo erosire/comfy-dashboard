@@ -29,6 +29,7 @@ import {
     GenerationLogDialog,
     GpuSelectDialog,
     PreferencesDialog,
+    RenameGenerationDialog,
     RenameWorkflowDialog,
     ResultViewer,
     WorkflowEditorContent,
@@ -69,6 +70,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             searchWorkflows,
             refreshGenerations,
             fetchGeneration,
+            updateGeneration,
             deleteGeneration
         } = useDashboardStore();
 
@@ -123,7 +125,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         // ── Viewer rerun / create-workflow actions ────────────────────
         // Reruns no longer upload a fetched prompt: the viewer sends the
         // viewed generation's id and the server resubmits its stored document.
-        // The full entry is fetched on demand ONLY for "Fork Workflow", which
+        // The full entry is fetched on demand ONLY for "Fork", which
         // copies that stored document verbatim into a new workflow; the copy
         // is cached per generation id while the workflow stays selected.
 
@@ -147,7 +149,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                 if (!editingWorkflowId) return null;
                 const full = await fetchGeneration(editingWorkflowId, generationId);
                 // The stored prompt IS the original workflow json — a lossless
-                // document copied byte-for-byte by "Fork Workflow". Reruns do
+                // document copied byte-for-byte by "Fork". Reruns do
                 // NOT read it; they send sourceGenerationId to the server.
                 const snapshot: GenerationSnapshot = full.prompt;
                 viewerSnapshotCacheRef.current.set(generationId, snapshot);
@@ -375,10 +377,24 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             getCurrentRaw: editor.serializeCurrentRaw,
             deleteWorkflow,
             deleteGeneration,
+            updateGeneration,
             updateWorkflow,
             selectWorkflow,
             resetEditor: editor.resetEditor
         });
+
+        // Viewer's mobile Delete: close the viewer FIRST, then hand the
+        // current generationId to the existing confirmed-delete flow. The
+        // viewer overlay is z-index 2000 (above the dialog's 1000) and it
+        // holds a pre-delete snapshot, so leaving it open would hide the
+        // confirmation and keep stale media on screen.
+        const handleViewerDeleteGeneration = React.useCallback(
+            (generationId: string) => {
+                viewer.closeViewer();
+                actions.handleDeleteGeneration(generationId);
+            },
+            [viewer.closeViewer, actions.handleDeleteGeneration]
+        );
 
         // ── Sidebar & search ──────────────────────────────────────────
 
@@ -479,6 +495,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                             generations={store.generations}
                             onOpenViewer={viewer.openViewer}
                             onShowGenerationLog={generationLog.openGenerationLog}
+                            onRenameGeneration={actions.openGenerationRename}
                             onDeleteGeneration={actions.handleDeleteGeneration}
                             outputView={outputView}
                             getResultMediaUrl={getResultMediaUrl}
@@ -519,6 +536,19 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                         onChange={actions.setRenameValue}
                         onSubmit={actions.submitRename}
                         onCancel={actions.cancelRename}
+                    />
+                )}
+
+                {/* Generation rename dialog (OUTPUT tab name click) — same
+                    edit-view style as the workflow title, with the full
+                    current display title selected. Blank Enter cancels in
+                    the action layer without mutating the title. */}
+                {actions.generationRenameTarget && (
+                    <RenameGenerationDialog
+                        value={actions.generationRenameValue}
+                        onChange={actions.setGenerationRenameValue}
+                        onSubmit={actions.submitGenerationRename}
+                        onCancel={actions.cancelGenerationRename}
                     />
                 )}
 
@@ -584,6 +614,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                         inputTargets={inputTargets}
                         inputTargetId={viewerInputTargetId}
                         onInputTargetChange={setViewerInputTargetId}
+                        onDeleteGeneration={handleViewerDeleteGeneration}
                         actionBusy={viewerActionBusy}
                     />
                 )}

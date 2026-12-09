@@ -15,6 +15,7 @@ import {
     updateWorkflow as updateWorkflowApi,
     fetchGenerations as fetchGenerationsApi,
     fetchGeneration as fetchGenerationApi,
+    updateGeneration as updateGenerationApi,
     deleteGeneration as deleteGenerationApi
 } from '../api';
 import type { WorkflowMeta, Workflow, GenerationEntry, GenerationSummary } from '../api';
@@ -133,10 +134,17 @@ type DashboardStoreContextValue = {
     refreshGenerations: (workflowId: string) => Promise<void>;
     /**
      * Read one generation's full entry (prompt + result). Only the viewer's
-     * "Fork Workflow" copy path needs the stored document now — runs send
+     * "Fork" copy path needs the stored document now — runs send
      * sourceGenerationId and the server resubmits its own copy.
      */
     fetchGeneration: (workflowId: string, generateId: string) => Promise<GenerationEntry>;
+    /**
+     * Rename a generation's DISPLAY title (PUT .../generate/{id} `{ title }`).
+     * Resolves with the updated entry only after the server accepted the
+     * change, then mirrors the persisted title into the local list so the
+     * OUTPUT pane updates without waiting for the next poll.
+     */
+    updateGeneration: (workflowId: string, generateId: string, title: string) => Promise<GenerationEntry>;
     deleteGeneration: (workflowId: string, generateId: string) => Promise<void>;
 };
 
@@ -149,6 +157,44 @@ const DEFAULT_CONFIG: DashboardStore['config'] = {
     // Keep the store's exposed timing metadata aligned with the generation
     // polling hook, whose actual interval is sourced from frontend/config.ts.
     pollIntervalMs: GENERATION_STATUS_POLL_INTERVAL_MS
+};
+
+// ── Generation rename sequencing ─────────────────────────────────────
+// A list poll can already be in flight when a rename PUT succeeds: the poll
+// started before acceptance and resolves after the local mirror with server
+// data that predates the rename. Each confirmed rename takes a strictly
+// increasing epoch and remembers the persisted title. A list request records
+// the epoch it started at, and the response overlays ONLY titles confirmed
+// after that request started. A request that starts after every confirmation
+// replaces the list wholesale, so a legitimately newer server title is never
+// hidden and no override survives beyond the pre-confirmation response.
+type ConfirmedGenerationTitle = { epoch: number; title: string };
+
+const generationTitleKey = (workflowId: string, generateId: string): string =>
+    // NUL separator — cannot occur in ids, so workflow/generation pairs stay
+    // unambiguous.
+    `${workflowId}\u0000${generateId}`;
+
+/**
+ * Apply a list response that may predate one or more confirmed renames.
+ * Fast path (no rename confirmed since the request started) keeps the server
+ * array as-is. Otherwise only summaries whose confirmed epoch is newer than
+ * the request start get the confirmed title; membership, status and every
+ * other list field remain server-owned.
+ */
+const mergeConfirmedGenerationTitles = (
+    generations: GenerationSummary[],
+    workflowId: string,
+    requestEpoch: number,
+    confirmedTitles: Map<string, ConfirmedGenerationTitle>,
+    currentEpoch: number
+): GenerationSummary[] => {
+    if (requestEpoch === currentEpoch) return generations;
+    return generations.map((generation) => {
+        const confirmed = confirmedTitles.get(generationTitleKey(workflowId, generation.id));
+        if (!confirmed || confirmed.epoch <= requestEpoch) return generation;
+        return { ...generation, title: confirmed.title };
+    });
 };
 
 const DashboardStoreContext = createContext<DashboardStoreContextValue | null>(null);
@@ -171,6 +217,12 @@ export const DashboardStoreProvider: React.FC<{
         (updater: (prev: DashboardStore) => DashboardStore) => setStoreState((prev) => updater(prev)),
         []
     );
+
+    // Rename sequencing state (see the helpers above DEFAULT_CONFIG). Refs
+    // keep it out of render state: bumps never need to re-render, and a poll
+    // can read the values when its response lands.
+    const generationRenameEpochRef = useRef(0);
+    const confirmedGenerationTitlesRef = useRef(new Map<string, ConfirmedGenerationTitle>());
 
     // Persist selectedId whenever it changes.
     useEffect(() => {
@@ -315,9 +367,21 @@ export const DashboardStoreProvider: React.FC<{
     );
 
     const refreshGenerations = useCallback(async (workflowId: string) => {
+        // Snapshot the rename epoch BEFORE the request leaves: anything
+        // confirmed while this list call is in flight postdates its payload.
+        const requestEpoch = generationRenameEpochRef.current;
         try {
             const { generations } = await fetchGenerationsApi(`${store.config.baseUrl}`, workflowId);
-            setStore((prev) => ({ ...prev, generations }));
+            setStore((prev) => ({
+                ...prev,
+                generations: mergeConfirmedGenerationTitles(
+                    generations,
+                    workflowId,
+                    requestEpoch,
+                    confirmedGenerationTitlesRef.current,
+                    generationRenameEpochRef.current
+                )
+            }));
         } catch {
             // Non-fatal
         }
@@ -326,11 +390,46 @@ export const DashboardStoreProvider: React.FC<{
     // Fetch a single generation's full data (prompt + result). The list
     // endpoint returns lightweight summaries, result media streams via
     // generationResultUrl(), and runs send sourceGenerationId — the one
-    // remaining consumer is the viewer's "Fork Workflow" verbatim copy.
+    // remaining consumer is the viewer's "Fork" verbatim copy.
     const fetchGeneration = useCallback(async (workflowId: string, generateId: string): Promise<GenerationEntry> => {
         const { generation } = await fetchGenerationApi(`${store.config.baseUrl}`, workflowId, generateId);
         return generation;
     }, [store.config.baseUrl]);
+
+    // Rename a generation's display title. The response is the merged full
+    // entry (including the persisted `title`); mirror that title into the
+    // local summaries so the OUTPUT pane updates immediately. The next list
+    // poll still owns the authoritative value — EXCEPT for a poll that was
+    // already in flight when this PUT was accepted: refreshGenerations uses
+    // the epoch recorded here to keep that pre-rename payload from restoring
+    // the old title. A failed request throws and leaves the local list
+    // untouched (the original title stays visible).
+    const updateGeneration = useCallback(
+        async (workflowId: string, generateId: string, title: string): Promise<GenerationEntry> => {
+            const { generation } = await updateGenerationApi(`${store.config.baseUrl}`, workflowId, generateId, {
+                title
+            });
+            // Confirmed display title. The server contract returns `title`,
+            // but if a response unexpectedly omits it, keep the title we just
+            // submitted locally instead of regressing to the id fallback; the
+            // request/response contract itself is unchanged.
+            const confirmedTitle = generation.title ?? title;
+            // Take the new epoch and remember the confirmed title BEFORE the
+            // state update, so any in-flight poll that resolves afterwards
+            // sees that its payload predates this confirmation.
+            const epoch = ++generationRenameEpochRef.current;
+            confirmedGenerationTitlesRef.current.set(generationTitleKey(workflowId, generateId), {
+                epoch,
+                title: confirmedTitle
+            });
+            setStore((prev) => ({
+                ...prev,
+                generations: prev.generations.map((g) => (g.id === generateId ? { ...g, title: confirmedTitle } : g))
+            }));
+            return generation;
+        },
+        [store.config.baseUrl, setStore]
+    );
 
     // Delete a generation — drop it from the local list right away, then
     // confirm with a refresh (the delete also removes the .log trail on
@@ -360,6 +459,7 @@ export const DashboardStoreProvider: React.FC<{
             refreshWorkflows,
             refreshGenerations,
             fetchGeneration,
+            updateGeneration,
             deleteGeneration
         }}>
             {children}

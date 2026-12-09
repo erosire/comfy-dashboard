@@ -23,6 +23,7 @@
 // Generations (lightweight list + full single-entry fetch):
 //   GET    /v1/comfy/workflows/:id/generate                → { generations: GenerationSummary[] }
 //   GET    /v1/comfy/workflows/:id/generate/:generate_id   → { generation: GenerationEntry }
+//   PUT    /v1/comfy/workflows/:id/generate/:generate_id   → { generation: GenerationEntry }
 //   DELETE /v1/comfy/workflows/:id/generate/:generate_id   → { success: boolean, id: string }
 //
 // Generation result media (streamable binary — <img src> / <video src> ready):
@@ -100,6 +101,13 @@ export type GenerationResultMeta = Omit<GenerationResultItem, 'url'>;
 // the json keeps it small and quick to read/write.
 export type GenerationEntry = {
     id: string;
+    /**
+     * User-assigned DISPLAY title (set from the OUTPUT tab's rename flow).
+     * The id, result paths, log route and every other identifier stay
+     * stable — only the human-facing label changes. Absent until renamed;
+     * render `title ?? id` so the id remains the fallback label.
+     */
+    title?: string;
     status: 'pending' | 'processing' | 'completed' | 'failed';
     createdDate: string;
     completedDate: string | null;
@@ -144,6 +152,12 @@ export type GenerationEntry = {
  */
 export type GenerationSummary = {
     id: string;
+    /**
+     * User-assigned display title (see GenerationEntry.title). The list
+     * endpoint returns the server-persisted value on every poll, so a
+     * renamed generation keeps its title; absent → the UI falls back to id.
+     */
+    title?: string;
     status: 'pending' | 'processing' | 'completed' | 'failed';
     createdDate: string;
     completedDate: string | null;
@@ -354,7 +368,7 @@ export async function fetchGenerations(
 
 // Fetch a single generation's full data (prompt, result) by id.
 //
-// Read helper retained for the viewer's "Fork Workflow" action, which copies
+// Read helper retained for the viewer's "Fork" action, which copies
 // the stored lossless document verbatim into a new workflow. Reruns/retries no
 // longer fetch it — they send `sourceGenerationId` to runWorkflow and the
 // server resubmits its own stored document.
@@ -367,6 +381,35 @@ export async function fetchGeneration(
     const response = await fetch(url);
     if (!response.ok) {
         let message = `Failed to fetch generation (HTTP ${response.status})`;
+        try {
+            const data = await response.json();
+            if (data?.error) message = data.error;
+        } catch { /* ignore */ }
+        throw new Error(message);
+    }
+    return (await response.json()) as { generation: GenerationEntry };
+}
+
+// Rename a generation (DISPLAY title only) — PUT .../generate/{generateId}
+// with `{ title }`. The server merges the field and returns the updated full
+// entry, matching the existing update-generation convention. The stored id,
+// result asset paths, delete route and log trail are untouched: only the
+// human-facing label changes. Callers must not report success before this
+// request resolves; a later list poll re-reads the persisted title.
+export async function updateGeneration(
+    baseUrl: string,
+    workflowId: string,
+    generateId: string,
+    body: { title: string }
+): Promise<{ generation: GenerationEntry }> {
+    const url = `${baseUrl}/workflows/${encodeURIComponent(workflowId)}/generate/${encodeURIComponent(generateId)}`;
+    const response = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+    });
+    if (!response.ok) {
+        let message = `Failed to update generation (HTTP ${response.status})`;
         try {
             const data = await response.json();
             if (data?.error) message = data.error;
