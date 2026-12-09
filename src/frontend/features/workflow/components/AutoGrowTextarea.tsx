@@ -10,12 +10,16 @@
 // mirrors the UniversalDataToImage node's universal_data_input.js: when the
 // clipboard holds an image, convert it to a data URI and write it into the
 // field (replacing the value) via onChange so the parent state updates.
+// Mobile soft keyboards do not deliver clipboard images to a plain textarea,
+// so the Data URI field additionally exposes the explicit paste/image-picker
+// actions in WidgetValueEditor (see utils/image-input.ts).
 //
 // Extracted verbatim from the original CloudTab.tsx.
 
 import React from 'react';
 import styled from '@emotion/styled';
 import { theme } from '../../../styles';
+import { blobToDataUri, clipboardImageFiles } from './utils/image-input';
 
 // maxRows is consumed by Emotion to keep the prop out of the textarea DOM
 // element while allowing compact editors to choose a smaller visible cap.
@@ -101,32 +105,33 @@ export const AutoGrowTextarea: React.FC<AutoGrowTextareaProps> = (props) => {
     // they all render through this component. Non-image pastes fall through to
     // the browser's default text behaviour (and any caller-supplied onPaste),
     // so plain text / URLs still paste normally.
+    //
+    // Clipboard shapes differ per engine: images ride `items` on Chromium while
+    // some WebKit/mobile paths expose them only through `files`. Both are
+    // consulted (clipboardImageFiles), and preventDefault() is called only
+    // AFTER a real File was produced — an image-typed item that yields no file
+    // (a string flavour, or a mobile keyboard's content URI) must not swallow
+    // the paste.
     const handlePaste = React.useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-        const items = e.clipboardData?.items;
-        if (items) {
-            for (let i = 0; i < items.length; i++) {
-                if (items[i].type.indexOf('image') !== -1) {
-                    e.preventDefault();
-                    const blob = items[i].getAsFile();
-                    if (blob) {
-                        const reader = new FileReader();
-                        reader.onload = (ev) => {
-                            const dataUri = ev.target?.result;
-                            if (typeof dataUri === 'string') {
-                                onChangeRef.current?.({
-                                    target: { value: dataUri }
-                                } as React.ChangeEvent<HTMLTextAreaElement>);
-                            }
-                        };
-                        reader.readAsDataURL(blob);
-                    }
-                    return;
-                }
-            }
+        const images = clipboardImageFiles(e.clipboardData);
+        if (images.length === 0) {
+            // No image in the clipboard — defer to the caller's onPaste (if any)
+            // and otherwise let the default text paste proceed unchanged.
+            onPasteRef.current?.(e);
+            return;
         }
-        // No image in the clipboard — defer to the caller's onPaste (if any)
-        // and otherwise let the default text paste proceed unchanged.
-        onPasteRef.current?.(e);
+
+        e.preventDefault();
+        void blobToDataUri(images[0]).then(
+            (dataUri) => {
+                onChangeRef.current?.({
+                    target: { value: dataUri }
+                } as React.ChangeEvent<HTMLTextAreaElement>);
+            },
+            // A failed read leaves the current value untouched (same contract
+            // as the previous FileReader.onload-only path).
+            () => undefined
+        );
     }, []);
 
     return <WidgetTextarea ref={ref} rows={1} maxRows={maxRows} {...textareaProps} onPaste={handlePaste} />;

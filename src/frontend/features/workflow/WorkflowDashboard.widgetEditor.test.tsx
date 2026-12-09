@@ -631,6 +631,179 @@ describe('WidgetValueEditor — Power Lora Loader (rgthree) lora entries', () =>
     });
 });
 
+// ── Data URI image entry points (mobile) ─────────────────────────────────
+//
+// A phone cannot paste a clipboard image into a plain <textarea>: Chrome
+// Android's keyboard clipboard inserts nothing unless AndroidMediaInsertion
+// is enabled, and iOS Safari does not paste images into text inputs. The
+// Data URI field therefore accepts images through three routes:
+//   - the paste event (desktop; items AND files shapes),
+//   - the explicit "paste" action (async Clipboard API: desktop/Android), and
+//   - the "img" picker (gallery/camera: the reliable iOS route).
+
+describe('WidgetValueEditor — Data URI image entry points', () => {
+    afterEach(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    });
+
+    /** Buttons are matched by their text label (Harness passes no test ids). */
+    const findButton = (label: string): HTMLButtonElement | undefined =>
+        Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+            (button) => button.textContent === label
+        );
+
+    /** Dispatch a native paste event carrying the supplied clipboard payload. */
+    function firePaste(target: HTMLElement, clipboardData: { items?: unknown[]; files?: unknown[] }): Event {
+        const event = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: clipboardData, configurable: true });
+        act(() => {
+            target.dispatchEvent(event);
+        });
+        return event;
+    }
+
+    /**
+     * Flush the clipboard promise chain plus the FileReader's async load.
+     * Two macrotask ticks are needed when the FileReader starts inside a
+     * promise continuation (its timer queues after the first flush timer).
+     */
+    async function flushAsync(): Promise<void> {
+        await act(async () => {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        });
+    }
+
+    function stubClipboardRead(
+        read: () => Promise<Array<{ types: string[]; getType: (type: string) => Promise<Blob> }>>
+    ): void {
+        Object.defineProperty(navigator, 'clipboard', { value: { read }, configurable: true });
+    }
+
+    it('pastes an image exposed only through clipboardData.files (mobile/WebKit shape)', async () => {
+        const spy = vi.fn();
+        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
+
+        const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!;
+        // Some mobile/WebKit clipboard payloads expose no `items` at all.
+        const event = firePaste(textarea, {
+            files: [new File(['ABC'], 'clipboard.png', { type: 'image/png' })]
+        });
+
+        expect(event.defaultPrevented).toBe(true);
+        await flushAsync();
+        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
+    });
+
+    it('pastes a desktop clipboard image carried by clipboardData.items', async () => {
+        const spy = vi.fn();
+        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
+
+        const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!;
+        firePaste(textarea, {
+            items: [
+                {
+                    kind: 'file',
+                    type: 'image/png',
+                    getAsFile: () => new File(['ABC'], 'clipboard.png', { type: 'image/png' })
+                }
+            ],
+            files: []
+        });
+
+        await flushAsync();
+        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
+    });
+
+    it('does not swallow a paste when an image-typed item yields no file', () => {
+        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={() => undefined} />);
+
+        const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!;
+        const event = firePaste(textarea, {
+            items: [{ kind: 'file', type: 'image/png', getAsFile: () => null }],
+            files: []
+        });
+
+        // A string flavour or an unreadable mobile keyboard entry must fall
+        // through to the browser's normal text paste instead of being eaten.
+        expect(event.defaultPrevented).toBe(false);
+        expect(container.querySelector('textarea')).toBe(textarea);
+    });
+
+    it('reads an image from the async clipboard through the paste action', async () => {
+        const spy = vi.fn();
+        stubClipboardRead(async () => [
+            {
+                types: ['image/png'],
+                getType: async () => new File(['ABC'], 'clipboard.png', { type: 'image/png' })
+            }
+        ]);
+        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
+
+        act(() => findButton('paste')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await flushAsync();
+
+        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
+    });
+
+    it('accepts a copied data URI text through the paste action', async () => {
+        const spy = vi.fn();
+        stubClipboardRead(async () => [
+            {
+                types: ['text/plain'],
+                getType: async () => new Blob(['data:image/png;base64,QUJD'], { type: 'text/plain' })
+            }
+        ]);
+        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
+
+        act(() => findButton('paste')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await flushAsync();
+
+        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
+    });
+
+    it('falls back to the image picker when the clipboard cannot be read', async () => {
+        stubClipboardRead(async () => {
+            throw new Error('Clipboard read blocked');
+        });
+        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={() => undefined} />);
+
+        const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+        const openPicker = vi.fn();
+        fileInput.addEventListener('click', openPicker);
+
+        act(() => findButton('paste')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await flushAsync();
+
+        expect(openPicker).toHaveBeenCalledTimes(1);
+    });
+
+    it('converts an image chosen from the picker into a data URI', async () => {
+        const spy = vi.fn();
+        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
+
+        const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+        Object.defineProperty(fileInput, 'files', {
+            value: [new File(['ABC'], 'picked.png', { type: 'image/png' })],
+            configurable: true
+        });
+
+        act(() => fileInput.dispatchEvent(new Event('change', { bubbles: true })));
+        await flushAsync();
+
+        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
+    });
+
+    it('keeps the image actions off non-Data-URI string widgets', () => {
+        const { node, widget } = makeNode('TotallyUnknownNode', '', 0);
+        render(<WidgetValueEditor node={node} widget={widget} updateNodeWidget={() => undefined} />);
+
+        expect(container.querySelector('input[type="file"]')).toBeNull();
+        expect(findButton('paste')).toBeUndefined();
+        expect(findButton('img')).toBeUndefined();
+    });
+});
+
 // ── widgetLabel — Power Lora Loader labels ────────────────────────────────
 
 describe('widgetLabel — Power Lora Loader (rgthree)', () => {

@@ -29,10 +29,12 @@ import type { UINode, UIWidget } from '@presource/comfy';
 import { CopyableTextarea } from './CopyableTextarea';
 import { Badge } from './ui';
 import {
+    blobToDataUri,
     clampWidgetNumber,
     displayValue,
     formatByteSize,
     parseBase64DataUri,
+    readClipboardImageDataUri,
     widgetControlTitle
 } from './utils';
 
@@ -167,6 +169,87 @@ const DataUriAction = styled('button')({
 });
 
 /**
+ * Explicit image entry points for the Data URI field.
+ *
+ * Ctrl/Cmd+V on a copied image still runs through AutoGrowTextarea's paste
+ * handler. Touch keyboards never deliver clipboard images to a plain
+ * <textarea> (Chrome Android inserts nothing unless AndroidMediaInsertion is
+ * enabled; iOS Safari does not paste images into text inputs), so the field
+ * also needs a touch route:
+ *
+ *   paste — reads the async clipboard. Images are exposed there on desktop
+ *           and Android Chrome (permission prompt); a copied data: URI text is
+ *           accepted verbatim instead.
+ *   img   — opens the platform image picker (gallery / camera), which is the
+ *           reliable route on iOS and also works without any permission.
+ *
+ * A paste that finds no readable image falls through to the picker so the tap
+ * never becomes a silent no-op.
+ */
+const DataUriImageActions: React.FC<{
+    onDataUri: (dataUri: string) => void;
+    testId?: string;
+}> = ({ onDataUri, testId }) => {
+    const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+    const handlePaste = async () => {
+        try {
+            const dataUri = await readClipboardImageDataUri();
+            if (dataUri !== null) {
+                onDataUri(dataUri);
+                return;
+            }
+        } catch {
+            // No async read API, an insecure context, or a refused clipboard
+            // permission — the file picker is the fallback that still works.
+        }
+        fileInputRef.current?.click();
+    };
+
+    const handleFile = (event: React.ChangeEvent<HTMLInputElement>) => {
+        const file = event.target.files?.[0];
+        // Reset so choosing the same file again still fires a change event.
+        event.target.value = '';
+        if (file === undefined) return;
+        void blobToDataUri(file).then(onDataUri, () => undefined);
+    };
+
+    return (
+        <>
+            <DataUriAction
+                type="button"
+                onClick={() => void handlePaste()}
+                title={
+                    'Paste an image or data URI from the clipboard — ' +
+                    'opens the image picker when the clipboard cannot be read'
+                }
+                aria-label="Paste image from clipboard"
+                data-testid={testId ? `${testId}-paste` : undefined}
+            >
+                paste
+            </DataUriAction>
+            <DataUriAction
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="Choose an image file — its bytes become a data URI"
+                aria-label="Choose an image file"
+                data-testid={testId ? `${testId}-image` : undefined}
+            >
+                img
+            </DataUriAction>
+            <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={handleFile}
+                data-testid={testId ? `${testId}-file` : undefined}
+            />
+        </>
+    );
+};
+
+/**
  * Compact editor for a widget value that IS a base64 `data:` URI (e.g. an
  * image pasted into UniversalDataToImage's data_uri field).
  *
@@ -208,6 +291,10 @@ const Base64DataUriValue: React.FC<{
                     title="Full base64 payload — large values make this field slow to render"
                     data-testid={testId}
                     copyTestId={testId ? `${testId}-copy` : undefined}
+                />
+                <DataUriImageActions
+                    onDataUri={(dataUri) => updateNodeWidget(node.id, widget.index, dataUri)}
+                    testId={testId}
                 />
                 <DataUriAction
                     type="button"
@@ -766,15 +853,26 @@ export const WidgetValueEditor: React.FC<{
         );
     }
 
+    // The Data URI widget is the one STRING field whose value IS an image
+    // payload. Desktop paste still runs through AutoGrowTextarea; the two
+    // explicit actions give touch devices a route (see DataUriImageActions).
     return (
-        <CopyableTextarea
-            value={text}
-            onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
-            readOnly={false}
-            placeholder={def?.placeholder}
-            title={title}
-            data-testid={testId}
-            copyTestId={testId ? `${testId}-copy` : undefined}
-        />
+        <>
+            <CopyableTextarea
+                value={text}
+                onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
+                readOnly={false}
+                placeholder={def?.placeholder}
+                title={title}
+                data-testid={testId}
+                copyTestId={testId ? `${testId}-copy` : undefined}
+            />
+            {def?.name === 'data_uri' && (
+                <DataUriImageActions
+                    onDataUri={(dataUri) => updateNodeWidget(node.id, widget.index, dataUri)}
+                    testId={testId}
+                />
+            )}
+        </>
     );
 };
