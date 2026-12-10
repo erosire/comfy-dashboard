@@ -65,6 +65,17 @@ import type { MediaKind, OutputViewMode } from './utils';
 import { generationMediaKind } from './utils';
 import { EmptyHint } from './ui';
 
+// ── Shared rename target ──────────────────────────────────────────────
+//
+// The generation name is the rename (edit-name) affordance, but ONLY the
+// text itself is clickable. The surrounding name element is a flexible
+// layout/ellipsis container that stretches across the row (LIST) or the
+// card's overlay bar (THUMBS); clicks in its empty space must fall through
+// to the row/card (open viewer / log) instead of opening the rename dialog.
+const GenNameText = styled('span')({
+    cursor: 'pointer'
+});
+
 // ── List view ─────────────────────────────────────────────────────────
 
 // Taller row — the extra vertical padding gives the ||| grip and the ✕
@@ -140,9 +151,7 @@ const QueueItemName = styled('div')({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap' as const,
     flex: '1 1 auto',
-    minWidth: 0,
-    // The name is the rename affordance — click opens the edit modal.
-    cursor: 'pointer'
+    minWidth: 0
 });
 
 // GenDeleteBtn — compact ✕ at the far right of a generation's row.
@@ -300,9 +309,7 @@ const ThumbName = styled('span')({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap' as const,
     flex: '1 1 auto',
-    minWidth: 0,
-    // The name is the rename affordance — click opens the edit modal.
-    cursor: 'pointer'
+    minWidth: 0
 });
 
 // ── Media-kind badge ──────────────────────────────────────────────────
@@ -446,22 +453,22 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                         </ThumbMedia>
                     )}
                     <ThumbOverlay>
-                        <ThumbName
-                            title={tooltip}
-                            style={{ color: statusColor }}
-                            data-testid={`gen-rename-${gen.id}`}
-                            // Rename affordance: stop the card's open-viewer /
-                            // log handler from firing, and seed the edit view
-                            // with the currently displayed title (id fallback).
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onRenameGeneration(gen.id, gen.title ?? gen.id);
-                            }}
-                        >
-                            {gen.title ?? gen.id}
-                            {gen.generatedTime && (
-                                <span style={{ color: theme.textFaint, fontWeight: 400 }}> ({gen.generatedTime})</span>
-                            )}
+                        <ThumbName title={tooltip} style={{ color: statusColor }}>
+                            <GenNameText
+                                data-testid={`gen-rename-${gen.id}`}
+                                // Rename affordance: stop the card's open-viewer /
+                                // log handler from firing, and seed the edit view
+                                // with the currently displayed title (id fallback).
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRenameGeneration(gen.id, gen.title ?? gen.id);
+                                }}
+                            >
+                                {gen.title ?? gen.id}
+                                {gen.generatedTime && (
+                                    <span style={{ color: theme.textFaint, fontWeight: 400 }}> ({gen.generatedTime})</span>
+                                )}
+                            </GenNameText>
                         </ThumbName>
                         {/* Server-owned phase — one chip per card while the
                             server is still preparing/spawning/submitting/
@@ -554,25 +561,25 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                             </GenMenuBars>
                         </GenMenuGrip>
                         <GenDivider />
-                        <QueueItemName
-                            title={tooltip}
-                            style={{ color: statusColor }}
-                            data-testid={`gen-rename-${gen.id}`}
-                            // Rename affordance: stop the row's open-viewer /
-                            // log handler from firing, and seed the edit view
-                            // with the currently displayed title (id fallback).
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onRenameGeneration(gen.id, gen.title ?? gen.id);
-                            }}
-                        >
-                            {gen.title ?? gen.id}
-                            {gen.generatedTime && (
-                                <span style={{ color: theme.textFaint, fontWeight: 400 }}>
-                                    {' '}
-                                    ({gen.generatedTime})
-                                </span>
-                            )}
+                        <QueueItemName title={tooltip} style={{ color: statusColor }}>
+                            <GenNameText
+                                data-testid={`gen-rename-${gen.id}`}
+                                // Rename affordance: stop the row's open-viewer /
+                                // log handler from firing, and seed the edit view
+                                // with the currently displayed title (id fallback).
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRenameGeneration(gen.id, gen.title ?? gen.id);
+                                }}
+                            >
+                                {gen.title ?? gen.id}
+                                {gen.generatedTime && (
+                                    <span style={{ color: theme.textFaint, fontWeight: 400 }}>
+                                        {' '}
+                                        ({gen.generatedTime})
+                                    </span>
+                                )}
+                            </GenNameText>
                         </QueueItemName>
                         {/* The server's current phase while the run is pending —
                             spawning / submitting / running are visible here. */}

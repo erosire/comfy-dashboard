@@ -27,6 +27,7 @@ import {
 } from '@presource/comfy';
 import type { UINode, UIWidget } from '@presource/comfy';
 import { CopyableTextarea } from './CopyableTextarea';
+import { DataUriImagePreview } from './DataUriPreview';
 import { Badge } from './ui';
 import {
     blobToDataUri,
@@ -267,8 +268,10 @@ const Base64DataUriValue: React.FC<{
     widget: UIWidget;
     updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
     placeholder?: string;
+    /** Minimum visible rows for the raw-payload textarea (PROMPT tab: 4). */
+    minRows?: number;
     testId?: string;
-}> = ({ text, node, widget, updateNodeWidget, placeholder, testId }) => {
+}> = ({ text, node, widget, updateNodeWidget, placeholder, minRows, testId }) => {
     const [showRaw, setShowRaw] = React.useState(false);
     const parsed = parseBase64DataUri(text);
 
@@ -288,6 +291,7 @@ const Base64DataUriValue: React.FC<{
                     onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
                     readOnly={false}
                     placeholder={placeholder}
+                    minRows={minRows}
                     title="Full base64 payload — large values make this field slow to render"
                     data-testid={testId}
                     copyTestId={testId ? `${testId}-copy` : undefined}
@@ -509,8 +513,10 @@ const ObjectWidgetEditor: React.FC<{
     widget: UIWidget;
     updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
     title?: string;
+    /** Minimum visible rows for the JSON draft textarea (PROMPT tab: 4). */
+    minRows?: number;
     testId?: string;
-}> = ({ node, widget, updateNodeWidget, title, testId }) => {
+}> = ({ node, widget, updateNodeWidget, title, minRows, testId }) => {
     const value = widget.value;
     const keys =
         value && typeof value === 'object' && !Array.isArray(value)
@@ -550,7 +556,16 @@ const ObjectWidgetEditor: React.FC<{
         );
     }
 
-    return <JsonObjectDraftEditor node={node} widget={widget} updateNodeWidget={updateNodeWidget} title={title} testId={testId} />;
+    return (
+        <JsonObjectDraftEditor
+            node={node}
+            widget={widget}
+            updateNodeWidget={updateNodeWidget}
+            title={title}
+            minRows={minRows}
+            testId={testId}
+        />
+    );
 };
 
 /** Draft-JSON editor for non-empty object widget values. */
@@ -559,8 +574,9 @@ const JsonObjectDraftEditor: React.FC<{
     widget: UIWidget;
     updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
     title?: string;
+    minRows?: number;
     testId?: string;
-}> = ({ node, widget, updateNodeWidget, title, testId }) => {
+}> = ({ node, widget, updateNodeWidget, title, minRows, testId }) => {
     const serialized = React.useMemo(() => JSON.stringify(widget.value, null, 2) ?? '', [widget.value]);
     const [draft, setDraft] = React.useState(serialized);
     const [editing, setEditing] = React.useState(false);
@@ -619,6 +635,7 @@ const JsonObjectDraftEditor: React.FC<{
                 value={draft}
                 onChange={(e) => commit(e.target.value)}
                 readOnly={false}
+                minRows={minRows}
                 title={
                     (title ? `${title} — ` : '') +
                     (isValid ? 'JSON — edits apply immediately' : 'Invalid JSON — not applied yet')
@@ -743,8 +760,12 @@ export const WidgetValueEditor: React.FC<{
     node: UINode;
     widget: UIWidget;
     updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
+    /** Minimum visible textarea rows — the PROMPT tab passes 4. */
+    minRows?: number;
+    /** Show the Data URI image preview trigger — the PROMPT tab enables it. */
+    previewDataUri?: boolean;
     testId?: string;
-}> = ({ node, widget, updateNodeWidget, testId }) => {
+}> = ({ node, widget, updateNodeWidget, minRows, previewDataUri, testId }) => {
     const def = comfyNodeRegistry[node.classType]?.widgets[widget.index];
     const title = widgetControlTitle(def);
 
@@ -813,6 +834,7 @@ export const WidgetValueEditor: React.FC<{
                 widget={widget}
                 updateNodeWidget={updateNodeWidget}
                 title={title}
+                minRows={minRows}
                 testId={testId}
             />
         );
@@ -836,20 +858,32 @@ export const WidgetValueEditor: React.FC<{
     // without a registry definition → free-text field (multi-line capable).
     const text = displayValue(widget.value);
 
+    // The PROMPT tab shows a preview trigger before the Data URI field's
+    // editor (compact summary or textarea) so a URL or base64 payload can be
+    // inspected without rendering the image inline.
+    const dataUriPreview =
+        previewDataUri && def?.name === 'data_uri' ? (
+            <DataUriImagePreview value={text} testId={testId} />
+        ) : null;
+
     // A base64 data: URI (pasted image/video payloads) gets a compact
     // summary instead of the raw payload in the textarea — multi-megabyte
     // single-line values stall the browser's layout and carry no usable
     // information at a glance.
     if (parseBase64DataUri(text)) {
         return (
-            <Base64DataUriValue
-                text={text}
-                node={node}
-                widget={widget}
-                updateNodeWidget={updateNodeWidget}
-                placeholder={def?.placeholder}
-                testId={testId}
-            />
+            <>
+                {dataUriPreview}
+                <Base64DataUriValue
+                    text={text}
+                    node={node}
+                    widget={widget}
+                    updateNodeWidget={updateNodeWidget}
+                    placeholder={def?.placeholder}
+                    minRows={minRows}
+                    testId={testId}
+                />
+            </>
         );
     }
 
@@ -858,11 +892,13 @@ export const WidgetValueEditor: React.FC<{
     // explicit actions give touch devices a route (see DataUriImageActions).
     return (
         <>
+            {dataUriPreview}
             <CopyableTextarea
                 value={text}
                 onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
                 readOnly={false}
                 placeholder={def?.placeholder}
+                minRows={minRows}
                 title={title}
                 data-testid={testId}
                 copyTestId={testId ? `${testId}-copy` : undefined}

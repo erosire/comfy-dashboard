@@ -8,12 +8,39 @@
 // a check for COPY_FEEDBACK_MS — the same feedback contract as the chat
 // package's fenced-code copy control. The button is a SIBLING of the
 // textarea, so it never scrolls with the field's content or gets clipped.
+//
+// The same button becomes a PASTE control when there is nothing to copy: an
+// empty field, or a field with a highlighted selection. Pasting reads the
+// clipboard text and commits it at the selection (replacing it), or appends
+// it when the field is empty.
 
 import React from 'react';
 import styled from '@emotion/styled';
 import { CheckIcon, CopyIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
 import { AutoGrowTextarea, type AutoGrowTextareaProps } from './AutoGrowTextarea';
+
+// Clipboard glyph for the paste mode of the shared corner control. Kept local
+// (the shared icon package has no paste glyph) and pinned on data-icon so
+// tests and styling can identify it.
+const PasteGlyph: React.FC = () => (
+    <svg
+        data-icon="paste"
+        width={12}
+        height={12}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        focusable="false"
+    >
+        <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+        <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+    </svg>
+);
 
 /** How long a successful copy keeps its check glyph before the icon returns. */
 export const COPY_FEEDBACK_MS = 1000;
@@ -97,8 +124,24 @@ async function copyText(content: string): Promise<boolean> {
     }
 }
 
+/**
+ * Read clipboard text for the paste mode of the corner control. Returns null
+ * when the async clipboard API is unavailable or the read is refused; the
+ * caller then focuses the field so a keyboard paste can still happen.
+ */
+async function readClipboardText(): Promise<string | null> {
+    try {
+        if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.readText === 'function') {
+            return await navigator.clipboard.readText();
+        }
+    } catch {
+        // Insecure context, missing permission, or the user dismissed the prompt.
+    }
+    return null;
+}
+
 export type CopyableTextareaProps = AutoGrowTextareaProps & {
-    /** Test id for the copy button (the textarea keeps its own data-testid). */
+    /** Test id for the corner control (the textarea keeps its own data-testid). */
     copyTestId?: string;
 };
 
@@ -106,13 +149,51 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
     copyTestId,
     style,
     value,
+    onChange,
+    onSelect,
+    onKeyUp,
+    onMouseUp,
+    onClick,
     ...textareaProps
 }) => {
     const [copied, setCopied] = React.useState(false);
+    const [hasSelection, setHasSelection] = React.useState(false);
+    const shellRef = React.useRef<HTMLDivElement | null>(null);
+    const pendingSelection = React.useRef<number | null>(null);
     const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
     // A repeat click or unmount owns the latest attempt: a late settle from an
     // older one must never paint a check.
     const generation = React.useRef(0);
+
+    const text = String(value ?? '');
+
+    const textareaElement = React.useCallback(
+        () => shellRef.current?.querySelector('textarea') ?? null,
+        []
+    );
+
+    const syncSelection = React.useCallback(() => {
+        const element = textareaElement();
+        setHasSelection(element !== null && element.selectionStart !== element.selectionEnd);
+    }, [textareaElement]);
+
+    // A fresh value can clear a selection without a new select event; keep
+    // the corner control's copy/paste identity aligned with the DOM.
+    React.useLayoutEffect(() => {
+        syncSelection();
+    }, [text, syncSelection]);
+
+    // Restore the caret after a paste commit once the controlled parent has
+    // re-rendered with the new value.
+    React.useLayoutEffect(() => {
+        const position = pendingSelection.current;
+        if (position === null) return;
+        pendingSelection.current = null;
+        const element = textareaElement();
+        if (element === null) return;
+        element.focus();
+        element.setSelectionRange(position, position);
+    });
 
     React.useEffect(
         () => () => {
@@ -133,7 +214,7 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
         }
         setCopied(false);
 
-        void copyText(String(value ?? '')).then(
+        void copyText(text).then(
             (success) => {
                 if (!success || id !== generation.current) return;
                 setCopied(true);
@@ -150,22 +231,81 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
         );
     };
 
+    const handlePaste = () => {
+        // Capture the target range synchronously: a clipboard permission
+        // prompt can move focus before the async read resolves, and the paste
+        // must still land where the user clicked.
+        const element = textareaElement();
+        const current = element?.value ?? text;
+        const start = element?.selectionStart ?? current.length;
+        const end = element?.selectionEnd ?? current.length;
+
+        void readClipboardText().then((pasted) => {
+            if (pasted === null) {
+                element?.focus();
+                return;
+            }
+
+            pendingSelection.current = start + pasted.length;
+            onChange?.({
+                target: { value: current.slice(0, start) + pasted + current.slice(end) }
+            } as React.ChangeEvent<HTMLTextAreaElement>);
+            setHasSelection(false);
+        });
+    };
+
+    // Decide from the LIVE DOM selection at click time, not only the last
+    // rendered state: moving focus to the button must not turn a just-made
+    // selection back into a copy action.
+    const handleCornerClick = () => {
+        const element = textareaElement();
+        const selectionActive = element !== null && element.selectionStart !== element.selectionEnd;
+        if (text.length === 0 || hasSelection || selectionActive) {
+            handlePaste();
+            return;
+        }
+        handleCopy();
+    };
+
+    const handleSelect = (event: React.SyntheticEvent<HTMLTextAreaElement>) => {
+        const element = event.currentTarget;
+        setHasSelection(element.selectionStart !== element.selectionEnd);
+        onSelect?.(event);
+    };
+
+    const pasteMode = text.length === 0 || hasSelection;
+
     return (
-        <TextareaShell>
+        <TextareaShell ref={shellRef}>
             <AutoGrowTextarea
                 {...textareaProps}
                 value={value}
+                onChange={onChange}
+                onSelect={handleSelect}
+                onKeyUp={(event) => {
+                    syncSelection();
+                    onKeyUp?.(event);
+                }}
+                onMouseUp={(event) => {
+                    syncSelection();
+                    onMouseUp?.(event);
+                }}
+                onClick={(event) => {
+                    syncSelection();
+                    onClick?.(event);
+                }}
                 style={{ ...style, paddingRight: COPY_RESERVED_RIGHT }}
             />
             <CopyButton
                 type="button"
-                onClick={handleCopy}
-                aria-label={copied ? 'Copied' : 'Copy text'}
-                title={copied ? 'Copied' : 'Copy text'}
+                onClick={handleCornerClick}
+                aria-label={pasteMode ? 'Paste text' : copied ? 'Copied' : 'Copy text'}
+                title={pasteMode ? 'Paste from clipboard' : copied ? 'Copied' : 'Copy text'}
                 data-copied={copied ? 'true' : 'false'}
+                data-paste={pasteMode ? 'true' : 'false'}
                 data-testid={copyTestId}
             >
-                {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                {pasteMode ? <PasteGlyph /> : copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
             </CopyButton>
         </TextareaShell>
     );

@@ -1,8 +1,9 @@
-// CopyableTextarea tests — the PROMPT/JSON textarea copy control.
+// CopyableTextarea tests — the PROMPT/JSON textarea corner control.
 //
-// Pins the two user-visible contracts: the icon writes the field's CURRENT
-// value verbatim, and the check glyph appears only after a truthful copy
-// result and reverts after the shared feedback delay.
+// Pins the user-visible contracts: the icon writes the field's CURRENT value
+// verbatim, the check glyph appears only after a truthful copy result and
+// reverts after the shared feedback delay, and the control switches to PASTE
+// when the field is empty or has a highlighted selection.
 
 import React from 'react';
 import { act } from 'react-dom/test-utils';
@@ -42,10 +43,14 @@ function stubClipboard(behavior: 'resolve' | 'reject' = 'resolve') {
 async function settle() {
     await act(async () => {
         await Promise.resolve();
+        await Promise.resolve();
     });
 }
 
-function renderTextarea(value: string): {
+function renderTextarea(
+    value: string,
+    onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void = () => undefined
+): {
     textarea: HTMLTextAreaElement;
     button: HTMLButtonElement;
 } {
@@ -53,7 +58,7 @@ function renderTextarea(value: string): {
         root.render(
             <CopyableTextarea
                 value={value}
-                onChange={() => undefined}
+                onChange={onChange}
                 data-testid="copy-field"
                 copyTestId="copy-field-button"
             />
@@ -102,5 +107,65 @@ describe('CopyableTextarea', () => {
 
         expect(button.getAttribute('data-copied')).toBe('false');
         expect(button.getAttribute('aria-label')).toBe('Copy text');
+    });
+
+    it('shows a paste icon for an empty field and commits clipboard text', async () => {
+        const readText = vi.fn(() => Promise.resolve('pasted value'));
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText: vi.fn(), readText },
+            configurable: true
+        });
+        const onChange = vi.fn();
+        const { button } = renderTextarea('', onChange);
+
+        expect(button.getAttribute('data-paste')).toBe('true');
+        expect(button.getAttribute('aria-label')).toBe('Paste text');
+        expect(button.querySelector('svg[data-icon="paste"]')).not.toBeNull();
+
+        act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await settle();
+
+        expect(readText).toHaveBeenCalledTimes(1);
+        expect(onChange).toHaveBeenCalledTimes(1);
+        expect(onChange.mock.calls[0][0].target.value).toBe('pasted value');
+    });
+
+    it('shows a paste icon for a highlighted selection and replaces it', async () => {
+        const readText = vi.fn(() => Promise.resolve('HI'));
+        Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText: vi.fn(), readText },
+            configurable: true
+        });
+        const onChange = vi.fn();
+        const { textarea, button } = renderTextarea('hello world', onChange);
+
+        textarea.setSelectionRange(0, 5);
+        act(() => textarea.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })));
+
+        expect(button.getAttribute('data-paste')).toBe('true');
+        expect(button.getAttribute('aria-label')).toBe('Paste text');
+        expect(button.querySelector('svg[data-icon="paste"]')).not.toBeNull();
+
+        act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await settle();
+
+        expect(onChange).toHaveBeenCalledTimes(1);
+        expect(onChange.mock.calls[0][0].target.value).toBe('HI world');
+    });
+
+    it('keeps the copy icon after a selection is collapsed', () => {
+        const onChange = vi.fn();
+        const { textarea, button } = renderTextarea('hello world', onChange);
+
+        textarea.setSelectionRange(0, 5);
+        act(() => textarea.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })));
+        expect(button.getAttribute('data-paste')).toBe('true');
+
+        textarea.setSelectionRange(5, 5);
+        act(() => textarea.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })));
+
+        expect(button.getAttribute('data-paste')).toBe('false');
+        expect(button.getAttribute('aria-label')).toBe('Copy text');
+        expect(button.querySelector('svg[data-icon="copy"]')).not.toBeNull();
     });
 });

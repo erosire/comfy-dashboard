@@ -9,7 +9,7 @@ import React from 'react';
 import { act } from 'react-dom/test-utils';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { UINode } from '@presource/comfy';
+import type { UINode, UIWidget } from '@presource/comfy';
 import { PromptFieldsPane } from './PromptFieldsPane';
 import {
     promptWidgetKey,
@@ -120,6 +120,50 @@ describe('PromptFieldsPane interactions', () => {
         act(() => remove!.click());
         expect(togglePromptField).toHaveBeenCalledTimes(1);
         expect(togglePromptField).toHaveBeenCalledWith(node, 0);
+    });
+
+    it('keeps every prompt textarea at least four lines tall', () => {
+        renderPane();
+
+        const textarea = container.querySelector<HTMLTextAreaElement>('textarea');
+        expect(textarea).not.toBeNull();
+        expect(textarea!.getAttribute('rows')).toBe('4');
+    });
+
+    it('places a Data URI preview trigger before the field and opens the image dialog', () => {
+        const dataWidget: UIWidget = {
+            index: 0,
+            value: 'https://example.com/cat.png',
+            inferredName: 'data_uri'
+        };
+        const dataNode: UINode = {
+            ...node,
+            classType: 'UniversalDataToImage',
+            widgets: [dataWidget]
+        };
+        const dataKey = promptWidgetKey(dataNode, dataWidget);
+        renderPane({ entries: [{ key: dataKey, node: dataNode, widget: dataWidget }] });
+
+        const preview = container.querySelector<HTMLButtonElement>(
+            `[data-testid="prompt-widget-${dataKey}-preview"]`
+        );
+        const textarea = container.querySelector<HTMLTextAreaElement>(
+            `[data-testid="prompt-widget-${dataKey}"]`
+        );
+        expect(preview).not.toBeNull();
+        expect(textarea).not.toBeNull();
+        // The icon button is in front of the textarea in DOM order.
+        expect(
+            preview!.compareDocumentPosition(textarea!) & Node.DOCUMENT_POSITION_FOLLOWING
+        ).not.toBe(0);
+
+        act(() => preview!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+
+        const image = container.querySelector<HTMLImageElement>(
+            `[data-testid="prompt-widget-${dataKey}-preview-image"]`
+        );
+        expect(image).not.toBeNull();
+        expect(image!.getAttribute('src')).toBe('https://example.com/cat.png');
     });
 });
 

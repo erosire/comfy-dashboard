@@ -202,6 +202,8 @@ export const PromptFieldsPane: React.FC<PromptFieldsPaneProps> = ({
                                         node={node}
                                         widget={widget}
                                         updateNodeWidget={updateNodeWidget}
+                                        minRows={4}
+                                        previewDataUri
                                         testId={`prompt-widget-${key}`}
                                     />
                                 </PromptFieldBody>

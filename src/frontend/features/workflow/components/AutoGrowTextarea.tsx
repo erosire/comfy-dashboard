@@ -21,11 +21,12 @@ import styled from '@emotion/styled';
 import { theme } from '../../../styles';
 import { blobToDataUri, clipboardImageFiles } from './utils/image-input';
 
-// maxRows is consumed by Emotion to keep the prop out of the textarea DOM
-// element while allowing compact editors to choose a smaller visible cap.
+// maxRows/minRows are consumed by Emotion to keep the props out of the
+// textarea DOM element while allowing compact editors to choose a smaller
+// visible cap and the PROMPT tab to reserve a four-line minimum.
 export const WidgetTextarea = styled('textarea', {
-    shouldForwardProp: (prop) => prop !== 'maxRows'
-})<{ maxRows?: number }>(({ maxRows = 8 }) => ({
+    shouldForwardProp: (prop) => prop !== 'maxRows' && prop !== 'minRows'
+})<{ maxRows?: number; minRows?: number }>(({ maxRows = 8, minRows = 1 }) => ({
     flex: '1 1 auto',
     padding: '3px 6px',
     fontSize: theme.fontSize.xs,
@@ -43,17 +44,22 @@ export const WidgetTextarea = styled('textarea', {
     height: 'auto',
     // The default remains eight rows for workflow widgets; preference values
     // pass maxRows={6} so they stay compact while still accepting new lines.
-    maxHeight: `calc(${maxRows} * 1.4em + 6px)`
+    maxHeight: `calc(${maxRows} * 1.4em + 6px)`,
+    // PROMPT fields pass minRows={4}: the box keeps a four-line footprint
+    // even while empty, then grows with its content.
+    minHeight: `calc(${minRows} * 1.4em + 6px)`
 }));
 
 export type AutoGrowTextareaProps = React.TextareaHTMLAttributes<HTMLTextAreaElement> & {
     maxRows?: number;
+    /** Minimum visible rows (default 1) — the PROMPT tab uses 4. */
+    minRows?: number;
 };
 
 export const AutoGrowTextarea: React.FC<AutoGrowTextareaProps> = (props) => {
-    // maxRows controls the visual cap and must not be passed to the native
-    // textarea, where it would become an invalid DOM attribute.
-    const { maxRows, ...textareaProps } = props;
+    // maxRows/minRows control the visual bounds and must not be passed to the
+    // native textarea, where they would become invalid DOM attributes.
+    const { maxRows, minRows, ...textareaProps } = props;
     const ref = React.useRef<HTMLTextAreaElement | null>(null);
     const lastWidthRef = React.useRef(0);
 
@@ -134,5 +140,14 @@ export const AutoGrowTextarea: React.FC<AutoGrowTextareaProps> = (props) => {
         );
     }, []);
 
-    return <WidgetTextarea ref={ref} rows={1} maxRows={maxRows} {...textareaProps} onPaste={handlePaste} />;
+    return (
+        <WidgetTextarea
+            ref={ref}
+            rows={Math.max(minRows ?? 1, 1)}
+            maxRows={maxRows}
+            minRows={minRows}
+            {...textareaProps}
+            onPaste={handlePaste}
+        />
+    );
 };
