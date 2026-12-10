@@ -3,18 +3,18 @@
 //
 // Two presentation modes (toggled from the footer while on this tab):
 //
-//   LIST  — one SINGLE row per generation: [ ||| | id (time) | ✕ ] — menu
-//           grip, divider, id+time, divider, delete.
+//   LIST  — one SINGLE row per generation: [ ||| | id (time) ] — menu
+//           grip, divider, id+time. LIST rows carry no delete control.
 //   THUMBS — an ordered masonry grid (4 columns, 2 on mobile) with one
 //           card per generation: the first result item's media streams
 //           straight from the server (no base64 payloads through React),
 //           with an overlay bar on top of the image (colored label on the
-//           left, ✕ delete at the top-right corner). Cards are dealt
-//           round-robin into per-column stacks so the visual reading
-//           order is ROW-major — left to right, then down — and the
-//           newest generation always sits top-left on the top row (plain
-//           CSS column-count fills column-major and buries the newest
-//           mid-page).
+//           left, status badges at the right) and a labeled Delete button
+//           at the bottom-right corner. Cards are dealt round-robin into
+//           per-column stacks so the visual reading order is ROW-major —
+//           left to right, then down — and the newest generation always
+//           sits top-left on the top row (plain CSS column-count fills
+//           column-major and buries the newest mid-page).
 //
 // Shared conventions:
 //   - A generation's label is `title ?? id`: the name click opens the rename
@@ -43,7 +43,10 @@
 //   - The ||| grip on the left of a LIST row is a PLACEHOLDER for a
 //     per-generation actions menu: clickable (sg-hover affordance) but
 //     performs no action for now.
-//   - The ✕ delete button asks for confirmation (handled by the caller).
+//   - Delete removes a generation immediately — no confirmation dialog
+//     (quick-deleting is the point). It is offered in THUMBS (the labeled
+//     button at the card's bottom-right) and in the result viewer; LIST
+//     rows have no delete control at all.
 // No relative timestamps, no status badges, no result counts (almost
 // every generation is 1 item) — the tooltip keeps a glanceable hint (the
 // error's first text plus the click affordance); the full trail lives in
@@ -56,14 +59,11 @@
 import React from 'react';
 import styled from '@emotion/styled';
 import { arrayCreate, arrayEach } from '@presource/core';
-// Inline SVG close glyph from the workspace icon package — the per-generation
-// delete control (replaces the ✕ font glyph)
-import { CloseIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
 import type { GenerationPhase, GenerationSummary } from '../../../api';
 import type { MediaKind, OutputViewMode } from './utils';
 import { generationMediaKind } from './utils';
-import { EmptyHint } from './ui';
+import { BtnDanger, EmptyHint } from './ui';
 
 // ── Shared rename target ──────────────────────────────────────────────
 //
@@ -78,9 +78,8 @@ const GenNameText = styled('span')({
 
 // ── List view ─────────────────────────────────────────────────────────
 
-// Taller row — the extra vertical padding gives the ||| grip and the ✕
-// room to breathe, and alignItems: center keeps all three segments
-// vertically centered.
+// Taller row — the extra vertical padding gives the ||| grip room to
+// breathe, and alignItems: center keeps every segment vertically centered.
 const QueueItemEl = styled('div')({
     display: 'flex',
     flexDirection: 'row',
@@ -135,7 +134,7 @@ const GenMenuBar = styled('span')({
 });
 
 // GenDivider — thin vertical divider separating the row's segments
-// (grip | id | ✕). alignSelf: stretch fills the row's full content height.
+// (grip | id). alignSelf: stretch fills the row's full content height.
 const GenDivider = styled('span')({
     width: 1,
     alignSelf: 'stretch',
@@ -152,27 +151,6 @@ const QueueItemName = styled('div')({
     whiteSpace: 'nowrap' as const,
     flex: '1 1 auto',
     minWidth: 0
-});
-
-// GenDeleteBtn — compact ✕ at the far right of a generation's row.
-// Ghost styling (faint, borderless) until hovered, when the global
-// .sg-danger class paints it like every other destructive control.
-const GenDeleteBtn = styled('button')({
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 20,
-    height: 20,
-    padding: 0,
-    border: `1px solid transparent`,
-    borderRadius: theme.radiusSm,
-    backgroundColor: 'transparent',
-    color: theme.textFaint,
-    cursor: 'pointer',
-    fontSize: theme.fontSize.sm,
-    lineHeight: 1,
-    flex: '0 0 auto',
-    transition: `background-color ${theme.transition}, color ${theme.transition}, border-color ${theme.transition}`
 });
 
 // ── Server phase badge ────────────────────────────────────────────────
@@ -279,11 +257,10 @@ const ThumbMedia = styled('div')({
 });
 
 // ThumbOverlay — the card's top bar, laid over the media itself: label on
-// the left, ✕ delete at the top-right corner. The dark top-down gradient
-// keeps the text and button readable over any image while fading out
-// before it covers much of the media. It's part of the card, so clicks on
-// the bar bubble up to the card's open-viewer handler (the ✕ button
-// stops propagation).
+// the left, status badges at the right. The dark top-down gradient keeps
+// the text readable over any image while fading out before it covers much
+// of the media. It's part of the card, so clicks on the bar bubble up to
+// the card's open-viewer handler.
 const ThumbOverlay = styled('div')({
     position: 'absolute',
     top: 0,
@@ -296,6 +273,20 @@ const ThumbOverlay = styled('div')({
     padding: '4px 6px 4px 8px',
     boxSizing: 'border-box' as const,
     background: 'linear-gradient(to bottom, rgba(0, 0, 0, 0.65), rgba(0, 0, 0, 0))'
+});
+
+// ThumbDeleteBtn — labeled Delete control at the card's bottom-right
+// corner, over the media. It deletes IMMEDIATELY (no confirmation dialog —
+// quick-deleting is the point); BtnDanger supplies the compact destructive
+// styling and the global .sg-danger hover treatment.
+const ThumbDeleteBtn = styled(BtnDanger)({
+    position: 'absolute',
+    right: 6,
+    bottom: 6,
+    zIndex: 1,
+    padding: '3px 8px',
+    fontSize: theme.fontSize.xs,
+    lineHeight: 1.2
 });
 
 const ThumbName = styled('span')({
@@ -365,7 +356,7 @@ export type GenerationsPaneProps = {
      * seed the input (fully selected) — the id itself never changes.
      */
     onRenameGeneration: (generationId: string, currentTitle: string) => void;
-    /** Asks to delete a generation (the caller confirms first — destructive). */
+    /** Deletes a generation immediately (no confirmation — destructive). */
     onDeleteGeneration: (generationId: string) => void;
     /** Presentation mode — compact list rows or the thumbnail grid. */
     view: OutputViewMode;
@@ -475,20 +466,21 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                             running the generation. */}
                         <GenPhase gen={gen} />
                         <GenKindBadge kind={mediaKind} genId={gen.id} />
-                        <GenDeleteBtn
-                            className="sg-danger"
-                            title="Delete this generation"
-                            data-testid={`gen-delete-${gen.id}`}
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onDeleteGeneration(gen.id);
-                            }}
-                        >
-                            {/* Inline SVG close glyph — 12px box matching the
-                                former ✕ glyph's footprint */}
-                            <CloseIcon size={12} />
-                        </GenDeleteBtn>
                     </ThumbOverlay>
+                    {/* Delete — bottom-right, immediate (no confirmation).
+                        stopPropagation keeps the click from opening the viewer
+                        or the log dialog. */}
+                    <ThumbDeleteBtn
+                        className="sg-danger"
+                        title="Delete this generation"
+                        data-testid={`gen-delete-${gen.id}`}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteGeneration(gen.id);
+                        }}
+                    >
+                        Delete
+                    </ThumbDeleteBtn>
                 </ThumbCard>
             );
         };
@@ -585,22 +577,6 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                             spawning / submitting / running are visible here. */}
                         <GenPhase gen={gen} />
                         <GenKindBadge kind={mediaKind} genId={gen.id} />
-                        <GenDivider />
-                        {/* Delete — stopPropagation so the click doesn't fall
-                            through to the row's open-viewer handler. */}
-                        <GenDeleteBtn
-                            className="sg-danger"
-                            title="Delete this generation"
-                            data-testid={`gen-delete-${gen.id}`}
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onDeleteGeneration(gen.id);
-                            }}
-                        >
-                            {/* Inline SVG close glyph — 12px box matching the
-                                former ✕ glyph's footprint */}
-                            <CloseIcon size={12} />
-                        </GenDeleteBtn>
                     </QueueItemEl>
                 );
             })}
