@@ -23,7 +23,6 @@ import { resolveBaseUrl } from '../../config';
 import { useDashboardStore } from '../../context';
 import {
     DashboardHeaderControls,
-    DeleteGenerationDialog,
     DeleteWorkflowDialog,
     FooterActions,
     GenerationLogDialog,
@@ -383,17 +382,17 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             resetEditor: editor.resetEditor
         });
 
-        // Viewer's mobile Delete: close the viewer FIRST, then hand the
-        // current generationId to the existing confirmed-delete flow. The
-        // viewer overlay is z-index 2000 (above the dialog's 1000) and it
-        // holds a pre-delete snapshot, so leaving it open would hide the
-        // confirmation and keep stale media on screen.
+        // Viewer's Delete: quick-delete — the generation is removed
+        // immediately (no confirmation dialog). The viewer snapshot was
+        // captured when it opened, so the accepted delete also drops that
+        // generation from the snapshot; the viewer then shows the next
+        // available entry (or closes when none is left).
         const handleViewerDeleteGeneration = React.useCallback(
-            (generationId: string) => {
-                viewer.closeViewer();
-                actions.handleDeleteGeneration(generationId);
+            async (generationId: string) => {
+                const deleted = await actions.handleDeleteGeneration(generationId);
+                if (deleted) viewer.removeGeneration(generationId);
             },
-            [viewer.closeViewer, actions.handleDeleteGeneration]
+            [actions.handleDeleteGeneration, viewer.removeGeneration]
         );
 
         // ── Sidebar & search ──────────────────────────────────────────
@@ -552,21 +551,12 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                     />
                 )}
 
-                {/* Delete confirmation dialog — guards against accidental clicks */}
+                {/* Workflow delete confirmation dialog — guards against accidental clicks */}
                 {actions.deleteConfirmOpen && (
                     <DeleteWorkflowDialog
                         workflowName={store.selectedWorkflow?.name}
                         onConfirm={actions.confirmDelete}
                         onCancel={actions.cancelDelete}
-                    />
-                )}
-
-                {/* Per-generation delete confirmation (OUTPUT tab ✕ buttons) */}
-                {actions.deleteGenerationTarget && (
-                    <DeleteGenerationDialog
-                        generationId={actions.deleteGenerationTarget}
-                        onConfirm={actions.confirmDeleteGeneration}
-                        onCancel={actions.cancelDeleteGeneration}
                     />
                 )}
 

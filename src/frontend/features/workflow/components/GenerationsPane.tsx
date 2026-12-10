@@ -286,7 +286,10 @@ const ThumbDeleteBtn = styled(BtnDanger)({
     zIndex: 1,
     padding: '3px 8px',
     fontSize: theme.fontSize.xs,
-    lineHeight: 1.2
+    lineHeight: 1.2,
+    // Over the media there is no overlay gradient to lean on, so a dark pill
+    // keeps the label readable against any image.
+    backgroundColor: 'rgba(0, 0, 0, 0.55)'
 });
 
 const ThumbName = styled('span')({

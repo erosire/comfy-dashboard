@@ -89,6 +89,36 @@ export function useResultViewer({ selectedId, generations, baseUrl }: UseResultV
         [viewerEntries.length]
     );
 
+    // Drop a QUICK-DELETED generation from the viewer's open-time snapshot
+    // and keep the viewer on the next available entry. A generation owns
+    // every result item it contributed: indices before its block stay put,
+    // indices after it shift left, and an index inside the block lands on
+    // the entry that followed it — clamped to the last remaining entry when
+    // the deleted generation was the tail. With nothing left viewable the
+    // viewer closes.
+    const removeGeneration = React.useCallback(
+        (generationId: string) => {
+            const removedIndex = viewerGens.findIndex((g) => g.id === generationId);
+            if (removedIndex === -1) return;
+            const entriesOf = (gen: GenerationSummary) => gen.resultItems?.length ?? 0;
+            const removedStart = viewerGens.slice(0, removedIndex).reduce((sum, gen) => sum + entriesOf(gen), 0);
+            const removedCount = entriesOf(viewerGens[removedIndex]);
+            const remaining = viewerGens.filter((g) => g.id !== generationId);
+            const remainingCount = remaining.reduce((sum, gen) => sum + entriesOf(gen), 0);
+            if (remainingCount === 0) {
+                closeViewer();
+                return;
+            }
+            setViewerGens(remaining);
+            setViewerIndex((prev) => {
+                if (prev >= removedStart + removedCount) return prev - removedCount;
+                if (prev >= removedStart) return Math.min(removedStart, remainingCount - 1);
+                return prev;
+            });
+        },
+        [viewerGens, closeViewer]
+    );
+
     return {
         viewerOpen,
         viewerEntries,
@@ -97,6 +127,7 @@ export function useResultViewer({ selectedId, generations, baseUrl }: UseResultV
         viewerMediaUrl,
         openViewer,
         closeViewer,
-        navigateViewer
+        navigateViewer,
+        removeGeneration
     };
 }

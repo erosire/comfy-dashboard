@@ -23,7 +23,6 @@ export * from './RenameWorkflowDialog';
 export * from './RenameGenerationDialog';
 export * from './GpuSelectDialog';
 export * from './DeleteWorkflowDialog';
-export * from './DeleteGenerationDialog';
 export * from './GenerationLogDialog';
 export * from './ResultViewer';
 export * from './PreferencesDialog';

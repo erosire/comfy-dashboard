@@ -124,9 +124,9 @@ describe('ResultViewer video preview', () => {
 // Delete) starts hidden. The first tap anywhere except the X reveals them and
 // must NOT close the viewer; X only closes. Desktop keeps its always-visible
 // chrome, backdrop-close behavior and never gains the mobile Delete button.
-// Delete itself only reports the current generationId — the parent closes the
-// viewer first (which these component tests pin by asserting onClose is NOT
-// called here).
+// Delete itself only reports the current generationId — the parent deletes
+// that generation immediately and advances the viewer (which these component
+// tests pin by asserting onClose is NOT called here).
 
 const imageEntry: ViewerEntry = {
     type: 'image',
@@ -280,7 +280,8 @@ describe('ResultViewer — mobile chrome reveal', () => {
         expect(spies.onAutoGenerate).toHaveBeenCalledTimes(1);
         expect(spies.onNavigate.mock.calls).toEqual([[-1], [1]]);
         // Delete is a normal revealed option: it reports intent and does NOT
-        // close the viewer at the component level (the parent closes first).
+        // close the viewer at the component level (the parent deletes and
+        // advances the viewer).
         expect(spies.onDeleteGeneration).toHaveBeenCalledWith('gen-viewer');
         expect(spies.onClose).not.toHaveBeenCalled();
     });

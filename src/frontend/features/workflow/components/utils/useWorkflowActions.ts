@@ -1,10 +1,10 @@
-// Workflow action flows — Clone, Rename, Delete, and per-generation Delete
-// (all destructive ones with confirmation).
+// Workflow action flows — Clone, Rename, Delete, and per-generation Delete.
 //
-// Delete is destructive, so the button only opens a confirmation dialog —
-// an accidental click can never wipe a workflow. Custom modals are used
-// instead of window.confirm, which some embedded webviews silently
-// suppress.
+// Deleting a WORKFLOW is destructive, so its button only opens a
+// confirmation dialog — an accidental click can never wipe a workflow.
+// Custom modals are used instead of window.confirm, which some embedded
+// webviews silently suppress. Per-generation Delete is the opposite: it
+// removes the snapshot immediately (quick-deleting), with no dialog.
 //
 // Extracted from the original CloudTab.tsx.
 
@@ -54,9 +54,6 @@ export function useWorkflowActions({
     const [renameOpen, setRenameOpen] = React.useState(false);
     const [renameValue, setRenameValue] = React.useState('');
     const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
-    // Id of the generation awaiting delete confirmation (OUTPUT tab) —
-    // null when no per-generation delete dialog is open.
-    const [deleteGenerationTarget, setDeleteGenerationTarget] = React.useState<string | null>(null);
 
     // ── Clone workflow ───────────────────────────────────────────────
     // The clone is built from the current page state (unsaved edits
@@ -98,25 +95,25 @@ export function useWorkflowActions({
     const cancelDelete = React.useCallback(() => setDeleteConfirmOpen(false), []);
 
     // ── Delete generation ────────────────────────────────────────────
-    // The ✕ on an OUTPUT-tab generation asks first (confirmation dialog);
-    // only confirm calls the server. A still-processing generation stops
-    // being recorded but keeps running on its pod — see the API docs.
+    // Thumb/viewer Delete removes the snapshot IMMEDIATELY — no
+    // confirmation dialog (quick-deleting is the point). Resolves true once
+    // the server accepted the delete, so the viewer can advance to the next
+    // available entry. A still-processing generation stops being recorded
+    // but keeps running on its pod — see the API docs.
 
-    const handleDeleteGeneration = React.useCallback((generateId: string) => {
-        setDeleteGenerationTarget(generateId);
-    }, []);
-
-    const confirmDeleteGeneration = React.useCallback(async () => {
-        if (!editingWorkflowId || !deleteGenerationTarget) return;
-        setDeleteGenerationTarget(null);
-        try {
-            await deleteGeneration(editingWorkflowId, deleteGenerationTarget);
-        } catch (err: any) {
-            alert(`Failed to delete generation: ${err.message ?? String(err)}`);
-        }
-    }, [editingWorkflowId, deleteGenerationTarget, deleteGeneration]);
-
-    const cancelDeleteGeneration = React.useCallback(() => setDeleteGenerationTarget(null), []);
+    const handleDeleteGeneration = React.useCallback(
+        async (generateId: string): Promise<boolean> => {
+            if (!editingWorkflowId) return false;
+            try {
+                await deleteGeneration(editingWorkflowId, generateId);
+                return true;
+            } catch (err: any) {
+                alert(`Failed to delete generation: ${err.message ?? String(err)}`);
+                return false;
+            }
+        },
+        [editingWorkflowId, deleteGeneration]
+    );
 
     // ── Rename generation (OUTPUT tab display title) ─────────────────
     // Clicking a generation's NAME opens the same style of edit modal as the
@@ -219,10 +216,7 @@ export function useWorkflowActions({
         handleDelete,
         confirmDelete,
         cancelDelete,
-        deleteGenerationTarget,
         handleDeleteGeneration,
-        confirmDeleteGeneration,
-        cancelDeleteGeneration,
         generationRenameTarget,
         generationRenameValue,
         setGenerationRenameValue,

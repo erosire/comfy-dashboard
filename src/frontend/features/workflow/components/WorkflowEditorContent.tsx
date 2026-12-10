@@ -61,7 +61,7 @@ export type WorkflowEditorContentProps = {
     onShowGenerationLog: (generationId: string) => void;
     /** Opens the rename edit view for a generation's display title. */
     onRenameGeneration: (generationId: string, currentTitle: string) => void;
-    /** Asks to delete a generation (confirmation dialog opened by the caller). */
+    /** Deletes a generation immediately (no confirmation — quick-delete). */
     onDeleteGeneration: (generationId: string) => void;
     /** OUTPUT-tab presentation mode (list rows vs thumbnail grid). */
     outputView: OutputViewMode;
@@ -176,8 +176,8 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
                         of the sidebar). The editor area scrolls, so no
                         height cap is needed here. List rows or the
                         thumbnail grid depend on the footer's view toggle;
-                        each entry carries a delete button that asks for
-                        confirmation before removing the snapshot. */}
+                        thumbnail cards carry an immediate (no-confirmation)
+                        Delete button at their bottom-right. */}
                     {contentTab === 'results' && (
                         <GenerationsPane
                             generations={generations}

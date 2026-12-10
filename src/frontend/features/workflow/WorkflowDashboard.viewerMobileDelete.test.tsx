@@ -6,11 +6,10 @@
 // WorkflowDashboard.title.test.tsx / gpuSelect.test.tsx harness) and mock
 // only the API module boundary:
 //
-//   1. MOBILE DELETE ORDERING: the mobile viewer's Delete control reports the
-//      CURRENT generationId; the parent closes the viewer BEFORE opening the
-//      existing DeleteGenerationDialog (the viewer overlay is z-index 2000,
-//      above the dialog's 1000, and holds a pre-delete snapshot). Nothing is
-//      deleted until the dialog is confirmed.
+//   1. QUICK DELETE: the mobile viewer's Delete control reports the CURRENT
+//      generationId; the parent deletes it IMMEDIATELY (no confirmation
+//      dialog) and advances the open viewer to the next available image. When
+//      no viewable generation remains, the viewer closes.
 //   2. RENAME: clicking the generation name opens the edit view seeded with
 //      the full current display title; blank Enter cancels with NO request
 //      and the previous title stays; a trimmed save hits PUT .../generate/id
@@ -32,6 +31,7 @@ const BASE_URL = 'http://api.example/v1/comfy';
 const fixtures = vi.hoisted(() => {
     const WORKFLOW_ID = 'wf-mobile-1';
     const GENERATION_ID = 'gen-a';
+    const NEXT_GENERATION_ID = 'gen-b';
 
     const WORKFLOW_META: import('../../api').WorkflowMeta = {
         id: WORKFLOW_ID,
@@ -92,6 +92,23 @@ const fixtures = vi.hoisted(() => {
         resultItems: [{ type: 'image', mimeType: 'image/png', size: 1, nodeId: '901' }]
     };
 
+    // The next available image after gen-a is quick-deleted.
+    const NEXT_GENERATION: import('../../api').GenerationSummary = {
+        id: NEXT_GENERATION_ID,
+        title: 'Next label',
+        status: 'completed',
+        createdDate: '2026-10-06T00:00:00.000Z',
+        completedDate: '2026-10-06T00:00:12.000Z',
+        generatedTime: '12.0s',
+        error: null,
+        resultCount: 1,
+        resultItems: [{ type: 'image', mimeType: 'image/png', size: 1, nodeId: '901' }]
+    };
+
+    // Deleted ids are withheld from every refetch so the store keeps mirroring
+    // server truth (the delete endpoint removed them).
+    const deletedIds = new Set<string>();
+
     const GENERATION_ENTRY: import('../../api').GenerationEntry = {
         id: GENERATION_ID,
         title: 'Old label',
@@ -104,7 +121,17 @@ const fixtures = vi.hoisted(() => {
         result: []
     };
 
-    return { WORKFLOW_ID, GENERATION_ID, WORKFLOW_META, WORKFLOW_DETAIL, GENERATION, GENERATION_ENTRY };
+    return {
+        WORKFLOW_ID,
+        GENERATION_ID,
+        NEXT_GENERATION_ID,
+        WORKFLOW_META,
+        WORKFLOW_DETAIL,
+        GENERATION,
+        NEXT_GENERATION,
+        GENERATION_ENTRY,
+        deletedIds
+    };
 });
 
 vi.mock('../../api', async (importOriginal) => {
@@ -114,16 +141,20 @@ vi.mock('../../api', async (importOriginal) => {
         fetchWorkflows: vi.fn(async () => ({ workflows: [fixtures.WORKFLOW_META] })),
         fetchWorkflow: vi.fn(async () => ({ workflow: fixtures.WORKFLOW_DETAIL })),
         cloudListPods: vi.fn(async () => ({ available_gpus: [], pods: [] })),
-        fetchGenerations: vi.fn(async () => ({ generations: [fixtures.GENERATION] })),
+        fetchGenerations: vi.fn(async () => ({
+            generations: [fixtures.GENERATION, fixtures.NEXT_GENERATION].filter(
+                (generation) => !fixtures.deletedIds.has(generation.id)
+            )
+        })),
         updateGeneration: vi.fn(
             async (_baseUrl: string, _workflowId: string, _generateId: string, body: { title: string }) => ({
                 generation: { ...fixtures.GENERATION_ENTRY, title: body.title }
             })
         ),
-        deleteGeneration: vi.fn(async (_baseUrl: string, _workflowId: string, generateId: string) => ({
-            success: true,
-            id: generateId
-        }))
+        deleteGeneration: vi.fn(async (_baseUrl: string, _workflowId: string, generateId: string) => {
+            fixtures.deletedIds.add(generateId);
+            return { success: true, id: generateId };
+        })
     };
 });
 
@@ -169,6 +200,7 @@ beforeEach(() => {
     // via the request-call assertions rather than a jsdom "not implemented".
     vi.stubGlobal('alert', vi.fn());
     stubMobileMatchMedia();
+    fixtures.deletedIds.clear();
     vi.clearAllMocks();
 });
 
@@ -206,10 +238,6 @@ function click(el: Element | null): void {
     });
 }
 
-function buttonsByText(text: string): HTMLButtonElement[] {
-    return [...container.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === text);
-}
-
 // Type into the controlled rename input the way a browser does.
 function typeInto(input: HTMLInputElement, value: string): void {
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
@@ -228,10 +256,10 @@ async function pressEnter(input: HTMLInputElement): Promise<void> {
 }
 
 describe('WorkflowDashboard mobile viewer delete', () => {
-    it('closes the viewer before opening the confirmation and deletes only after confirm', async () => {
+    it('deletes immediately (no dialog) and advances to the next available image', async () => {
         await renderApp();
 
-        // OUTPUT tab → the generation row.
+        // OUTPUT tab → the first generation row.
         click(byTestId('tab-results'));
         expect(byTestId(`gen-item-${fixtures.GENERATION_ID}`)).toBeTruthy();
         click(byTestId(`gen-item-${fixtures.GENERATION_ID}`));
@@ -241,27 +269,36 @@ describe('WorkflowDashboard mobile viewer delete', () => {
         expect(byTestId('viewer-close')).toBeTruthy();
         expect(byTestId('viewer-delete')).toBeNull();
 
-        // First tap reveals; Delete is now present and reports the current id.
+        // First tap reveals; Delete deletes the current generation right away.
         click(byTestId('viewer-content'));
         expect(byTestId('viewer-delete')).toBeTruthy();
         click(byTestId('viewer-delete'));
-
-        // Parent closed the viewer BEFORE the dialog exists — proving the
-        // z-index/stale-snapshot concern is handled by ordering.
-        expect(byTestId('viewer-root')).toBeNull();
-        expect(container.textContent).toContain(`Delete generation "${fixtures.GENERATION_ID}" permanently?`);
-        // The destructive API call has NOT happened yet (confirmation guard).
-        expect(vi.mocked(deleteGeneration).mock.calls).toEqual([]);
-
-        // Confirm in the existing dialog.
-        const confirm = buttonsByText('Delete');
-        expect(confirm).toHaveLength(1);
-        click(confirm[0]);
+        await flushAsync();
         await flushAsync();
 
+        // No confirmation dialog — the destructive call already happened.
         expect(vi.mocked(deleteGeneration).mock.calls).toEqual([
             [BASE_URL, fixtures.WORKFLOW_ID, fixtures.GENERATION_ID]
         ]);
+        expect(container.textContent).not.toContain('permanently?');
+
+        // The viewer stays open and shows the next available image.
+        expect(byTestId('viewer-root')).toBeTruthy();
+        expect(byTestId('viewer-delete')).toBeTruthy();
+        expect(byTestId('viewer-content')?.querySelector('img')?.getAttribute('src')).toContain(
+            `/generate/${fixtures.NEXT_GENERATION_ID}/result/0`
+        );
+
+        // Deleting the last viewable generation closes the viewer.
+        click(byTestId('viewer-delete'));
+        await flushAsync();
+        await flushAsync();
+
+        expect(vi.mocked(deleteGeneration).mock.calls).toEqual([
+            [BASE_URL, fixtures.WORKFLOW_ID, fixtures.GENERATION_ID],
+            [BASE_URL, fixtures.WORKFLOW_ID, fixtures.NEXT_GENERATION_ID]
+        ]);
+        expect(byTestId('viewer-root')).toBeNull();
     });
 });
 

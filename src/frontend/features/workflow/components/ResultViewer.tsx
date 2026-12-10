@@ -32,10 +32,10 @@
 //     the workflow being viewed.
 //   - Mobile: the X (top-right) is the ONLY always-visible control. The
 //     first tap anywhere else reveals the dropdown, Fork, rerun/pod bar,
-//     arrows and Delete; it must not close the viewer. Delete reports the
-//     current generationId and the parent closes the viewer before opening
-//     the confirmed generation-delete dialog (its overlay would otherwise
-//     sit above that z-index-1000 dialog).
+//     arrows and Delete; it must not close the viewer. Delete is a
+//     QUICK-DELETE: it reports the current generationId and the parent
+//     removes it immediately (no confirmation dialog) and advances the
+//     viewer to the next available entry.
 //
 // Extracted from the original CloudTab.tsx viewer modal.
 
@@ -98,10 +98,10 @@ export type ResultViewerProps = {
     onInputTargetChange?: (workflowId: string | null) => void;
     /**
      * Mobile-only Delete (bottom-right, revealed with the rest of the
-     * chrome): reports the CURRENT entry's generationId. The parent closes
-     * this viewer FIRST and then opens the existing confirmation dialog —
-     * the viewer overlay (z-index 2000) would otherwise sit above it
-     * (z-index 1000) and hold a stale pre-delete snapshot.
+     * chrome): reports the CURRENT entry's generationId. This is a
+     * quick-delete — the parent removes the generation immediately (no
+     * confirmation dialog) and drops it from the viewer snapshot so the
+     * next available entry is shown.
      */
     onDeleteGeneration?: (generationId: string) => void;
     /** True while an action resolves (disables the action buttons). */
@@ -655,11 +655,10 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
 
             {/* Mobile Delete — part of the revealed chrome (hidden with the
                 rerun bar etc. until the first tap), bottom-right while that
-                bar yields it the right edge. Like every other option it only
-                reports intent: the parent closes this viewer BEFORE opening
-                the confirmed generation-delete flow, because this overlay's
-                z-index (2000) is above the dialog's (1000) and the snapshot
-                held here becomes stale on delete. */}
+                bar yields it the right edge. Quick-delete: it reports the
+                current generationId and the parent removes the generation
+                immediately (no confirmation dialog), then advances this
+                viewer to the next available entry. */}
             {isMobile && optionsVisible && onDeleteGeneration && current && (
                 <ViewerMobileDeleteDock data-testid="viewer-delete-dock">
                     <BtnDanger
