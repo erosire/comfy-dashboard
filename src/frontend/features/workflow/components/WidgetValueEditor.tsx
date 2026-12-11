@@ -170,44 +170,10 @@ const DataUriAction = styled('button')({
     }
 });
 
-// WidgetGenerateButton — the explicit per-field model-generation action. It
-// sits immediately right of the free-text field (and therefore beside the
-// field's floating copy control) and opens GenerateTextDialog. Kept compact and
-// neutral so it never competes with normal editing; the visible label is short
-// while the accessible name stays "Generate text for <field>".
-const WidgetGenerateButton = styled('button')({
-    flex: '0 0 auto',
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    height: 22,
-    padding: '0 7px',
-    fontSize: theme.fontSize.xs,
-    fontFamily: theme.fontMono,
-    fontWeight: 600,
-    lineHeight: 1,
-    color: theme.accent,
-    backgroundColor: theme.accentSoft,
-    border: `1px solid ${theme.accent}55`,
-    borderRadius: theme.radiusSm,
-    cursor: 'pointer',
-    transition: `background-color ${theme.transition}, color ${theme.transition}, border-color ${theme.transition}`,
-    '&:hover': {
-        color: theme.accentHover,
-        borderColor: theme.accent
-    }
-});
-
-// WidgetFreeTextFieldRow — the free-text branch keeps the textarea and the
-// generation action on one flex line. The textarea shell supplies flex:1, so
-// the action never squeezes the editable area below a usable width.
-const WidgetFreeTextFieldRow = styled('div')({
-    flex: '1 1 auto',
-    display: 'flex',
-    alignItems: 'flex-start',
-    gap: 6,
-    minWidth: 0
-});
+// The free-text branch passes the generation action into CopyableTextarea so
+// the wand lives in the SAME top-right corner cluster as the copy button. There
+// is no free-text sibling button/wrapper anymore: the textarea shell supplies
+// flex:1, so the field keeps the full row width.
 
 /**
  * Explicit image entry points for the Data URI field.
@@ -967,34 +933,26 @@ export const WidgetValueEditor: React.FC<{
     // The Data URI widget is the one STRING field whose value IS an image
     // payload. Desktop paste still runs through AutoGrowTextarea; the two
     // explicit actions give touch devices a route (see DataUriImageActions).
-    // Eligible free-text values also get the explicit generation action beside
-    // the copy control; the dialog is seeded with this field's current text.
+    // Eligible free-text values also get the wand generation action inside the
+    // CopyableTextarea corner cluster (immediately before copy); the dialog is
+    // seeded with this field's current text.
     return (
         <>
             {dataUriPreview}
-            <WidgetFreeTextFieldRow>
-                <CopyableTextarea
-                    value={text}
-                    onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
-                    readOnly={false}
-                    placeholder={def?.placeholder}
-                    minRows={minRows}
-                    title={title}
-                    data-testid={testId}
-                    copyTestId={testId ? `${testId}-copy` : undefined}
-                />
-                {canGenerateText && (
-                    <WidgetGenerateButton
-                        type="button"
-                        onClick={() => setGenerateOpen(true)}
-                        aria-label={generateLabel}
-                        title="Generate text with a chat model — opens a dialog without changing this field"
-                        data-testid={testId ? `${testId}-generate` : undefined}
-                    >
-                        generate
-                    </WidgetGenerateButton>
-                )}
-            </WidgetFreeTextFieldRow>
+            <CopyableTextarea
+                value={text}
+                onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
+                readOnly={false}
+                placeholder={def?.placeholder}
+                minRows={minRows}
+                title={title}
+                data-testid={testId}
+                copyTestId={testId ? `${testId}-copy` : undefined}
+                onGenerate={canGenerateText ? () => setGenerateOpen(true) : undefined}
+                generateLabel={generateLabel}
+                generateTitle="Generate text with a chat model — opens a dialog without changing this field"
+                generateTestId={testId ? `${testId}-generate` : undefined}
+            />
             {def?.name === 'data_uri' && (
                 <DataUriImageActions
                     onDataUri={(dataUri) => updateNodeWidget(node.id, widget.index, dataUri)}

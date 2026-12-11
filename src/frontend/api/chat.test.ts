@@ -1,39 +1,46 @@
-// Chat API client tests.
+// Chat-assistant API client tests.
 //
-// These tests pin the dashboard's side of the fixed chat contract:
-//   - exact list/threads/sample URLs (including the 100-item page size and the
-//     opaque cursor append),
+// These tests pin the dashboard's side of the fixed chat-assistant contract:
+//   - exact conversation/models/sample URLs (100-item page size, cursor append),
 //   - safe multi-page walking (repeating cursor, duplicate ids),
-//   - the exact POST body (the client-owned message array only),
-//   - root normalization/persistence/override precedence and graceful failure
-//     when browser storage is unavailable,
-//   - deterministic thread selection and useful error states.
+//   - the exact POST body (client-owned message array + optional one-shot model),
+//   - root normalization/persistence/override precedence under the NEW versioned
+//     keys, while the legacy generic-harness keys are ignored and untouched,
+//   - actionable diagnostics for generic-harness roots and HTTPS→HTTP roots,
+//   - model catalog parsing (default/observed/malformed entries),
+//   - explicit model-override storage (blank clears; conversation defaults are
+//     never persisted by this module).
 // Every network call is an injected/mocked fetch: nothing here dials a server.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-    CHAT_API_ROOT_STORAGE_KEY,
-    CHAT_LAN_API_ROOT,
-    CHAT_LOCALHOST_API_ROOT,
-    CHAT_THREAD_AGENT_PREFIX,
+    CHAT_ASSISTANT_LAN_ROOT,
+    CHAT_ASSISTANT_LOCALHOST_ROOT,
+    CHAT_ASSISTANT_MODEL_STORAGE_KEY,
+    CHAT_ASSISTANT_ROOT_STORAGE_KEY,
+    LEGACY_CHAT_API_ROOT_STORAGE_KEY,
+    chatAssistantRootProblem,
+    chatAssistantServerHint,
+    chatConversationsUrl,
+    chatConversationLabel,
+    chatModelsUrl,
     chatSampleUrl,
-    chatSessionDefinitionUrl,
-    chatSessionsUrl,
-    chatThreadsUrl,
-    defaultChatApiRoot,
-    fetchChatSessions,
-    fetchChatSessionDefinition,
-    fetchChatThreads,
-    normalizeChatApiRoot,
-    persistChatApiRoot,
-    readStoredChatApiRoot,
-    resolveChatApiRoot,
-    resolveChatApiRootOverride,
-    resolveChatThread,
+    clearStoredChatAssistantModel,
+    defaultChatAssistantRoot,
+    describeChatAssistantTransportError,
+    fetchChatConversations,
+    fetchChatModelCatalog,
+    isGenericHarnessChatRoot,
+    normalizeChatAssistantRoot,
+    parseChatModelCatalog,
+    persistChatAssistantModel,
+    persistChatAssistantRoot,
+    readStoredChatAssistantModel,
+    readStoredChatAssistantRoot,
+    resolveChatAssistantRoot,
+    resolveChatAssistantRootOverride,
     sampleChatResponse,
-    selectChatThread,
-    sortChatSessions,
-    type ChatThreadSummary
+    sortChatConversations
 } from './chat';
 
 // One JSON response helper so every mocked reply uses the same headers.
@@ -46,6 +53,8 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 const page = (items: unknown[], nextCursor: string | null = null): Response =>
     jsonResponse({ items, limit: 100, next_cursor: nextCursor, observed_at: 1, revision: 1 });
 
+const catalog = (value: unknown): Response => jsonResponse(value);
+
 afterEach(() => {
     vi.unstubAllGlobals();
     localStorage.clear();
@@ -53,99 +62,148 @@ afterEach(() => {
 
 // ── Root normalization / resolution / persistence ───────────────────────────
 
-describe('chat API root normalization', () => {
+describe('chat-assistant root normalization', () => {
     it('accepts absolute http(s) roots and trims every trailing slash', () => {
-        expect(normalizeChatApiRoot('http://localhost:5181/v1/harness///')).toBe(
-            'http://localhost:5181/v1/harness'
+        expect(normalizeChatAssistantRoot('http://127.0.0.1:5181/v1/chat-assistant///')).toBe(
+            'http://127.0.0.1:5181/v1/chat-assistant'
         );
-        expect(normalizeChatApiRoot(' https://api.example.com/v1/harness/ ')).toBe(
-            'https://api.example.com/v1/harness'
+        expect(normalizeChatAssistantRoot(' https://api.example.com/v1/chat-assistant/ ')).toBe(
+            'https://api.example.com/v1/chat-assistant'
         );
-        expect(normalizeChatApiRoot('http://host:5181')).toBe('http://host:5181');
+        expect(normalizeChatAssistantRoot('http://host:5181')).toBe('http://host:5181');
     });
 
     it('accepts same-origin paths and represents the origin root as empty', () => {
-        expect(normalizeChatApiRoot('/v1/harness/')).toBe('/v1/harness');
-        expect(normalizeChatApiRoot('/')).toBe('');
-        expect(normalizeChatApiRoot('  /v1/harness  ')).toBe('/v1/harness');
+        expect(normalizeChatAssistantRoot('/v1/chat-assistant/')).toBe('/v1/chat-assistant');
+        expect(normalizeChatAssistantRoot('/')).toBe('');
+        expect(normalizeChatAssistantRoot('  /v1/chat-assistant  ')).toBe('/v1/chat-assistant');
     });
 
     it('rejects blank, non-http schemes, protocol-relative paths, query and hash', () => {
-        expect(normalizeChatApiRoot('')).toBeNull();
-        expect(normalizeChatApiRoot('   ')).toBeNull();
-        expect(normalizeChatApiRoot('ftp://host/v1/harness')).toBeNull();
-        expect(normalizeChatApiRoot('javascript:alert(1)')).toBeNull();
-        expect(normalizeChatApiRoot('//evil.example/v1/harness')).toBeNull();
-        expect(normalizeChatApiRoot('relative/path')).toBeNull();
-        expect(normalizeChatApiRoot('/v1/harness?x=1')).toBeNull();
-        expect(normalizeChatApiRoot('/v1/harness#frag')).toBeNull();
-        expect(normalizeChatApiRoot('http://host/v1/harness?x=1')).toBeNull();
+        expect(normalizeChatAssistantRoot('')).toBeNull();
+        expect(normalizeChatAssistantRoot('   ')).toBeNull();
+        expect(normalizeChatAssistantRoot('ftp://host/v1/chat-assistant')).toBeNull();
+        expect(normalizeChatAssistantRoot('javascript:alert(1)')).toBeNull();
+        expect(normalizeChatAssistantRoot('//evil.example/v1/chat-assistant')).toBeNull();
+        expect(normalizeChatAssistantRoot('relative/path')).toBeNull();
+        expect(normalizeChatAssistantRoot('/v1/chat-assistant?x=1')).toBeNull();
+        expect(normalizeChatAssistantRoot('/v1/chat-assistant#frag')).toBeNull();
+        expect(normalizeChatAssistantRoot('http://host/v1/chat-assistant?x=1')).toBeNull();
     });
 
-    it('uses the loopback preset on localhost and the LAN preset otherwise', () => {
-        expect(defaultChatApiRoot('localhost')).toBe('http://localhost:5181/v1/harness');
-        expect(defaultChatApiRoot('192.168.50.109')).toBe('http://192.168.50.109:5181/v1/harness');
-        expect(CHAT_LOCALHOST_API_ROOT).toBe('http://localhost:5181/v1/harness');
-        expect(CHAT_LAN_API_ROOT).toBe('http://192.168.50.109:5181/v1/harness');
+    it('presets loopback to 127.0.0.1, same-host deployments to their hostname, and GitHub Pages to the LAN address', () => {
+        expect(CHAT_ASSISTANT_LOCALHOST_ROOT).toBe(
+            'http://127.0.0.1:5181/v1/chat-assistant'
+        );
+        expect(CHAT_ASSISTANT_LAN_ROOT).toBe('http://192.168.50.109:5181/v1/chat-assistant');
+
+        expect(defaultChatAssistantRoot('localhost')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
+        expect(defaultChatAssistantRoot('127.0.0.1')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
+        expect(defaultChatAssistantRoot('[::1]')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
+        expect(defaultChatAssistantRoot('192.168.50.20')).toBe(
+            'http://192.168.50.20:5181/v1/chat-assistant'
+        );
+        // GitHub Pages has no same-host server and keeps the operator LAN preset.
+        expect(defaultChatAssistantRoot('erosire.github.io')).toBe(CHAT_ASSISTANT_LAN_ROOT);
+        // No-window/SSR import has no page hostname either.
+        expect(defaultChatAssistantRoot('')).toBe(CHAT_ASSISTANT_LAN_ROOT);
     });
 
-    it('reads and validates the ?chatApiRoot= override', () => {
+    it('reads and validates the ?chatAssistantRoot= override and ignores the legacy parameter', () => {
         expect(
-            resolveChatApiRootOverride(
-                '?chatApiRoot=https%3A%2F%2Fapi.example.com%2Fv1%2Fharness%2F'
+            resolveChatAssistantRootOverride(
+                '?chatAssistantRoot=https%3A%2F%2Fapi.example.com%2Fv1%2Fchat-assistant%2F'
             )
-        ).toBe('https://api.example.com/v1/harness');
-        expect(resolveChatApiRootOverride('?chatApiRoot=%2Fv1%2Fharness')).toBe('/v1/harness');
-        expect(resolveChatApiRootOverride('?chatApiRoot=javascript%3Aalert(1)')).toBeNull();
-        expect(resolveChatApiRootOverride('?baseUrl=x')).toBeNull();
-        expect(resolveChatApiRootOverride('')).toBeNull();
+        ).toBe('https://api.example.com/v1/chat-assistant');
+        expect(resolveChatAssistantRootOverride('?chatAssistantRoot=%2Fv1%2Fchat-assistant')).toBe(
+            '/v1/chat-assistant'
+        );
+        expect(resolveChatAssistantRootOverride('?chatAssistantRoot=javascript%3Aalert(1)')).toBeNull();
+        // The old ambiguous parameter may point at the generic harness: ignore it.
+        expect(
+            resolveChatAssistantRootOverride(
+                '?chatApiRoot=http%3A%2F%2Fh%3A5181%2Fv1%2Fharness'
+            )
+        ).toBeNull();
+        expect(
+            resolveChatAssistantRootOverride(
+                '?chatApiRoot=http%3A%2F%2Fold.example%2Fv1%2Fharness&chatAssistantRoot=%2Fv1%2Fchat-assistant'
+            )
+        ).toBe('/v1/chat-assistant');
+        expect(resolveChatAssistantRootOverride('?baseUrl=x')).toBeNull();
+        expect(resolveChatAssistantRootOverride('')).toBeNull();
     });
 
     it('resolves override > remembered > preset', () => {
         // Bare state → host-aware preset.
-        expect(resolveChatApiRoot('localhost', '')).toBe(CHAT_LOCALHOST_API_ROOT);
-        expect(resolveChatApiRoot('example.com', '')).toBe(CHAT_LAN_API_ROOT);
+        expect(resolveChatAssistantRoot('localhost', '')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
+        expect(resolveChatAssistantRoot('example.com', '')).toBe(
+            'http://example.com:5181/v1/chat-assistant'
+        );
 
         // Remembered root beats the preset.
-        expect(persistChatApiRoot('http://saved.example/v1/harness/')).toEqual({
-            root: 'http://saved.example/v1/harness',
+        expect(persistChatAssistantRoot('http://saved.example/v1/chat-assistant/')).toEqual({
+            root: 'http://saved.example/v1/chat-assistant',
             stored: true
         });
-        expect(resolveChatApiRoot('localhost', '')).toBe('http://saved.example/v1/harness');
+        expect(resolveChatAssistantRoot('localhost', '')).toBe(
+            'http://saved.example/v1/chat-assistant'
+        );
 
         // Override beats the remembered root.
         expect(
-            resolveChatApiRoot(
+            resolveChatAssistantRoot(
                 'localhost',
-                '?chatApiRoot=http%3A%2F%2Foverride.example%2Fv1%2Fharness'
+                '?chatAssistantRoot=http%3A%2F%2Foverride.example%2Fv1%2Fchat-assistant'
             )
-        ).toBe('http://override.example/v1/harness');
+        ).toBe('http://override.example/v1/chat-assistant');
     });
 
-    it('persists the normalized root under the dashboard key and ignores invalid input', () => {
-        expect(persistChatApiRoot('/v1/harness/')).toEqual({
-            root: '/v1/harness',
+    it('persists the normalized root under the versioned key only', () => {
+        expect(persistChatAssistantRoot('/v1/chat-assistant/')).toEqual({
+            root: '/v1/chat-assistant',
             stored: true
         });
-        expect(localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBe('/v1/harness');
-        expect(readStoredChatApiRoot()).toBe('/v1/harness');
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('/v1/chat-assistant');
+        expect(readStoredChatAssistantRoot()).toBe('/v1/chat-assistant');
+        expect(localStorage.getItem(LEGACY_CHAT_API_ROOT_STORAGE_KEY)).toBeNull();
 
-        expect(persistChatApiRoot('ftp://nope')).toBeNull();
-        expect(localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBe('/v1/harness');
+        expect(persistChatAssistantRoot('ftp://nope')).toBeNull();
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('/v1/chat-assistant');
+    });
+
+    it('ignores and never rewrites the legacy generic-harness root key', () => {
+        localStorage.setItem(
+            LEGACY_CHAT_API_ROOT_STORAGE_KEY,
+            'http://192.168.50.109:5181/v1/harness'
+        );
+        localStorage.setItem('chatApiRoot', '/v1/harness');
+
+        // The ambiguous legacy value is NOT a fallback: the host preset wins.
+        expect(readStoredChatAssistantRoot()).toBeNull();
+        expect(resolveChatAssistantRoot('localhost', '')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
+
+        persistChatAssistantRoot('/v1/chat-assistant');
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('/v1/chat-assistant');
+        // The old value is left untouched for a possible manual migration.
+        expect(localStorage.getItem(LEGACY_CHAT_API_ROOT_STORAGE_KEY)).toBe(
+            'http://192.168.50.109:5181/v1/harness'
+        );
+        expect(localStorage.getItem('chatApiRoot')).toBe('/v1/harness');
     });
 
     it('treats the same-origin root / as the persistent empty-string sentinel', () => {
         // Apply('/') → persist → reload must survive every step and every
         // request builder.
-        expect(persistChatApiRoot('/')).toEqual({ root: '', stored: true });
-        expect(localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBe('');
-        expect(readStoredChatApiRoot()).toBe('');
-        expect(resolveChatApiRoot('localhost', '')).toBe('');
-        expect(resolveChatApiRootOverride('?chatApiRoot=%2F')).toBe('');
+        expect(persistChatAssistantRoot('/')).toEqual({ root: '', stored: true });
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('');
+        expect(readStoredChatAssistantRoot()).toBe('');
+        expect(resolveChatAssistantRoot('localhost', '')).toBe('');
+        expect(resolveChatAssistantRootOverride('?chatAssistantRoot=%2F')).toBe('');
 
         // A stored empty string is a real "same origin" choice, not absence.
-        localStorage.setItem(CHAT_API_ROOT_STORAGE_KEY, '');
-        expect(readStoredChatApiRoot()).toBe('');
+        localStorage.setItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY, '');
+        expect(readStoredChatAssistantRoot()).toBe('');
     });
 
     it('handles unavailable or refusing storage without throwing', () => {
@@ -155,56 +213,204 @@ describe('chat API root normalization', () => {
             },
             setItem: () => {
                 throw new Error('storage denied');
+            },
+            removeItem: () => {
+                throw new Error('storage denied');
             }
         });
 
-        expect(readStoredChatApiRoot()).toBeNull();
+        expect(readStoredChatAssistantRoot()).toBeNull();
         // The caller gets the usable root but an honest "not saved" flag.
-        expect(persistChatApiRoot('http://chat.example/v1/harness')).toEqual({
-            root: 'http://chat.example/v1/harness',
+        expect(persistChatAssistantRoot('http://chat.example/v1/chat-assistant')).toEqual({
+            root: 'http://chat.example/v1/chat-assistant',
             stored: false
         });
-        expect(resolveChatApiRoot('localhost', '')).toBe(CHAT_LOCALHOST_API_ROOT);
+        expect(resolveChatAssistantRoot('localhost', '')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
+        // Model overrides are best-effort too; the trimmed value still applies.
+        expect(readStoredChatAssistantModel()).toBe('');
+        expect(persistChatAssistantModel('  model-x  ')).toBe('model-x');
+        expect(clearStoredChatAssistantModel()).toBeUndefined();
+    });
+});
+
+// ── Explicit model override storage ─────────────────────────────────────────
+
+describe('chat-assistant model override storage', () => {
+    it('persists a trimmed nonblank override under the comfy-only model key', () => {
+        expect(persistChatAssistantModel('  claude-sonnet  ')).toBe('claude-sonnet');
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBe('claude-sonnet');
+        expect(readStoredChatAssistantModel()).toBe('claude-sonnet');
     });
 
-    it('builds the exact list/threads/definition/sample URLs and encodes ids and cursors', () => {
-        expect(chatSessionsUrl('http://h:1/v1/harness/')).toBe(
-            'http://h:1/v1/harness/sessions?harness=chat&limit=100'
+    it('clears the key when the override is blank (Use conversation model)', () => {
+        persistChatAssistantModel('claude-sonnet');
+        expect(persistChatAssistantModel('   ')).toBe('');
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+        expect(readStoredChatAssistantModel()).toBe('');
+
+        persistChatAssistantModel('claude-sonnet');
+        clearStoredChatAssistantModel();
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+    });
+
+    it('does not touch the root keys and ignores the legacy model-less setup', () => {
+        localStorage.setItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY, '/v1/chat-assistant');
+        persistChatAssistantModel('model-a');
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('/v1/chat-assistant');
+        expect(localStorage.getItem(LEGACY_CHAT_API_ROOT_STORAGE_KEY)).toBeNull();
+        expect(readStoredChatAssistantModel()).toBe('model-a');
+    });
+});
+
+// ── URL builders ────────────────────────────────────────────────────────────
+
+describe('chat-assistant URL builders', () => {
+    it('builds exact conversation/models/sample URLs and encodes ids and cursors', () => {
+        expect(chatConversationsUrl('http://h:1/v1/chat-assistant/')).toBe(
+            'http://h:1/v1/chat-assistant/conversations?limit=100'
         );
-        expect(chatSessionsUrl('http://h:1/v1/harness', 'a b')).toBe(
-            'http://h:1/v1/harness/sessions?harness=chat&limit=100&cursor=a%20b'
+        expect(chatConversationsUrl('http://h:1/v1/chat-assistant', 'a b')).toBe(
+            'http://h:1/v1/chat-assistant/conversations?limit=100&cursor=a%20b'
         );
-        expect(chatThreadsUrl('/v1/harness', 's 1')).toBe(
-            '/v1/harness/sessions/s%201/threads?limit=100'
+        expect(chatModelsUrl('/v1/chat-assistant')).toBe('/v1/chat-assistant/models');
+        expect(chatSampleUrl('http://h/v1/chat-assistant', 's/1')).toBe(
+            'http://h/v1/chat-assistant/conversations/s%2F1/sample'
         );
-        expect(chatThreadsUrl('/v1/harness', 's1', 'c1')).toBe(
-            '/v1/harness/sessions/s1/threads?limit=100&cursor=c1'
-        );
-        expect(chatSessionDefinitionUrl('http://h/v1/harness', 's/1')).toBe(
-            'http://h/v1/harness/sessions/s%2F1/definition'
-        );
-        expect(chatSampleUrl('http://h/v1/harness', 's/1')).toBe(
-            'http://h/v1/harness/sessions/s%2F1/sample'
-        );
-        expect(() => chatSessionsUrl('ftp://nope')).toThrow(
-            'The chat API root is not a valid http(s) URL or same-origin path.'
+        expect(() => chatConversationsUrl('ftp://nope')).toThrow(
+            'The chat-assistant root is not a valid http(s) URL or same-origin path.'
         );
     });
 
     it('builds same-origin URLs from the empty-string root sentinel', () => {
-        expect(chatSessionsUrl('')).toBe('/sessions?harness=chat&limit=100');
-        expect(chatSessionsUrl('', 'a b')).toBe(
-            '/sessions?harness=chat&limit=100&cursor=a%20b'
-        );
-        expect(chatThreadsUrl('', 's 1')).toBe('/sessions/s%201/threads?limit=100');
-        expect(chatSessionDefinitionUrl('', 's 1')).toBe('/sessions/s%201/definition');
-        expect(chatSampleUrl('', 's 1')).toBe('/sessions/s%201/sample');
+        expect(chatConversationsUrl('')).toBe('/conversations?limit=100');
+        expect(chatConversationsUrl('', 'a b')).toBe('/conversations?limit=100&cursor=a%20b');
+        expect(chatModelsUrl('')).toBe('/models');
+        expect(chatSampleUrl('', 's 1')).toBe('/conversations/s%201/sample');
     });
 });
 
-// ── Listing & paging ────────────────────────────────────────────────────────
+// ── Root diagnostics ────────────────────────────────────────────────────────
 
-describe('chat session listing', () => {
+describe('chat-assistant root diagnostics', () => {
+    it('detects generic harness roots only', () => {
+        expect(isGenericHarnessChatRoot('/v1/harness')).toBe(true);
+        expect(isGenericHarnessChatRoot('/v1/harness/')).toBe(true);
+        expect(isGenericHarnessChatRoot('http://h:5181/v1/harness')).toBe(true);
+        expect(isGenericHarnessChatRoot('http://h:5181/v1/harness/')).toBe(true);
+        expect(isGenericHarnessChatRoot('/v1/chat-assistant')).toBe(false);
+        expect(isGenericHarnessChatRoot('http://h:5181/v1/chat-assistant')).toBe(false);
+        expect(isGenericHarnessChatRoot('')).toBe(false);
+    });
+
+    it('explains a generic harness root and names the chat-assistant replacement', () => {
+        expect(chatAssistantRootProblem('http://h:5181/v1/harness', 'http:')).toBe(
+            'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
+                'the chat-assistant server: enter http://h:5181/v1/chat-assistant ' +
+                '(port 5181, path /v1/chat-assistant).'
+        );
+        expect(chatAssistantRootProblem('/v1/harness', 'http:')).toBe(
+            'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
+                'the chat-assistant server: enter /v1/chat-assistant ' +
+                '(port 5181, path /v1/chat-assistant).'
+        );
+    });
+
+    it('explains HTTPS pages calling plain-http non-loopback roots (mixed content)', () => {
+        expect(
+            chatAssistantRootProblem(
+                'http://192.168.50.109:5181/v1/chat-assistant',
+                'https:'
+            )
+        ).toBe(
+            'This page is served over HTTPS, so the browser blocks plain-http requests to ' +
+                '192.168.50.109 (often reported as a CORS error). Use an HTTPS ' +
+                'chat-assistant root (a TLS proxy or tunnel in front of port 5181), ' +
+                'or open the dashboard over HTTP.'
+        );
+        // Loopback is exempt from the mixed-content rule.
+        expect(
+            chatAssistantRootProblem('http://127.0.0.1:5181/v1/chat-assistant', 'https:')
+        ).toBeNull();
+        // An HTTP page never has mixed content.
+        expect(
+            chatAssistantRootProblem('http://192.168.50.109:5181/v1/chat-assistant', 'http:')
+        ).toBeNull();
+        // A valid chat-assistant root on an HTTP page is fine.
+        expect(chatAssistantRootProblem('/v1/chat-assistant', 'http:')).toBeNull();
+    });
+
+    it('turns an unreachable chat-assistant root into an actionable transport message', () => {
+        expect(
+            describeChatAssistantTransportError(
+                CHAT_ASSISTANT_LOCALHOST_ROOT,
+                'Failed to load chat conversations',
+                'http:'
+            )
+        ).toBe(
+            `Failed to load chat conversations: could not reach the chat-assistant server at ` +
+                `${CHAT_ASSISTANT_LOCALHOST_ROOT}. ${chatAssistantServerHint()}`
+        );
+        // The mixed-content explanation replaces the generic allowlist tail.
+        expect(
+            describeChatAssistantTransportError(
+                'http://192.168.50.109:5181/v1/chat-assistant',
+                'Failed to load chat models',
+                'https:'
+            )
+        ).toBe(
+            'Failed to load chat models: could not reach the chat-assistant server at ' +
+                'http://192.168.50.109:5181/v1/chat-assistant. This page is served over ' +
+                'HTTPS, so the browser blocks plain-http requests to 192.168.50.109 ' +
+                '(often reported as a CORS error). Use an HTTPS chat-assistant root ' +
+                '(a TLS proxy or tunnel in front of port 5181), or open the dashboard ' +
+                'over HTTP.'
+        );
+    });
+
+    it('names both the origin allowlist and the LAN bind in the generic transport hint', () => {
+        // The generic tail covers a fetch that looks like CORS: exact-origin
+        // authorization AND listener reachability are separate causes, and the
+        // allowlist text must not pretend it can fix an unreachable bind.
+        expect(chatAssistantServerHint()).toBe(
+            'Check that the chat-assistant server is running on port 5181 and that the root ' +
+                'ends with /v1/chat-assistant. A page served from a different origin must ' +
+                'have its exact origin listed in CHAT_ASSISTANT_ALLOWED_ORIGINS on the ' +
+                'server; a dashboard reaching the server over the LAN also requires the ' +
+                'server to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0 — ' +
+                'the allowlist alone cannot make an unreachable listener answer.'
+        );
+    });
+
+    it('maps fetch-level failures and abort signals distinctly', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
+        await expect(fetchChatConversations(CHAT_ASSISTANT_LOCALHOST_ROOT)).rejects.toThrow(
+            `Failed to load chat conversations: could not reach the chat-assistant server at ` +
+                `${CHAT_ASSISTANT_LOCALHOST_ROOT}. ${chatAssistantServerHint()}`
+        );
+
+        const abort = new DOMException('Aborted', 'AbortError');
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(abort));
+        await expect(fetchChatConversations('/v1/chat-assistant')).rejects.toBe(abort);
+    });
+
+    it('replaces a 404 from a legacy harness root with the root explanation', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValueOnce(
+                jsonResponse({ error: { message: 'not found' } }, 404)
+            )
+        );
+        await expect(fetchChatConversations('http://h:5181/v1/harness')).rejects.toThrow(
+            'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
+                'the chat-assistant server: enter http://h:5181/v1/chat-assistant ' +
+                '(port 5181, path /v1/chat-assistant).'
+        );
+    });
+});
+
+// ── Conversation listing & paging ───────────────────────────────────────────
+
+describe('chat conversation listing', () => {
     it('follows next_cursor pages, drops duplicate ids and sorts newest first', async () => {
         const fetchMock = vi
             .fn()
@@ -212,9 +418,18 @@ describe('chat session listing', () => {
             .mockResolvedValueOnce(
                 page(
                     [
-                        { id: 's1', title: 'Older', updated_at: 10 },
+                        {
+                            id: 's1',
+                            title: 'Older',
+                            updated_at: 10,
+                            model: 'alpha',
+                            status: 'idle',
+                            created_at: 1,
+                            turn_count: 3,
+                            thread_count: 2
+                        },
                         { id: 7 },
-                        { id: 's2', title: 'Newer', updated_at: 30, thread_count: 2 }
+                        { id: 's2', title: 'Newer', updated_at: 30, turn_count: 4 }
                     ],
                     'c1'
                 )
@@ -225,23 +440,34 @@ describe('chat session listing', () => {
                 page(
                     [
                         { id: 's1', title: 'Duplicate', updated_at: 99 },
-                        { id: 's3', title: 'Middle', updated_at: 20 }
+                        { id: 's3', title: 'Middle', updated_at: 20, model: '  ' }
                     ],
                     null
                 )
             );
         vi.stubGlobal('fetch', fetchMock);
 
-        const sessions = await fetchChatSessions('http://h/v1/harness');
+        const conversations = await fetchChatConversations(
+            'http://h/v1/chat-assistant'
+        );
 
         expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
-            'http://h/v1/harness/sessions?harness=chat&limit=100',
-            'http://h/v1/harness/sessions?harness=chat&limit=100&cursor=c1'
+            'http://h/v1/chat-assistant/conversations?limit=100',
+            'http://h/v1/chat-assistant/conversations?limit=100&cursor=c1'
         ]);
-        expect(sessions).toEqual([
-            { id: 's2', title: 'Newer', updated_at: 30, thread_count: 2 },
+        expect(conversations).toEqual([
+            { id: 's2', title: 'Newer', updated_at: 30, turn_count: 4 },
             { id: 's3', title: 'Middle', updated_at: 20 },
-            { id: 's1', title: 'Older', updated_at: 10 }
+            {
+                id: 's1',
+                title: 'Older',
+                updated_at: 10,
+                model: 'alpha',
+                status: 'idle',
+                created_at: 1,
+                turn_count: 3,
+                thread_count: 2
+            }
         ]);
     });
 
@@ -253,10 +479,10 @@ describe('chat session listing', () => {
             .mockResolvedValueOnce(page([{ id: 'c', updated_at: 3 }], null));
         vi.stubGlobal('fetch', fetchMock);
 
-        const sessions = await fetchChatSessions('/v1/harness');
+        const conversations = await fetchChatConversations('/v1/chat-assistant');
 
         expect(fetchMock).toHaveBeenCalledTimes(2);
-        expect(sessions).toEqual([
+        expect(conversations).toEqual([
             { id: 'b', updated_at: 2 },
             { id: 'a', updated_at: 1 }
         ]);
@@ -265,37 +491,39 @@ describe('chat session listing', () => {
     it('rejects a page whose items field is not an array', async () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResponse({ next_cursor: null })));
 
-        await expect(fetchChatSessions('/v1/harness')).rejects.toThrow(
+        await expect(fetchChatConversations('/v1/chat-assistant')).rejects.toThrow(
             'The chat API returned an invalid conversations page.'
         );
     });
 
-    it('maps a harness error envelope to its message', async () => {
+    it('maps a server error envelope to its message', async () => {
         vi.stubGlobal(
             'fetch',
             vi.fn().mockResolvedValueOnce(
-                jsonResponse({ error: { message: 'harness unavailable' } }, 503)
+                jsonResponse({ error: { message: 'chat-assistant unavailable' } }, 503)
             )
         );
 
-        await expect(fetchChatSessions('/v1/harness')).rejects.toThrow('harness unavailable');
+        await expect(fetchChatConversations('/v1/chat-assistant')).rejects.toThrow(
+            'chat-assistant unavailable'
+        );
     });
 
     it('maps a non-JSON success body and keeps the status fallback for non-JSON errors', async () => {
         vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('not json', { status: 200 })));
-        await expect(fetchChatSessions('/v1/harness')).rejects.toThrow(
+        await expect(fetchChatConversations('/v1/chat-assistant')).rejects.toThrow(
             'Failed to load chat conversations: the chat API returned a non-JSON response.'
         );
 
         vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('upstream down', { status: 502 })));
-        await expect(fetchChatSessions('/v1/harness')).rejects.toThrow(
+        await expect(fetchChatConversations('/v1/chat-assistant')).rejects.toThrow(
             'Failed to load chat conversations (HTTP 502)'
         );
     });
 
-    it('sorts sessions deterministically when updated_at ties', () => {
+    it('sorts conversations deterministically when updated_at ties', () => {
         expect(
-            sortChatSessions([
+            sortChatConversations([
                 { id: 'b', updated_at: 5 },
                 { id: 'a', updated_at: 5 },
                 { id: 'c', created_at: 9 }
@@ -307,334 +535,85 @@ describe('chat session listing', () => {
         ]);
         // The input array is not mutated.
         const input = [{ id: 'z', updated_at: 1 }, { id: 'y', updated_at: 2 }];
-        sortChatSessions(input);
+        sortChatConversations(input);
         expect(input).toEqual([
             { id: 'z', updated_at: 1 },
             { id: 'y', updated_at: 2 }
         ]);
     });
+
+    it('labels a conversation by title, falling back to its id', () => {
+        expect(chatConversationLabel({ id: 's1', title: '  Readable title  ' })).toBe(
+            'Readable title'
+        );
+        expect(chatConversationLabel({ id: 's2', title: '   ' })).toBe('s2');
+        expect(chatConversationLabel({ id: 's3' })).toBe('s3');
+    });
 });
 
-// ── Thread listing & deterministic selection ────────────────────────────────
+// ── Model catalog ───────────────────────────────────────────────────────────
 
-describe('chat thread listing', () => {
-    const threadsPageOne: unknown[] = [
-        { id: 'agent-1', origin: 'agent', status: 'idle', message_count: 10 },
-        { id: 'host-stopped', origin: 'host', status: 'stopped', message_count: 9 },
-        { id: 'host-paused', origin: 'host', status: 'paused', message_count: 5, sequence: 3 },
-        { id: 'host-active-old', origin: 'host', status: 'idle', message_count: 2, sequence: 2 }
-    ];
-    const threadsPageTwo: unknown[] = [
-        { id: 'host-active-new', origin: 'host', status: 'running', message_count: 3, sequence: 1 }
-    ];
-
-    it('follows pages with the exact threads URL and keeps server order', async () => {
-        const fetchMock = vi
-            .fn()
-            .mockResolvedValueOnce(page(threadsPageOne, 't1'))
-            .mockResolvedValueOnce(page(threadsPageTwo, null));
-        vi.stubGlobal('fetch', fetchMock);
-
-        const threads = await fetchChatThreads('http://h/v1/harness', 's 1');
-
-        expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
-            'http://h/v1/harness/sessions/s%201/threads?limit=100',
-            'http://h/v1/harness/sessions/s%201/threads?limit=100&cursor=t1'
-        ]);
-        expect(threads).toEqual([
-            {
-                id: 'agent-1',
-                origin: 'agent',
-                status: 'idle',
-                message_count: 10
-            },
-            {
-                id: 'host-stopped',
-                origin: 'host',
-                status: 'stopped',
-                message_count: 9
-            },
-            {
-                id: 'host-paused',
-                origin: 'host',
-                status: 'paused',
-                message_count: 5,
-                sequence: 3
-            },
-            {
-                id: 'host-active-old',
-                origin: 'host',
-                status: 'idle',
-                message_count: 2,
-                sequence: 2
-            },
-            {
-                id: 'host-active-new',
-                origin: 'host',
-                status: 'running',
-                message_count: 3,
-                sequence: 1
-            }
-        ]);
-    });
-
-    it('ranks live host threads first, then readable paused/stopped history', () => {
-        const threads: ChatThreadSummary[] = [
-            { id: 'agent-1', origin: 'agent', status: 'idle', message_count: 10 },
-            { id: 'host-stopped', origin: 'host', status: 'stopped', message_count: 9 },
-            {
-                id: 'host-paused',
-                origin: 'host',
-                status: 'paused',
-                message_count: 5,
-                sequence: 3
-            },
-            {
-                id: 'host-active-old',
-                origin: 'host',
-                status: 'idle',
-                message_count: 2,
-                sequence: 2
-            },
-            {
-                id: 'host-active-new',
-                origin: 'host',
-                status: 'running',
-                message_count: 3,
-                sequence: 1
-            }
-        ];
-
-        // Live rows beat stopped/paused rows; within live rows, history then
-        // newest sequence wins.
-        expect(selectChatThread(threads)).toEqual({
-            id: 'host-active-old',
-            origin: 'host',
-            status: 'idle',
-            message_count: 2,
-            sequence: 2
-        });
-
-        // A live empty row still outranks a paused row with history.
-        expect(
-            selectChatThread([
-                { id: 'paused', origin: 'host', status: 'paused', message_count: 4, sequence: 4 },
-                { id: 'empty', origin: 'host', status: 'idle', message_count: 0, sequence: 1 }
-            ])?.id
-        ).toBe('empty');
-
-        // No live row: a readable paused/stopped row is samplable (the
-        // no-write route reads committed history); within that tier the row
-        // with the most history wins, then sequence.
-        expect(
-            selectChatThread([
-                { id: 'paused', origin: 'host', status: 'paused', message_count: 4, sequence: 4 },
-                { id: 'stopped', origin: 'host', status: 'stopped', message_count: 9, sequence: 9 }
-            ])?.id
-        ).toBe('stopped');
-        expect(
-            selectChatThread([
-                { id: 'paused', origin: 'host', status: 'paused', message_count: 0, sequence: 4 },
-                { id: 'stopped', origin: 'host', status: 'stopped', message_count: 0, sequence: 9 }
-            ])?.id
-        ).toBe('stopped');
-        expect(
-            selectChatThread([
-                { id: 'stopped', origin: 'host', status: 'stopped', message_count: 2 }
-            ])?.id
-        ).toBe('stopped');
-
-        // Only the implicit agent row → null; the definition fallback belongs
-        // to resolveChatThread, not this host-only picker.
-        expect(
-            selectChatThread([
-                { id: 'agent', origin: 'agent', status: 'idle', message_count: 2 }
-            ])
-        ).toBeNull();
-
-        // An unreadable transcript is never sampled even when otherwise live.
-        expect(
-            selectChatThread([
-                {
-                    id: 'broken',
-                    origin: 'host',
-                    status: 'idle',
-                    message_count: 2,
-                    transcript_state: 'unreadable'
-                }
-            ])
-        ).toBeNull();
-    });
-
-    it('resolves a readable stopped host thread without falling back to the definition', async () => {
+describe('chat model catalog', () => {
+    it('fetches GET /models and decodes models/default_model/observed_at', async () => {
         const fetchMock = vi.fn().mockResolvedValueOnce(
-            page([{ id: 'retired', origin: 'host', status: 'stopped', message_count: 4 }])
+            catalog({
+                models: ['alpha', 'beta'],
+                default_model: 'beta',
+                observed_at: 1234
+            })
         );
         vi.stubGlobal('fetch', fetchMock);
 
-        await expect(resolveChatThread('/v1/harness', 's1')).resolves.toEqual({
-            id: 'retired',
-            origin: 'host',
-            status: 'stopped',
-            message_count: 4
+        await expect(fetchChatModelCatalog('http://h/v1/chat-assistant')).resolves.toEqual({
+            models: ['alpha', 'beta'],
+            defaultModel: 'beta',
+            observedAt: 1234
         });
-        // Exactly one call: the threads roster already produced a target.
-        expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
-            '/v1/harness/sessions/s1/threads?limit=100'
+        expect(fetchMock.mock.calls[0]).toEqual([
+            'http://h/v1/chat-assistant/models',
+            { method: 'GET', signal: undefined }
         ]);
     });
 
-    it('falls back to the frozen entry and samples agent:<entry> when the host roster is empty', async () => {
-        const fetchMock = vi
-            .fn()
-            .mockResolvedValueOnce(page([]))
-            .mockResolvedValueOnce(
-                jsonResponse({
-                    definition: { name: 'researcher-flow', entry: 'researcher', agents: ['researcher'] }
-                })
+    it('skips malformed/blank/duplicate entries and treats a blank default as absent', () => {
+        expect(
+            parseChatModelCatalog({
+                models: ['alpha', 7, '', '   ', 'alpha', 'beta'],
+                default_model: '   ',
+                observed_at: 'soon'
+            })
+        ).toEqual({ models: ['alpha', 'beta'] });
+        expect(parseChatModelCatalog({ models: [] })).toEqual({ models: [] });
+    });
+
+    it('rejects a malformed catalog envelope', () => {
+        for (const value of [null, [], {}, { models: 'alpha' }]) {
+            expect(() => parseChatModelCatalog(value)).toThrow(
+                'The chat API returned an invalid model catalog response.'
             );
-        vi.stubGlobal('fetch', fetchMock);
-
-        await expect(resolveChatThread('/v1/harness', 's1')).resolves.toEqual({
-            id: `${CHAT_THREAD_AGENT_PREFIX}researcher`,
-            origin: 'agent',
-            agent: 'researcher',
-            status: 'idle',
-            transcript_state: 'ok'
-        });
-
-        expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
-            '/v1/harness/sessions/s1/threads?limit=100',
-            '/v1/harness/sessions/s1/definition'
-        ]);
-        // The fallback read is a GET with no body.
-        expect(fetchMock.mock.calls[1][1]).toEqual({ method: 'GET', signal: undefined });
+        }
     });
 
-    it('falls back to the definition for a roster containing only the implicit agent row', async () => {
-        const fetchMock = vi
-            .fn()
-            .mockResolvedValueOnce(
-                page([{ id: 'agent:writer', origin: 'agent', status: 'idle', message_count: 2 }])
-            )
-            .mockResolvedValueOnce(jsonResponse({ definition: { entry: 'writer' } }));
-        vi.stubGlobal('fetch', fetchMock);
-
-        await expect(resolveChatThread('/v1/harness', 's1')).resolves.toEqual({
-            id: `${CHAT_THREAD_AGENT_PREFIX}writer`,
-            origin: 'agent',
-            agent: 'writer',
-            status: 'idle',
-            transcript_state: 'ok'
-        });
-    });
-
-    it('surfaces the real definition error when the entry fallback is unavailable', async () => {
-        const fetchMock = vi
-            .fn()
-            .mockResolvedValueOnce(page([]))
-            .mockResolvedValueOnce(
-                jsonResponse({ error: { message: 'definition failed' } }, 500)
-            );
-        vi.stubGlobal('fetch', fetchMock);
-
-        await expect(resolveChatThread('/v1/harness', 's1')).rejects.toThrow(
-            'definition failed'
-        );
-    });
-
-    it('reports unreadable host transcripts without attempting the entry fallback', async () => {
-        const fetchMock = vi.fn().mockResolvedValueOnce(
-            page([
-                {
-                    id: 'broken',
-                    origin: 'host',
-                    status: 'idle',
-                    message_count: 2,
-                    transcript_state: 'unreadable',
-                    transcript_error: 'sessions[0].transcript is invalid'
-                }
-            ])
-        );
-        vi.stubGlobal('fetch', fetchMock);
-
-        await expect(resolveChatThread('/v1/harness', 's1')).rejects.toThrow(
-            'This conversation has host threads with unreadable transcripts ' +
-                '(sessions[0].transcript is invalid); no readable host conversation ' +
-                'is available to sample.'
-        );
-        // The definition is NEVER requested: an existing host row cannot be
-        // silently replaced by the entry fallback.
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            '/v1/harness/sessions/s1/threads?limit=100'
-        ]);
-    });
-
-    it('does not use a successful definition to bypass an unreadable host transcript', async () => {
-        const fetchMock = vi
-            .fn()
-            .mockResolvedValueOnce(
-                page([
-                    {
-                        id: 'broken',
-                        origin: 'host',
-                        status: 'idle',
-                        message_count: 2,
-                        transcript_state: 'unreadable'
-                    }
-                ])
-            )
-            // If the implementation wrongly falls back, this makes the bypass
-            // look SUCCESSFUL (V4 proved the old code did exactly that).
-            .mockResolvedValueOnce(jsonResponse({ definition: { entry: 'writer' } }));
-        vi.stubGlobal('fetch', fetchMock);
-
-        await expect(resolveChatThread('/v1/harness', 's1')).rejects.toThrow(
-            'This conversation has host threads with unreadable transcripts ' +
-                '(transcript state: unreadable); no readable host conversation ' +
-                'is available to sample.'
-        );
-        // The definition endpoint was never called despite being answerable.
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            '/v1/harness/sessions/s1/threads?limit=100'
-        ]);
-    });
-
-    it('still selects a readable paused/stopped row when a sibling host row is unreadable', async () => {
-        const fetchMock = vi.fn().mockResolvedValueOnce(
-            page([
-                {
-                    id: 'broken',
-                    origin: 'host',
-                    status: 'idle',
-                    message_count: 2,
-                    transcript_state: 'unreadable',
-                    transcript_error: 'transcript is invalid'
-                },
-                { id: 'retired', origin: 'host', status: 'paused', message_count: 1 }
-            ])
-        );
-        vi.stubGlobal('fetch', fetchMock);
-
-        await expect(resolveChatThread('/v1/harness', 's1')).resolves.toEqual({
-            id: 'retired',
-            origin: 'host',
-            status: 'paused',
-            message_count: 1
-        });
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            '/v1/harness/sessions/s1/threads?limit=100'
-        ]);
-    });
-
-    it('rejects an invalid definition response instead of inventing an entry', async () => {
+    it('maps catalog transport/error/non-JSON failures', async () => {
         vi.stubGlobal(
             'fetch',
-            vi.fn().mockResolvedValueOnce(jsonResponse({ definition: { entry: '   ' } }))
+            vi.fn().mockResolvedValueOnce(
+                jsonResponse({ error: { message: 'models unavailable' } }, 503)
+            )
+        );
+        await expect(fetchChatModelCatalog('/v1/chat-assistant')).rejects.toThrow(
+            'models unavailable'
         );
 
-        await expect(fetchChatSessionDefinition('/v1/harness', 's1')).rejects.toThrow(
-            'The chat API returned an invalid session definition response.'
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('not json', { status: 200 })));
+        await expect(fetchChatModelCatalog('/v1/chat-assistant')).rejects.toThrow(
+            'Failed to load chat models: the chat API returned a non-JSON response.'
+        );
+
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
+        await expect(fetchChatModelCatalog('/v1/chat-assistant')).rejects.toThrow(
+            `Failed to load chat models: could not reach the chat-assistant server at ` +
+                `/v1/chat-assistant. ${chatAssistantServerHint()}`
         );
     });
 });
@@ -642,11 +621,10 @@ describe('chat thread listing', () => {
 // ── Sampling ────────────────────────────────────────────────────────────────
 
 describe('chat sampling', () => {
-    it('posts exactly { thread_id, messages } and decodes the reply metadata', async () => {
+    it('posts { messages, model } and decodes the reply metadata', async () => {
         const fetchMock = vi.fn().mockResolvedValueOnce(
             jsonResponse({
-                session_id: 'srv-session',
-                thread_id: 'srv-thread',
+                conversation_id: 'srv-conversation',
                 message: {
                     content: 'generated reply',
                     reasoning: 'because',
@@ -658,30 +636,30 @@ describe('chat sampling', () => {
         vi.stubGlobal('fetch', fetchMock);
 
         const result = await sampleChatResponse(
-            'http://h/v1/harness',
+            'http://h/v1/chat-assistant',
             's1',
-            'thread-9',
             [
                 { role: 'user', content: 'field text' },
                 { role: 'assistant', content: 'previous reply' }
-            ]
+            ],
+            '  test-model  '
         );
 
         expect(fetchMock.mock.calls[0]).toEqual([
-            'http://h/v1/harness/sessions/s1/sample',
+            'http://h/v1/chat-assistant/conversations/s1/sample',
             {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body:
-                    '{"thread_id":"thread-9","messages":[' +
+                    '{"messages":[' +
                     '{"role":"user","content":"field text"},' +
-                    '{"role":"assistant","content":"previous reply"}]}',
+                    '{"role":"assistant","content":"previous reply"}],' +
+                    '"model":"test-model"}',
                 signal: undefined
             }
         ]);
         expect(result).toEqual({
-            sessionId: 'srv-session',
-            threadId: 'srv-thread',
+            conversationId: 'srv-conversation',
             content: 'generated reply',
             reasoning: 'because',
             model: 'test-model',
@@ -689,21 +667,36 @@ describe('chat sampling', () => {
         });
     });
 
-    it('allows an empty message array and falls back to the requested ids', async () => {
+    it('omits model for a blank override, allows an empty message array, and falls back to the requested conversation id', async () => {
         const fetchMock = vi.fn().mockResolvedValueOnce(
             jsonResponse({ message: { content: 'continued reply' } })
         );
         vi.stubGlobal('fetch', fetchMock);
 
-        await expect(sampleChatResponse('/v1/harness', 's1', 't1', [])).resolves.toEqual({
-            sessionId: 's1',
-            threadId: 't1',
+        await expect(
+            sampleChatResponse('/v1/chat-assistant', 's1', [], '   ')
+        ).resolves.toEqual({
+            conversationId: 's1',
             content: 'continued reply'
         });
 
         expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
-            thread_id: 't1',
             messages: []
+        });
+    });
+
+    it('omits model when it is undefined', async () => {
+        const fetchMock = vi.fn().mockResolvedValueOnce(
+            jsonResponse({ message: { content: 'reply' } })
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        await sampleChatResponse('/v1/chat-assistant', 's1', [
+            { role: 'user', content: 'text' }
+        ]);
+
+        expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+            messages: [{ role: 'user', content: 'text' }]
         });
     });
 
@@ -713,9 +706,9 @@ describe('chat sampling', () => {
                 'fetch',
                 vi.fn().mockResolvedValueOnce(jsonResponse({ message: { content } }))
             );
-            await expect(sampleChatResponse('/v1/harness', 's1', 't1', [])).rejects.toThrow(
-                'The chat API returned an invalid generation response.'
-            );
+            await expect(
+                sampleChatResponse('/v1/chat-assistant', 's1', [])
+            ).rejects.toThrow('The chat API returned an invalid generation response.');
         }
     });
 
@@ -726,28 +719,33 @@ describe('chat sampling', () => {
                 jsonResponse({ message: { content: '  padded reply\n' } })
             )
         );
-        await expect(sampleChatResponse('/v1/harness', 's1', 't1', [])).resolves.toEqual({
-            sessionId: 's1',
-            threadId: 't1',
+        await expect(
+            sampleChatResponse('/v1/chat-assistant', 's1', [])
+        ).resolves.toEqual({
+            conversationId: 's1',
             content: '  padded reply\n'
         });
     });
 
-    it('rejects malformed responses and harness error envelopes', async () => {
+    it('rejects malformed responses and server error envelopes', async () => {
         vi.stubGlobal(
             'fetch',
-            vi.fn().mockResolvedValueOnce(jsonResponse({ session_id: 's', message: {} }))
+            vi.fn().mockResolvedValueOnce(
+                jsonResponse({ conversation_id: 's', message: {} })
+            )
         );
-        await expect(sampleChatResponse('/v1/harness', 's1', 't1', [])).rejects.toThrow(
-            'The chat API returned an invalid generation response.'
-        );
+        await expect(
+            sampleChatResponse('/v1/chat-assistant', 's1', [])
+        ).rejects.toThrow('The chat API returned an invalid generation response.');
 
         vi.stubGlobal(
             'fetch',
-            vi.fn().mockResolvedValueOnce(jsonResponse({ error: { message: 'sample refused' } }, 409))
+            vi.fn().mockResolvedValueOnce(
+                jsonResponse({ error: { message: 'sample refused' } }, 409)
+            )
         );
-        await expect(sampleChatResponse('/v1/harness', 's1', 't1', [])).rejects.toThrow(
-            'sample refused'
-        );
+        await expect(
+            sampleChatResponse('/v1/chat-assistant', 's1', [])
+        ).rejects.toThrow('sample refused');
     });
 });

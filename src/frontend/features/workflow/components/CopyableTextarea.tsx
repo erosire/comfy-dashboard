@@ -1,4 +1,4 @@
-// CopyableTextarea — AutoGrowTextarea with the chat-style copy affordance.
+// CopyableTextarea — AutoGrowTextarea with the chat-style corner affordances.
 //
 // The PROMPT and JSON tabs hold long prompt strings in auto-growing text
 // boxes; copying one used to require selecting the whole field by hand. This
@@ -6,13 +6,22 @@
 // outside the text flow (the textarea reserves right padding for it). A click
 // writes the CURRENT controlled value to the clipboard and flips the glyph to
 // a check for COPY_FEEDBACK_MS — the same feedback contract as the chat
-// package's fenced-code copy control. The button is a SIBLING of the
-// textarea, so it never scrolls with the field's content or gets clipped.
+// package's fenced-code copy control. The buttons are SIBLINGS of the
+// textarea, so they never scroll with the field's content or get clipped.
 //
-// The same button becomes a PASTE control when there is nothing to copy: an
-// empty field, or a field with a highlighted selection. Pasting reads the
-// clipboard text and commits it at the selection (replacing it), or appends
-// it when the field is empty.
+// The same copy button becomes a PASTE control when there is nothing to copy:
+// an empty field, or a field with a highlighted selection. Pasting reads the
+// clipboard text and commits it at the selection (replacing it), or appends it
+// when the field is empty.
+//
+// GENERATION ACTION: fields that qualify for model-assisted generation pass
+// `onGenerate`; a wand icon button then sits immediately BEFORE the copy button
+// in the SAME absolutely-positioned corner cluster (one parent, alignItems:
+// center, identical dimensions). It is icon-only — the accessible name lives on
+// the button via `generateLabel`. The textarea's reserved padding accounts for
+// both buttons; copy-only fields keep the original single-button layout and
+// padding. `@rightless/icons` has no wand export, so a small local SVG follows
+// the PasteGlyph precedent instead of adding a dependency for one icon.
 
 import React from 'react';
 import styled from '@emotion/styled';
@@ -42,14 +51,49 @@ const PasteGlyph: React.FC = () => (
     </svg>
 );
 
+// Wand glyph for the generation action of the shared corner cluster. Kept
+// local (the shared icon package has no wand export) and pinned on data-icon so
+// tests and styling can identify it. Geometry follows Lucide's wand-sparkles
+// stroke icon (24px viewBox, rendered at 12px like the sibling corner glyphs):
+//   - path 1 is ONE long rounded shaft/handle running from the bottom-left to
+//     the top-right — the dominant shape, so the icon reads as a wand instead
+//     of the old diamond/gem silhouette;
+//   - path 2 holds the short shine slash plus three plus-shaped sparkles that
+//     surround the shaft (merged into one path to keep the two-path structure).
+// The SVG is decorative (the button owns the accessible name).
+const WandGlyph: React.FC = () => (
+    <svg
+        data-icon="wand"
+        width={12}
+        height={12}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        focusable="false"
+    >
+        <path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z" />
+        <path d="m14 7 3 3M5 6v4M7 8H3M19 14v4M21 16h-4M10 2v2M11 3H9" />
+    </svg>
+);
+
 /** How long a successful copy keeps its check glyph before the icon returns. */
 export const COPY_FEEDBACK_MS = 1000;
 
-/** Right padding the copy control reserves so it never covers the value. */
+/** Right padding the copy-only corner control reserves so it never covers the value. */
 const COPY_RESERVED_RIGHT = 40;
 
-// The shell is the positioned ancestor for the floating button. It stays a
-// flex child so the wrapper fills the same row slot the bare textarea did.
+/**
+ * Right padding when the wand and copy buttons share the corner: two 20px
+ * buttons + 4px gap + the 14px scrollbar-clearing right offset + a 6px gap.
+ */
+const GENERATE_RESERVED_RIGHT = 64;
+
+// The shell is the positioned ancestor for the floating action cluster. It stays
+// a flex child so the wrapper fills the same row slot the bare textarea did.
 const TextareaShell = styled('div')({
     position: 'relative',
     display: 'flex',
@@ -57,15 +101,27 @@ const TextareaShell = styled('div')({
     minWidth: 0
 });
 
-// A compact icon control matching the dashboard's ghost buttons. The fixed
-// size keeps the copy/check swap from shifting the field's layout.
-const CopyButton = styled('button')({
+// ONE top-right cluster owns every corner action (wand then copy). The cluster
+// is the absolutely-positioned element; both buttons share it as parent and
+// center-align vertically, so swapping glyphs/adding the wand never shifts the
+// field layout.
+const CornerActions = styled('div')({
     position: 'absolute',
     top: 4,
     // Clears the field's vertical scrollbar track so a capped, scrolling
-    // textarea never puts the control on the drag handle.
+    // textarea never puts the controls on the drag handle.
     right: 14,
     zIndex: 1,
+    display: 'flex',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4
+});
+
+// A compact icon control matching the dashboard's ghost buttons. The fixed
+// size (shared by the wand and copy buttons) keeps glyph swaps from shifting
+// the field's layout.
+const CornerButton = styled('button')({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -87,6 +143,10 @@ const CopyButton = styled('button')({
     '&:focus-visible': {
         outline: `2px solid ${theme.accentRing}`,
         outlineOffset: 1
+    },
+    '&:disabled': {
+        cursor: 'default',
+        opacity: 0.5
     }
 });
 
@@ -141,12 +201,24 @@ async function readClipboardText(): Promise<string | null> {
 }
 
 export type CopyableTextareaProps = AutoGrowTextareaProps & {
-    /** Test id for the corner control (the textarea keeps its own data-testid). */
+    /** Test id for the copy control (the textarea keeps its own data-testid). */
     copyTestId?: string;
+    /** Opens the generation dialog; the wand renders only when this is set. */
+    onGenerate?: () => void;
+    /** Accessible name for the icon-only wand button (the SVG is hidden). */
+    generateLabel?: string;
+    /** Tooltip for the wand button. */
+    generateTitle?: string;
+    /** Test id for the wand button. */
+    generateTestId?: string;
 };
 
 export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
     copyTestId,
+    onGenerate,
+    generateLabel,
+    generateTitle,
+    generateTestId,
     style,
     value,
     onChange,
@@ -294,19 +366,38 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
                     syncSelection();
                     onClick?.(event);
                 }}
-                style={{ ...style, paddingRight: COPY_RESERVED_RIGHT }}
+                style={{
+                    ...style,
+                    // Reserve room for BOTH corner buttons only on fields that
+                    // actually render the wand; copy-only fields keep the
+                    // original single-button padding.
+                    paddingRight: onGenerate ? GENERATE_RESERVED_RIGHT : COPY_RESERVED_RIGHT
+                }}
             />
-            <CopyButton
-                type="button"
-                onClick={handleCornerClick}
-                aria-label={pasteMode ? 'Paste text' : copied ? 'Copied' : 'Copy text'}
-                title={pasteMode ? 'Paste from clipboard' : copied ? 'Copied' : 'Copy text'}
-                data-copied={copied ? 'true' : 'false'}
-                data-paste={pasteMode ? 'true' : 'false'}
-                data-testid={copyTestId}
-            >
-                {pasteMode ? <PasteGlyph /> : copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-            </CopyButton>
+            <CornerActions data-testid={generateTestId ? `${generateTestId}-corner` : undefined}>
+                {onGenerate && (
+                    <CornerButton
+                        type="button"
+                        onClick={onGenerate}
+                        aria-label={generateLabel ?? 'Generate text'}
+                        title={generateTitle ?? 'Generate text with a chat model'}
+                        data-testid={generateTestId}
+                    >
+                        <WandGlyph />
+                    </CornerButton>
+                )}
+                <CornerButton
+                    type="button"
+                    onClick={handleCornerClick}
+                    aria-label={pasteMode ? 'Paste text' : copied ? 'Copied' : 'Copy text'}
+                    title={pasteMode ? 'Paste from clipboard' : copied ? 'Copied' : 'Copy text'}
+                    data-copied={copied ? 'true' : 'false'}
+                    data-paste={pasteMode ? 'true' : 'false'}
+                    data-testid={copyTestId}
+                >
+                    {pasteMode ? <PasteGlyph /> : copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                </CornerButton>
+            </CornerActions>
         </TextareaShell>
     );
 };

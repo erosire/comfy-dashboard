@@ -284,12 +284,15 @@ describe('WidgetValueEditor — STRING & fallbacks', () => {
 
         expect(container.querySelector<HTMLSelectElement>('select')).toBeNull();
         expect(container.querySelector<HTMLInputElement>('input[type=number]')).toBeNull();
-        // Two buttons: the textarea's copy affordance plus the explicit model
-        // generation action — no widget toggle control.
+        // Two buttons in ONE corner cluster: the wand generation action
+        // immediately before copy — no free-text sibling generate button and no
+        // widget toggle control.
         const buttons = container.querySelectorAll<HTMLButtonElement>('button');
         expect(buttons).toHaveLength(2);
-        expect(buttons[0].getAttribute('aria-label')).toBe('Copy text');
-        expect(buttons[1].getAttribute('aria-label')).toBe('Generate text for #1');
+        expect(buttons[0].getAttribute('aria-label')).toBe('Generate text for #1');
+        expect(buttons[1].getAttribute('aria-label')).toBe('Copy text');
+        expect(buttons[0].parentElement).toBe(buttons[1].parentElement);
+        expect(buttons[0].querySelector('svg[data-icon="wand"]')).not.toBeNull();
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('anything');
     });
 
@@ -984,8 +987,8 @@ describe('WidgetValueEditor — model generation eligibility', () => {
             subgraphNodes: [innerNode]
         } as unknown as UINode;
 
-        // Routed fetch mock: sessions → one conversation, threads → one live
-        // host thread, sample → the generated reply. No real network.
+        // Routed fetch mock: conversations → one chat, models → an empty
+        // catalog, sample → the generated reply. No real network.
         vi.stubGlobal(
             'fetch',
             vi.fn(async (input: RequestInfo | URL) => {
@@ -996,13 +999,10 @@ describe('WidgetValueEditor — model generation eligibility', () => {
                         headers: { 'Content-Type': 'application/json' }
                     });
                 if (url.endsWith('/sample')) return json({ message: { content: 'nested reply' } });
-                if (url.includes('/threads?')) {
-                    return json({
-                        items: [{ id: 'thread-1', origin: 'host', status: 'idle', message_count: 1 }],
-                        next_cursor: null
-                    });
+                if (url.endsWith('/models')) {
+                    return json({ models: [], observed_at: 1 });
                 }
-                if (url.includes('/sessions?')) {
+                if (url.includes('/conversations?')) {
                     return json({
                         items: [{ id: 's1', title: 'Chat one', updated_at: 1 }],
                         next_cursor: null
@@ -1094,18 +1094,10 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
                 if (url.endsWith('/sample')) {
                     return jsonResponse({ message: { content: 'generated reply' } });
                 }
-                if (url.includes('/threads?')) {
-                    return page([
-                        {
-                            id: 'thread-1',
-                            origin: 'host',
-                            status: 'idle',
-                            label: 'IT1',
-                            message_count: 2
-                        }
-                    ]);
+                if (url.endsWith('/models')) {
+                    return jsonResponse({ models: [], observed_at: 1 });
                 }
-                if (url.includes('/sessions?')) {
+                if (url.includes('/conversations?')) {
                     return page([{ id: 's1', title: 'Chat one', updated_at: 1 }]);
                 }
                 throw new Error(`unexpected fetch: ${url}`);

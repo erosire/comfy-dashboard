@@ -3,22 +3,30 @@
 // The harness renders the REAL dialog with a routed fetch mock (no network) and
 // pins the accepted UX contract:
 //   - the field value is copied into one initial user message,
-//   - the API root is preset, can be applied (normalized + persisted) and
-//     reloads conversations in the same dialog,
+//   - the chat-assistant root is preset, can be applied (normalized + persisted)
+//     and reloads conversations + models in the same dialog; generic-harness
+//     roots are refused with actionable copy,
 //   - conversation search filters title/id with an accessible combobox and
-//     ArrowUp/ArrowDown/Enter/Escape handling,
+//     ArrowUp/ArrowDown/Enter/Escape handling, and selection enables generation
+//     immediately (the server resolves threads internally),
 //   - the client-owned message array supports both roles, add and remove (all),
-//   - Generate is single-flight/abortable, previews `message.content`, and
-//     Accept reports EXACTLY that content; Cancel/backdrop/Escape never accept.
+//   - Model is a labelled input+datalist between Conversation and Messages with
+//     loading/error/retry, explicit-override precedence, conversation-model
+//     following and the "Use conversation model" reset,
+//   - Generate is single-flight/abortable, sends the effective model when
+//     nonblank, previews `message.content`, and Accept reports EXACTLY that
+//     content; Cancel/backdrop/Escape never accept.
 
 import React from 'react';
 import { act } from 'react-dom/test-utils';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-    CHAT_API_ROOT_STORAGE_KEY,
-    CHAT_LOCALHOST_API_ROOT,
-    persistChatApiRoot
+    CHAT_ASSISTANT_LOCALHOST_ROOT,
+    CHAT_ASSISTANT_MODEL_STORAGE_KEY,
+    CHAT_ASSISTANT_ROOT_STORAGE_KEY,
+    persistChatAssistantModel,
+    persistChatAssistantRoot
 } from '../../../api';
 import { GenerateTextDialog } from './GenerateTextDialog';
 
@@ -39,6 +47,8 @@ afterEach(() => {
     container.remove();
     vi.unstubAllGlobals();
     localStorage.clear();
+    // A test may pin a query root through history; restore the bare page URL.
+    window.history.replaceState({}, '', '/');
 });
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -52,46 +62,44 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 const page = (items: unknown[], nextCursor: string | null = null): Response =>
     jsonResponse({ items, limit: 100, next_cursor: nextCursor, observed_at: 1, revision: 1 });
 
-/** One live host thread fixture used by the conversation-selection flows. */
-const HOST_THREAD = {
-    id: 'thread-live',
-    origin: 'host',
-    status: 'idle',
-    label: 'IT2',
-    message_count: 4,
-    sequence: 2
-};
+const modelCatalog = (
+    models: string[],
+    defaultModel?: string
+): Response =>
+    jsonResponse({
+        models,
+        ...(defaultModel === undefined ? {} : { default_model: defaultModel }),
+        observed_at: 1
+    });
 
 type FetchHandler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
 /**
- * Route the dialog's three calls by URL. Sessions/threads default to useful
- * fixtures; a test that never generates can omit the sample handler entirely
- * and any unexpected request throws immediately.
+ * Route the dialog's three calls by URL. Conversations/models default to a
+ * small deterministic fixture; a test that never generates can omit the sample
+ * handler entirely and any unexpected request throws immediately. There is no
+ * /threads, /definition, /sessions or /v1/harness route: those requests are
+ * contract violations and fail the test loudly.
  */
 const stubChatFetch = (handlers: {
-    sessions?: FetchHandler;
-    threads?: FetchHandler;
-    definition?: FetchHandler;
+    conversations?: FetchHandler;
+    models?: FetchHandler;
     sample?: FetchHandler;
 }) => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         const request = init ?? {};
+        if (url.endsWith('/models')) {
+            return handlers.models
+                ? handlers.models(url, request)
+                : modelCatalog([]);
+        }
         if (url.endsWith('/sample')) {
             if (!handlers.sample) throw new Error(`unexpected sample fetch: ${url}`);
             return handlers.sample(url, request);
         }
-        // Definition is requested only after an empty/unreadable host roster.
-        if (url.endsWith('/definition')) {
-            if (!handlers.definition) throw new Error(`unexpected definition fetch: ${url}`);
-            return handlers.definition(url, request);
-        }
-        if (url.includes('/threads?')) {
-            return handlers.threads ? handlers.threads(url, request) : page([HOST_THREAD]);
-        }
-        if (url.includes('/sessions?')) {
-            return handlers.sessions ? handlers.sessions(url, request) : page([]);
+        if (url.includes('/conversations?')) {
+            return handlers.conversations ? handlers.conversations(url, request) : page([]);
         }
         throw new Error(`unexpected fetch: ${url}`);
     });
@@ -160,37 +168,61 @@ const focusSearch = () => {
     return search;
 };
 
-/** Select the first visible conversation and wait for its thread lookup. */
-const selectFirstConversation = async () => {
+/** Select a visible conversation and let the (now synchronous) state settle. */
+const selectConversation = async (index = 0) => {
     focusSearch();
-    const option = container.querySelector<HTMLElement>('[role="option"]')!;
+    const option = byTestId(`generate-text-session-option-${index}`);
     expect(option).not.toBeNull();
-    act(() => option.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })));
+    act(() => option!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })));
     click(option);
     await flush();
 };
 
+const sampleBody = (fetchMock: ReturnType<typeof stubChatFetch>) => {
+    const sampleCalls = fetchMock.mock.calls.filter((call) =>
+        String(call[0]).endsWith('/sample')
+    );
+    const sampleCall = sampleCalls[sampleCalls.length - 1]!;
+    return JSON.parse(String((sampleCall[1] as RequestInit).body)) as {
+        messages: Array<{ role: string; content: string }>;
+        model?: string;
+    };
+};
+
+const urls = (fetchMock: ReturnType<typeof stubChatFetch>) =>
+    fetchMock.mock.calls.map((call) => String(call[0]));
+
 // ── Initial state / API root ────────────────────────────────────────────────
 
 describe('GenerateTextDialog initial state', () => {
-    it('seeds one user message with the field value and presets the localhost root', async () => {
-        const fetchMock = stubChatFetch({ sessions: () => page([]) });
+    it('seeds one user message with the field value and presets the loopback chat-assistant root', async () => {
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
         const { onAccept, onClose } = await renderDialog({ initialValue: 'copied field value' });
 
         const dialog = container.querySelector('[role="dialog"]');
         expect(dialog).not.toBeNull();
         expect(dialog!.getAttribute('aria-modal')).toBe('true');
 
-        // API root preset for a localhost page, already listed once on open.
+        // Root preset for a localhost page, already listed once on open, with
+        // the model catalog fetched from the same chat-assistant root.
         expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe(
-            CHAT_LOCALHOST_API_ROOT
+            CHAT_ASSISTANT_LOCALHOST_ROOT
         );
-        expect(fetchMock.mock.calls[0][0]).toBe(
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`
-        );
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
+        ]);
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
             'No chat conversations found on this API root.'
         );
+
+        // The Model section sits between Conversation and Messages, starts
+        // blank (no override) and names the server-default fallback.
+        expect(byTestId<HTMLInputElement>('generate-text-model-input')!.value).toBe('');
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'No model selected — the server default will be used.'
+        );
+        expect(byTestId<HTMLButtonElement>('generate-text-model-reset')!.disabled).toBe(true);
 
         // Exactly one user message, containing a COPY of the field value.
         expect(byTestId<HTMLSelectElement>('generate-text-role-0')!.value).toBe('user');
@@ -207,24 +239,84 @@ describe('GenerateTextDialog initial state', () => {
     });
 
     it('uses the remembered root over the preset', async () => {
-        persistChatApiRoot('http://remembered.example/v1/harness/');
-        const fetchMock = stubChatFetch({ sessions: () => page([]) });
+        persistChatAssistantRoot('http://remembered.example/v1/chat-assistant/');
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
 
         await renderDialog();
 
         expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe(
-            'http://remembered.example/v1/harness'
+            'http://remembered.example/v1/chat-assistant'
         );
-        expect(fetchMock.mock.calls[0][0]).toBe(
-            'http://remembered.example/v1/harness/sessions?harness=chat&limit=100'
+        expect(urls(fetchMock)).toEqual([
+            'http://remembered.example/v1/chat-assistant/conversations?limit=100',
+            'http://remembered.example/v1/chat-assistant/models'
+        ]);
+    });
+
+    it('ignores the legacy generic-harness root key and uses the chat-assistant preset', async () => {
+        localStorage.setItem('comfyDashboard:chatApiRoot', 'http://192.168.50.109:5181/v1/harness');
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
+
+        await renderDialog();
+
+        expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe(
+            CHAT_ASSISTANT_LOCALHOST_ROOT
+        );
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
+        ]);
+        // The old key is left untouched.
+        expect(localStorage.getItem('comfyDashboard:chatApiRoot')).toBe(
+            'http://192.168.50.109:5181/v1/harness'
+        );
+    });
+
+    it('renders the actionable warning when a query root is the old generic harness', async () => {
+        // Pin the NEW versioned query parameter to an old harness value: the
+        // dialog must name the configuration error instead of waiting for a
+        // bare fetch/CORS failure.
+        window.history.replaceState(
+            {},
+            '',
+            `/?chatAssistantRoot=${encodeURIComponent('/v1/harness')}`
+        );
+        stubChatFetch({ conversations: () => page([]) });
+
+        await renderDialog();
+
+        expect(byTestId('generate-text-root-warning')!.textContent).toBe(
+            'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
+                'the chat-assistant server: enter /v1/chat-assistant ' +
+                '(port 5181, path /v1/chat-assistant).'
+        );
+    });
+
+    it('documents both the exact-origin allowlist and the LAN bind address', async () => {
+        stubChatFetch({ conversations: () => page([]) });
+        await renderDialog();
+
+        // The transport guidance must not imply that adding the origin to the
+        // allowlist fixes an unreachable listener; both server variables are
+        // named, and the allowlist limitation is explicit.
+        const hint = [...container.querySelectorAll('div')].find((element) =>
+            element.textContent?.startsWith('Serving the dashboard from a different host')
+        )!;
+        expect(hint.textContent).toBe(
+            'Serving the dashboard from a different host than the chat-assistant server? ' +
+                "Add this page's exact origin to CHAT_ASSISTANT_ALLOWED_ORIGINS on the " +
+                'server. A dashboard reaching the server over the LAN also needs the ' +
+                'server to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0; ' +
+                'the allowlist alone cannot make an unreachable listener answer.'
         );
     });
 });
 
 describe('GenerateTextDialog lifecycle', () => {
-    it('loads conversations on the first open under StrictMode (replayed effects)', async () => {
+    it('loads conversations and models on the first open under StrictMode (replayed effects)', async () => {
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Strict chat', updated_at: 1 }])
+            conversations: () => page([{ id: 's1', title: 'Strict chat', updated_at: 1 }]),
+            models: () => modelCatalog(['strict-model'], 'strict-model')
         });
 
         act(() =>
@@ -246,6 +338,9 @@ describe('GenerateTextDialog lifecycle', () => {
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
             '1 conversation loaded.'
         );
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using server default model: strict-model'
+        );
         focusSearch();
         expect(
             [...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)
@@ -257,9 +352,9 @@ describe('GenerateTextDialog lifecycle', () => {
 });
 
 describe('GenerateTextDialog API root apply', () => {
-    it('normalizes/persists a valid root and loads its conversations immediately', async () => {
+    it('normalizes/persists a valid root and loads its conversations + models immediately', async () => {
         const fetchMock = stubChatFetch({
-            sessions: (url) =>
+            conversations: (url) =>
                 url.startsWith('http://other.example')
                     ? page([{ id: 's-other', title: 'Other chat', updated_at: 1 }])
                     : page([{ id: 's-first', title: 'First chat', updated_at: 1 }])
@@ -272,26 +367,30 @@ describe('GenerateTextDialog API root apply', () => {
         );
 
         const rootInput = byTestId<HTMLInputElement>('generate-text-api-root')!;
-        setInput(rootInput, 'http://other.example/v1/harness/');
+        setInput(rootInput, 'http://other.example/v1/chat-assistant/');
         click(byTestId('generate-text-apply-root'));
         await flush();
 
-        // Saved normalized (persisted), and the same dialog listed the new root.
+        // Saved normalized (persisted under the NEW key), and the same dialog
+        // listed the new root.
         expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe(
-            'http://other.example/v1/harness'
+            'http://other.example/v1/chat-assistant'
         );
-        expect(localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBe(
-            'http://other.example/v1/harness'
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe(
+            'http://other.example/v1/chat-assistant'
         );
-        expect(byTestId('generate-text-root-status')!.textContent).toBe('Chat API root saved.');
+        expect(byTestId('generate-text-root-status')!.textContent).toBe(
+            'Chat-assistant API root saved.'
+        );
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
             '1 conversation loaded.'
         );
 
-        const urls = fetchMock.mock.calls.map((call) => String(call[0]));
-        expect(urls).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            'http://other.example/v1/harness/sessions?harness=chat&limit=100'
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            'http://other.example/v1/chat-assistant/conversations?limit=100',
+            'http://other.example/v1/chat-assistant/models'
         ]);
 
         // The loaded conversation is in the same dropdown.
@@ -301,12 +400,35 @@ describe('GenerateTextDialog API root apply', () => {
         ).toEqual(['Other chats-other']);
     });
 
+    it('refuses a generic harness root with the actionable chat-assistant replacement', async () => {
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
+        await renderDialog();
+        const callsBefore = fetchMock.mock.calls.length;
+
+        setInput(
+            byTestId<HTMLInputElement>('generate-text-api-root')!,
+            'http://h:5181/v1/harness'
+        );
+        click(byTestId('generate-text-apply-root'));
+        await flush();
+
+        expect(byTestId('generate-text-root-error')!.textContent).toBe(
+            'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
+                'the chat-assistant server: enter http://h:5181/v1/chat-assistant ' +
+                '(port 5181, path /v1/chat-assistant).'
+        );
+        expect(fetchMock.mock.calls.length).toBe(callsBefore);
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBeNull();
+    });
+
     it('applies, persists, reloads and samples through the same-origin root /', async () => {
         const fetchMock = stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Same-origin chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Same-origin chat', updated_at: 1 }]),
             sample: () =>
-                jsonResponse({ message: { content: 'same-origin reply', model: 'test-model' } })
+                jsonResponse({
+                    conversation_id: 's1',
+                    message: { content: 'same-origin reply', model: 'test-model' }
+                })
         });
         await renderDialog();
 
@@ -317,26 +439,30 @@ describe('GenerateTextDialog API root apply', () => {
 
         expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe('/');
         expect(byTestId('generate-text-root-status')!.textContent).toBe(
-            'Chat API root saved.'
+            'Chat-assistant API root saved.'
         );
-        expect(localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBe('');
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            '/sessions?harness=chat&limit=100'
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('');
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            '/conversations?limit=100',
+            '/models'
         ]);
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
             '1 conversation loaded.'
         );
 
-        // Threads and sample use the same same-origin root.
-        await selectFirstConversation();
+        // Selection and sample use the same same-origin root; no thread lookup
+        // exists at all.
+        await selectConversation();
         click(byTestId('generate-text-generate'));
         await flush();
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            '/sessions?harness=chat&limit=100',
-            '/sessions/s1/threads?limit=100',
-            '/sessions/s1/sample'
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            '/conversations?limit=100',
+            '/models',
+            '/conversations/s1/sample'
         ]);
         expect(byTestId('generate-text-response')!.textContent).toBe('same-origin reply');
         expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
@@ -356,18 +482,20 @@ describe('GenerateTextDialog API root apply', () => {
             )
         );
         await flush();
-        expect(localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBe('');
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('');
         expect(
             reloadContainer.querySelector<HTMLInputElement>(
                 '[data-testid="generate-text-api-root"]'
             )!.value
         ).toBe('/');
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            '/sessions?harness=chat&limit=100',
-            '/sessions/s1/threads?limit=100',
-            '/sessions/s1/sample',
-            '/sessions?harness=chat&limit=100'
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            '/conversations?limit=100',
+            '/models',
+            '/conversations/s1/sample',
+            '/conversations?limit=100',
+            '/models'
         ]);
         act(() => reloadRoot.unmount());
         reloadContainer.remove();
@@ -385,24 +513,25 @@ describe('GenerateTextDialog API root apply', () => {
             key: () => null,
             length: 0
         });
-        const fetchMock = stubChatFetch({ sessions: () => page([]) });
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
         await renderDialog();
 
-        setInput(byTestId<HTMLInputElement>('generate-text-api-root')!, '/v1/harness');
+        setInput(
+            byTestId<HTMLInputElement>('generate-text-api-root')!,
+            '/v1/chat-assistant'
+        );
         click(byTestId('generate-text-apply-root'));
         await flush();
 
         expect(byTestId('generate-text-root-status')!.textContent).toBe(
-            'Chat API root applied for this dialog, but could not be saved.'
+            'Chat-assistant API root applied for this dialog, but could not be saved.'
         );
         // The in-memory root still loaded its conversations.
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toContain(
-            '/v1/harness/sessions?harness=chat&limit=100'
-        );
+        expect(urls(fetchMock)).toContain('/v1/chat-assistant/conversations?limit=100');
     });
 
     it('rejects an invalid root without persisting or fetching', async () => {
-        const fetchMock = stubChatFetch({ sessions: () => page([]) });
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
         await renderDialog();
         const callsBefore = fetchMock.mock.calls.length;
 
@@ -415,32 +544,32 @@ describe('GenerateTextDialog API root apply', () => {
             'Enter an http(s) URL or a same-origin path starting with /.'
         );
         expect(fetchMock.mock.calls.length).toBe(callsBefore);
-        expect(localStorage.getItem(CHAT_API_ROOT_STORAGE_KEY)).toBeNull();
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBeNull();
     });
 
     it('clears the old root roster and selection before the new root responds', async () => {
-        persistChatApiRoot('http://old.example/v1/harness');
+        persistChatAssistantRoot('http://old.example/v1/chat-assistant');
         let releaseNewRoster: ((response: Response) => void) | null = null;
         const fetchMock = stubChatFetch({
-            sessions: (url) =>
+            conversations: (url) =>
                 url.startsWith('http://old.example')
                     ? page([{ id: 's-old', title: 'Old chat', updated_at: 1 }])
                     : new Promise<Response>((resolve) => {
                           releaseNewRoster = resolve;
-                      }),
-            threads: () => page([HOST_THREAD])
+                      })
         });
         await renderDialog();
 
         // Select an old-root conversation first.
-        await selectFirstConversation();
+        await selectConversation();
         expect(byTestId('generate-text-selected-session')!.textContent).toBe(
             'Selected: Old chat (s-old)'
         );
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
 
         setInput(
             byTestId<HTMLInputElement>('generate-text-api-root')!,
-            'http://new.example/v1/harness'
+            'http://new.example/v1/chat-assistant'
         );
         click(byTestId('generate-text-apply-root'));
 
@@ -448,7 +577,6 @@ describe('GenerateTextDialog API root apply', () => {
         // roster request is still pending — a stale old-root row can never be
         // selected/sampled against the new root.
         expect(byTestId('generate-text-selected-session')).toBeNull();
-        expect(byTestId('generate-text-thread-status')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
         // Open the list while the new roster is still pending: the old root's
         // rows must already be gone (not merely hidden behind a closed list).
@@ -465,10 +593,11 @@ describe('GenerateTextDialog API root apply', () => {
         );
         await flush();
 
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            'http://old.example/v1/harness/sessions?harness=chat&limit=100',
-            'http://old.example/v1/harness/sessions/s-old/threads?limit=100',
-            'http://new.example/v1/harness/sessions?harness=chat&limit=100'
+        expect(urls(fetchMock)).toEqual([
+            'http://old.example/v1/chat-assistant/conversations?limit=100',
+            'http://old.example/v1/chat-assistant/models',
+            'http://new.example/v1/chat-assistant/conversations?limit=100',
+            'http://new.example/v1/chat-assistant/models'
         ]);
         expect(byTestId('generate-text-sessions-loading')).toBeNull();
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
@@ -480,12 +609,6 @@ describe('GenerateTextDialog API root apply', () => {
 
         click(byTestId('generate-text-session-option-0'));
         await flush();
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            'http://old.example/v1/harness/sessions?harness=chat&limit=100',
-            'http://old.example/v1/harness/sessions/s-old/threads?limit=100',
-            'http://new.example/v1/harness/sessions?harness=chat&limit=100',
-            'http://new.example/v1/harness/sessions/s-new/threads?limit=100'
-        ]);
         expect(byTestId('generate-text-selected-session')!.textContent).toBe(
             'Selected: New chat (s-new)'
         );
@@ -497,7 +620,7 @@ describe('GenerateTextDialog API root apply', () => {
     it('shows a load error and retries in place', async () => {
         let attempts = 0;
         stubChatFetch({
-            sessions: () => {
+            conversations: () => {
                 attempts += 1;
                 return attempts === 1
                     ? jsonResponse({ error: { message: 'discovery failed' } }, 503)
@@ -528,10 +651,7 @@ describe('GenerateTextDialog conversation search', () => {
     ];
 
     it('filters title/id with an accessible combobox and keyboard selection', async () => {
-        const fetchMock = stubChatFetch({
-            sessions: () => page(ROSTER),
-            threads: () => page([HOST_THREAD])
-        });
+        const fetchMock = stubChatFetch({ conversations: () => page(ROSTER) });
         await renderDialog();
 
         const search = focusSearch();
@@ -568,7 +688,8 @@ describe('GenerateTextDialog conversation search', () => {
         expect([...filtered].map((option) => option.textContent)).toEqual(['Beta chats-beta']);
         expect(filtered[0].getAttribute('aria-selected')).toBe('true');
 
-        // Enter selects the active conversation and resolves its host thread.
+        // Enter selects the active conversation; generation is enabled
+        // immediately because the server resolves threads internally.
         pressKey(search, 'Enter');
         await flush();
 
@@ -576,13 +697,18 @@ describe('GenerateTextDialog conversation search', () => {
         expect(byTestId('generate-text-selected-session')!.textContent).toBe(
             'Selected: Beta chat (s-beta)'
         );
-        expect(byTestId('generate-text-thread-status')!.textContent).toBe(
-            'Thread IT2 · 4 messages'
-        );
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            `${CHAT_LOCALHOST_API_ROOT}/sessions/s-beta/threads?limit=100`
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);
+        // No thread/definition UI or requests exist anymore.
+        expect(byTestId('generate-text-thread-status')).toBeNull();
+        expect(byTestId('generate-text-thread-loading')).toBeNull();
+        expect(byTestId('generate-text-thread-error')).toBeNull();
+        expect(urls(fetchMock).some((url) => url.includes('/threads'))).toBe(false);
+        expect(urls(fetchMock).some((url) => url.includes('/definition'))).toBe(false);
+        expect(urls(fetchMock).some((url) => url.includes('/sessions'))).toBe(false);
 
         // Escape closes only the suggestion list first; a second Escape leaves
         // the dialog. Focus the search field again (click re-opens the list).
@@ -594,7 +720,7 @@ describe('GenerateTextDialog conversation search', () => {
     });
 
     it('Escape with the list already closed dismisses through the dialog close path', async () => {
-        stubChatFetch({ sessions: () => page(ROSTER) });
+        stubChatFetch({ conversations: () => page(ROSTER) });
         const onClose = vi.fn();
         await renderDialog({ onClose });
 
@@ -609,201 +735,23 @@ describe('GenerateTextDialog conversation search', () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 
-    it('mouse selection chooses the clicked conversation', async () => {
-        stubChatFetch({
-            sessions: () => page(ROSTER),
-            threads: () => page([HOST_THREAD])
-        });
+    it('mouse selection chooses the clicked conversation without extra requests', async () => {
+        const fetchMock = stubChatFetch({ conversations: () => page(ROSTER) });
         await renderDialog();
 
-        focusSearch();
-        const option = byTestId('generate-text-session-option-1')!;
-        click(option);
-        await flush();
+        await selectConversation(1);
 
         expect(byTestId('generate-text-selected-session')!.textContent).toBe(
             'Selected: Beta chat (s-beta)'
         );
-    });
-
-    it('samples a readable paused/stopped host thread instead of the entry fallback', async () => {
-        const fetchMock = stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Retired chat', updated_at: 1 }]),
-            threads: () =>
-                page([
-                    {
-                        id: 'retired',
-                        origin: 'host',
-                        status: 'stopped',
-                        label: 'IT7',
-                        message_count: 2,
-                        sequence: 4
-                    }
-                ])
-        });
-        await renderDialog();
-
-        await selectFirstConversation();
-
-        expect(byTestId('generate-text-thread-status')!.textContent).toBe(
-            'Thread IT7 · 2 messages'
-        );
-        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-        // No definition lookup: the readable host row was already suitable.
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            `${CHAT_LOCALHOST_API_ROOT}/sessions/s1/threads?limit=100`
-        ]);
-    });
-
-    it('falls back to the definition entry and generates on agent:<entry>', async () => {
-        let sampleBody: unknown = null;
-        const fetchMock = stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Fresh chat', updated_at: 1 }]),
-            threads: () => page([]),
-            definition: () =>
-                jsonResponse({
-                    definition: { name: 'writer-flow', entry: 'writer', agents: ['writer'] }
-                }),
-            sample: (_url, init) => {
-                sampleBody = JSON.parse(String(init.body));
-                return jsonResponse({
-                    session_id: 's1',
-                    thread_id: 'agent:writer',
-                    message: { content: 'entry reply' }
-                });
-            }
-        });
-        const { onAccept } = await renderDialog({ initialValue: 'field text' });
-
-        await selectFirstConversation();
-
-        // Only the host roster is empty; the definition read is the fallback.
-        expect(byTestId('generate-text-thread-status')!.textContent).toBe(
-            'Thread agent:writer · 0 messages'
-        );
-        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-
-        click(byTestId('generate-text-generate'));
-        await flush();
-
-        // The implicit conversation id is DERIVED from the frozen entry.
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            `${CHAT_LOCALHOST_API_ROOT}/sessions/s1/threads?limit=100`,
-            `${CHAT_LOCALHOST_API_ROOT}/sessions/s1/definition`,
-            `${CHAT_LOCALHOST_API_ROOT}/sessions/s1/sample`
-        ]);
-        expect(sampleBody).toEqual({
-            thread_id: 'agent:writer',
-            messages: [{ role: 'user', content: 'field text' }]
-        });
-        expect(byTestId('generate-text-response')!.textContent).toBe('entry reply');
-        click(byTestId('generate-text-accept'));
-        expect(onAccept).toHaveBeenCalledWith('entry reply');
-    });
-
-    it('surfaces the definition server error instead of a misleading no-live-thread message', async () => {
-        stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Broken chat', updated_at: 1 }]),
-            threads: () => page([]),
-            definition: () =>
-                jsonResponse({ error: { message: 'definition endpoint unavailable' } }, 503)
-        });
-        await renderDialog();
-
-        await selectFirstConversation();
-
-        expect(byTestId('generate-text-thread-error')!.textContent).toBe(
-            'definition endpoint unavailable'
-        );
-        expect(container.textContent).not.toContain('no live host thread');
-        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
-    });
-
-    it('names unreadable host transcripts and never attempts the entry fallback', async () => {
-        const fetchMock = stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Damaged chat', updated_at: 1 }]),
-            threads: () =>
-                page([
-                    {
-                        id: 'broken',
-                        origin: 'host',
-                        status: 'idle',
-                        message_count: 2,
-                        transcript_state: 'unreadable',
-                        transcript_error: 'transcript is invalid'
-                    }
-                ]),
-            // Would succeed; the unreadable host row must win regardless.
-            definition: () =>
-                jsonResponse({ definition: { name: 'writer-flow', entry: 'writer' } })
-        });
-        await renderDialog();
-
-        await selectFirstConversation();
-
-        expect(byTestId('generate-text-thread-error')!.textContent).toBe(
-            'This conversation has host threads with unreadable transcripts ' +
-                '(transcript is invalid); no readable host conversation is ' +
-                'available to sample.'
-        );
-        expect(container.textContent).not.toContain('no live host thread');
-        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
-        // Neither definition nor sample was requested: there is no bypass.
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            `${CHAT_LOCALHOST_API_ROOT}/sessions/s1/threads?limit=100`
-        ]);
-    });
-
-    it('does not generate a sample after an unreadable host roster', async () => {
-        // A definition handler that would resolve AND a sample handler that
-        // would succeed: both are traps for the old bypass. Generate must stay
-        // disabled and no sample request may occur.
-        const fetchMock = stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Damaged chat', updated_at: 1 }]),
-            threads: () =>
-                page([
-                    {
-                        id: 'broken',
-                        origin: 'host',
-                        status: 'idle',
-                        message_count: 2,
-                        transcript_state: 'unreadable'
-                    }
-                ]),
-            definition: () => jsonResponse({ definition: { entry: 'writer' } }),
-            sample: () => jsonResponse({ message: { content: 'must never be sampled' } })
-        });
-        await renderDialog();
-
-        await selectFirstConversation();
-
-        expect(byTestId('generate-text-thread-error')!.textContent).toBe(
-            'This conversation has host threads with unreadable transcripts ' +
-                '(transcript state: unreadable); no readable host conversation ' +
-                'is available to sample.'
-        );
-        // Clicking the disabled Generate button cannot start a request.
-        click(byTestId('generate-text-generate'));
-        await flush();
-
-        expect(byTestId('generate-text-thread-status')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
-        expect(
-            fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/sample'))
-        ).toBe(false);
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`,
-            `${CHAT_LOCALHOST_API_ROOT}/sessions/s1/threads?limit=100`
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);
     });
 
     it('closes the list when focus leaves the combobox', async () => {
-        stubChatFetch({ sessions: () => page(ROSTER) });
+        stubChatFetch({ conversations: () => page(ROSTER) });
         await renderDialog();
 
         const search = focusSearch();
@@ -821,7 +769,7 @@ describe('GenerateTextDialog conversation search', () => {
         const original = (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
         (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView = scrollIntoView;
         try {
-            stubChatFetch({ sessions: () => page(ROSTER) });
+            stubChatFetch({ conversations: () => page(ROSTER) });
             await renderDialog();
 
             const search = focusSearch();
@@ -847,7 +795,7 @@ describe('GenerateTextDialog conversation search', () => {
 
 describe('GenerateTextDialog message array', () => {
     it('edits roles/content, adds and removes every message without writing the field', async () => {
-        const fetchMock = stubChatFetch({ sessions: () => page([]) });
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
 
         // Role switch and content edit.
@@ -874,8 +822,9 @@ describe('GenerateTextDialog message array', () => {
         expect(byTestId('generate-text-add-message')).not.toBeNull();
 
         // No network work happened while editing.
-        expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
-            `${CHAT_LOCALHOST_API_ROOT}/sessions?harness=chat&limit=100`
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);
         expect(onAccept).not.toHaveBeenCalled();
     });
@@ -887,36 +836,28 @@ describe('GenerateTextDialog generation', () => {
     it('posts the message array, previews the reply, and Accept returns exactly it', async () => {
         const samples: string[] = ['first reply', 'second reply'];
         const fetchMock = stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () => {
                 const content = samples.shift();
                 return jsonResponse({
-                    session_id: 's1',
-                    thread_id: HOST_THREAD.id,
+                    conversation_id: 's1',
                     message: { content, model: 'test-model' }
                 });
             }
         });
         const { onAccept, onClose } = await renderDialog({ initialValue: 'field text' });
 
-        await selectFirstConversation();
+        await selectConversation();
         expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
 
-        // First generation: the request body holds the client-owned array only.
+        // First generation: the request body holds the client-owned array only
+        // (no thread id, no model when none is effective).
         click(byTestId('generate-text-generate'));
         await flush();
 
-        const sampleCall = fetchMock.mock.calls.find((call) =>
-            String(call[0]).endsWith('/sample')
-        )!;
-        expect(sampleCall[0]).toBe(`${CHAT_LOCALHOST_API_ROOT}/sessions/s1/sample`);
-        expect((sampleCall[1] as RequestInit).method).toBe('POST');
-        expect(JSON.parse(String((sampleCall[1] as RequestInit).body))).toEqual({
-            thread_id: 'thread-live',
+        expect(sampleBody(fetchMock)).toEqual({
             messages: [{ role: 'user', content: 'field text' }]
         });
-
         expect(byTestId('generate-text-response')!.textContent).toBe('first reply');
         expect(container.textContent).toContain('Response · test-model');
         expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
@@ -940,8 +881,7 @@ describe('GenerateTextDialog generation', () => {
     it('keeps a single submission in flight and aborts it with Stop', async () => {
         let sampleCalls = 0;
         const fetchMock = stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: (_url, init) => {
                 sampleCalls += 1;
                 return new Promise<Response>((_resolve, reject) => {
@@ -952,7 +892,7 @@ describe('GenerateTextDialog generation', () => {
             }
         });
         await renderDialog();
-        await selectFirstConversation();
+        await selectConversation();
 
         click(byTestId('generate-text-generate'));
         await flush();
@@ -986,8 +926,7 @@ describe('GenerateTextDialog generation', () => {
     it('discards a late answer from an abort-ignoring fetch so Stop can never Accept', async () => {
         let resolveSample: ((response: Response) => void) | null = null;
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () =>
                 new Promise<Response>((resolve) => {
                     // Deliberately ignore init.signal: this reproduces a fetch
@@ -996,7 +935,7 @@ describe('GenerateTextDialog generation', () => {
                 })
         });
         const { onAccept } = await renderDialog();
-        await selectFirstConversation();
+        await selectConversation();
 
         click(byTestId('generate-text-generate'));
         await flush();
@@ -1023,8 +962,7 @@ describe('GenerateTextDialog generation', () => {
     it('keeps the newer attempt pending when an older abort-ignoring attempt settles', async () => {
         const pending: Array<(response: Response) => void> = [];
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () =>
                 new Promise<Response>((resolve) => {
                     // Deliberately ignore init.signal: attempt A keeps its
@@ -1034,7 +972,7 @@ describe('GenerateTextDialog generation', () => {
                 })
         });
         const { onAccept } = await renderDialog();
-        await selectFirstConversation();
+        await selectConversation();
 
         // Attempt A starts and hangs.
         click(byTestId('generate-text-generate'));
@@ -1051,12 +989,11 @@ describe('GenerateTextDialog generation', () => {
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
 
         // A settles late with valid-looking content. Its finally block must not
-        // clear B's in-flight controls (V4 reproduced exactly this defect).
+        // clear B's in-flight controls.
         act(() =>
             pending[0](
                 jsonResponse({
-                    session_id: 's1',
-                    thread_id: HOST_THREAD.id,
+                    conversation_id: 's1',
                     message: { content: 'late A reply' }
                 })
             )
@@ -1075,8 +1012,7 @@ describe('GenerateTextDialog generation', () => {
         act(() =>
             pending[1](
                 jsonResponse({
-                    session_id: 's1',
-                    thread_id: HOST_THREAD.id,
+                    conversation_id: 's1',
                     message: { content: 'B reply' }
                 })
             )
@@ -1094,12 +1030,11 @@ describe('GenerateTextDialog generation', () => {
 
     it('rejects an empty 200 answer without enabling Accept or blanking the field', async () => {
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () => jsonResponse({ message: { content: '' } })
         });
         const { onAccept } = await renderDialog({ initialValue: 'keep this' });
-        await selectFirstConversation();
+        await selectConversation();
 
         click(byTestId('generate-text-generate'));
         await flush();
@@ -1119,8 +1054,7 @@ describe('GenerateTextDialog generation', () => {
     it('requires a selected conversation and surfaces a sample error', async () => {
         let attempts = 0;
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () => {
                 attempts += 1;
                 return attempts === 1
@@ -1133,9 +1067,9 @@ describe('GenerateTextDialog generation', () => {
         // No conversation → Generate is disabled and explains why.
         const generate = byTestId<HTMLButtonElement>('generate-text-generate')!;
         expect(generate.disabled).toBe(true);
-        expect(generate.title).toBe('Choose a conversation with a readable thread first');
+        expect(generate.title).toBe('Choose a chat conversation first');
 
-        await selectFirstConversation();
+        await selectConversation();
         click(byTestId('generate-text-generate'));
         await flush();
 
@@ -1151,6 +1085,355 @@ describe('GenerateTextDialog generation', () => {
     });
 });
 
+// ── Model selection ─────────────────────────────────────────────────────────
+
+describe('GenerateTextDialog model selection', () => {
+    it('renders the labelled Model control between Conversation and Messages', async () => {
+        stubChatFetch({ conversations: () => page([]) });
+        await renderDialog();
+
+        const conversation = byTestId('generate-text-session-search')!;
+        const modelTitle = [...container.querySelectorAll('div')].find(
+            (element) => element.textContent === 'Model'
+        )!;
+        const modelInput = byTestId('generate-text-model-input')!;
+        const messages = byTestId('generate-text-add-message')!;
+
+        expect(modelInput.getAttribute('aria-label')).toBe('Model');
+        const listId = modelInput.getAttribute('list')!;
+        expect(listId.length).toBeGreaterThan(0);
+        expect(container.querySelector(`#${listId}`)!.tagName).toBe('DATALIST');
+        // Conversation → Model → Messages in document order.
+        expect(
+            conversation.compareDocumentPosition(modelTitle) & Node.DOCUMENT_POSITION_FOLLOWING
+        ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        expect(
+            modelTitle.compareDocumentPosition(messages) & Node.DOCUMENT_POSITION_FOLLOWING
+        ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        expect(container.querySelectorAll('datalist')).toHaveLength(1);
+    });
+
+    it('populates the datalist, shows the catalog default, and sends it per sample', async () => {
+        const fetchMock = stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            models: () => modelCatalog(['alpha', 'beta'], 'beta'),
+            sample: () => jsonResponse({ message: { content: 'model reply' } })
+        });
+        await renderDialog();
+
+        expect(byTestId<HTMLInputElement>('generate-text-model-input')!.value).toBe('');
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using server default model: beta'
+        );
+        const options = [
+            ...container.querySelectorAll<HTMLOptionElement>('datalist option')
+        ];
+        expect(options.map((option) => option.value)).toEqual(['alpha', 'beta']);
+        // A catalog default is derived display state, never a persisted global
+        // override.
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+
+        await selectConversation();
+        click(byTestId('generate-text-generate'));
+        await flush();
+
+        expect(sampleBody(fetchMock)).toEqual({
+            messages: [{ role: 'user', content: 'field text' }],
+            model: 'beta'
+        });
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+    });
+
+    it('follows each conversation last-used model when no override exists', async () => {
+        const fetchMock = stubChatFetch({
+            conversations: () =>
+                page([
+                    { id: 's-one', title: 'One', updated_at: 2, model: 'model-one' },
+                    { id: 's-two', title: 'Two', updated_at: 1, model: 'model-two' }
+                ]),
+            models: () => modelCatalog(['alpha'], 'server-default'),
+            sample: () => jsonResponse({ message: { content: 'conversation reply' } })
+        });
+        await renderDialog();
+
+        await selectConversation(0);
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using conversation model: model-one'
+        );
+        expect(byTestId<HTMLInputElement>('generate-text-model-input')!.placeholder).toBe(
+            'Conversation model: model-one'
+        );
+
+        // Switching conversations follows the newly selected last-used model;
+        // the derived value never becomes a persistent override. (The search
+        // keeps focus after the first option pick, so click it to reopen.)
+        const search = focusSearch();
+        click(search);
+        click(byTestId('generate-text-session-option-1'));
+        await flush();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using conversation model: model-two'
+        );
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(sampleBody(fetchMock).model).toBe('model-two');
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+    });
+
+    it('uses a nonblank dashboard override, persists on commit/generate, and resets to the conversation model', async () => {
+        const fetchMock = stubChatFetch({
+            conversations: () =>
+                page([{ id: 's1', title: 'Live chat', updated_at: 1, model: 'conversation-model' }]),
+            models: () => modelCatalog(['alpha'], 'server-default'),
+            sample: () => jsonResponse({ message: { content: 'override reply' } })
+        });
+        await renderDialog();
+
+        const modelInput = byTestId<HTMLInputElement>('generate-text-model-input')!;
+        setInput(modelInput, 'manual-model');
+
+        // Typing is an explicit override, but nothing is persisted until a
+        // commit/generate.
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using dashboard override: manual-model'
+        );
+        expect(byTestId<HTMLButtonElement>('generate-text-model-reset')!.disabled).toBe(false);
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+
+        await selectConversation();
+        // The override still wins over the conversation's last-used model.
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using dashboard override: manual-model'
+        );
+
+        // Generate persists the explicit override under the comfy-only key.
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(sampleBody(fetchMock).model).toBe('manual-model');
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBe('manual-model');
+
+        // Reset removes the explicit override; the conversation model becomes
+        // effective and is NOT persisted by a subsequent generate.
+        click(byTestId('generate-text-model-reset'));
+        expect(byTestId<HTMLInputElement>('generate-text-model-input')!.value).toBe('');
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using conversation model: conversation-model'
+        );
+
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(sampleBody(fetchMock).model).toBe('conversation-model');
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
+    });
+
+    it('loads a stored override for the next dialog and Enter commits it', async () => {
+        persistChatAssistantModel('stored-model');
+        stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }])
+        });
+        await renderDialog();
+
+        const modelInput = byTestId<HTMLInputElement>('generate-text-model-input')!;
+        expect(modelInput.value).toBe('stored-model');
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using dashboard override: stored-model'
+        );
+
+        setInput(modelInput, '  next-model  ');
+        pressKey(modelInput, 'Enter');
+        expect(modelInput.value).toBe('next-model');
+        expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBe('next-model');
+    });
+
+    it('shows model loading/error/retry without blocking generation with an effective model', async () => {
+        let releaseModels: ((response: Response) => void) | null = null;
+        let attempts = 0;
+        const fetchMock = stubChatFetch({
+            conversations: () =>
+                page([{ id: 's1', title: 'Live chat', updated_at: 1, model: 'conversation-model' }]),
+            models: () => {
+                attempts += 1;
+                if (attempts === 1) {
+                    return new Promise<Response>((resolve) => {
+                        releaseModels = resolve;
+                    });
+                }
+                return modelCatalog(['recovered-model'], 'recovered-model');
+            },
+            sample: () => jsonResponse({ message: { content: 'early reply' } })
+        });
+        await renderDialog();
+
+        expect(byTestId('generate-text-models-loading')!.textContent).toBe('Loading models…');
+
+        // Generation is NOT blocked while the catalog is still loading: the
+        // conversation's last-used model is already effective.
+        await selectConversation();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using conversation model: conversation-model'
+        );
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(byTestId('generate-text-response')!.textContent).toBe('early reply');
+        expect(sampleBody(fetchMock).model).toBe('conversation-model');
+
+        // A failing reload replaces the loading state with an error + retry.
+        expect(releaseModels).not.toBeNull();
+        act(() => releaseModels!(jsonResponse({ error: { message: 'models failed' } }, 503)));
+        await flush();
+        expect(byTestId('generate-text-models-loading')).toBeNull();
+        expect(byTestId('generate-text-models-error')!.textContent).toBe('models failed');
+        // The already-valid preview/Accept survives a catalog failure.
+        expect(byTestId('generate-text-response')!.textContent).toBe('early reply');
+
+        click(byTestId('generate-text-models-retry'));
+        await flush();
+        expect(byTestId('generate-text-models-error')).toBeNull();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using conversation model: conversation-model'
+        );
+        expect(
+            [...container.querySelectorAll<HTMLOptionElement>('datalist option')].map(
+                (option) => option.value
+            )
+        ).toEqual(['recovered-model']);
+        expect(attempts).toBe(2);
+    });
+
+    it('lets generation proceed with a manual override while the catalog is in error', async () => {
+        const fetchMock = stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            models: () => jsonResponse({ error: { message: 'models failed' } }, 503),
+            sample: () => jsonResponse({ message: { content: 'manual reply' } })
+        });
+        await renderDialog();
+
+        expect(byTestId('generate-text-models-error')!.textContent).toBe('models failed');
+
+        setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'manual-model');
+        await selectConversation();
+        click(byTestId('generate-text-generate'));
+        await flush();
+
+        expect(sampleBody(fetchMock).model).toBe('manual-model');
+        expect(byTestId('generate-text-response')!.textContent).toBe('manual reply');
+    });
+
+    it('surfaces a malformed catalog response and keeps the manual field usable', async () => {
+        stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            models: () => jsonResponse({ models: 'not-a-list' })
+        });
+        await renderDialog();
+
+        expect(byTestId('generate-text-models-error')!.textContent).toBe(
+            'The chat API returned an invalid model catalog response.'
+        );
+        expect(byTestId<HTMLInputElement>('generate-text-model-input')).not.toBeNull();
+    });
+
+    it('cancels an in-flight generation when the model changes and rejects the late answer', async () => {
+        let resolveSample: ((response: Response) => void) | null = null;
+        stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            sample: () =>
+                new Promise<Response>((resolve) => {
+                    // Ignores abort on purpose: a late answer must still be
+                    // rejected after the model changed.
+                    resolveSample = resolve;
+                })
+        });
+        await renderDialog();
+        await selectConversation();
+
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(byTestId('generate-text-stop')).not.toBeNull();
+
+        setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'new-model');
+        expect(byTestId('generate-text-stop')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
+        // Silent invalidation is neither a provider error nor a user Stop.
+        expect(byTestId('generate-text-error')).toBeNull();
+        expect(byTestId('generate-text-notice')).toBeNull();
+
+        expect(resolveSample).not.toBeNull();
+        act(() => resolveSample!(jsonResponse({ message: { content: 'stale reply' } })));
+        await flush();
+
+        expect(byTestId('generate-text-response')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+    });
+
+    it('clears a stale preview when the model changes', async () => {
+        let call = 0;
+        const replies = ['first reply', 'second reply'];
+        stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            sample: () => {
+                const content = replies[call];
+                call += 1;
+                return jsonResponse({ message: { content } });
+            }
+        });
+        await renderDialog();
+        await selectConversation();
+
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(byTestId('generate-text-response')!.textContent).toBe('first reply');
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+
+        setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'other-model');
+        expect(byTestId('generate-text-response')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(byTestId('generate-text-response')!.textContent).toBe('second reply');
+    });
+
+    it('keeps a preview when an override edit does not change the sent model', async () => {
+        let call = 0;
+        const replies = ['catalog reply', 'override reply'];
+        stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            models: () => modelCatalog(['alpha'], 'alpha'),
+            sample: () => {
+                const content = replies[call];
+                call += 1;
+                return jsonResponse({ message: { content } });
+            }
+        });
+        await renderDialog();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using server default model: alpha'
+        );
+        await selectConversation();
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(byTestId('generate-text-response')!.textContent).toBe('catalog reply');
+
+        // Surrounding whitespace trims back to the same effective model, so
+        // the next request would still send `alpha`: the preview stays
+        // acceptable.
+        setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, '  alpha  ');
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using dashboard override: alpha'
+        );
+        expect(byTestId('generate-text-response')!.textContent).toBe('catalog reply');
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+
+        // A real effective-model change still invalidates.
+        setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'beta');
+        expect(byTestId('generate-text-response')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+    });
+});
+
 // ── Stale preview invalidation ──────────────────────────────────────────────
 
 describe('GenerateTextDialog stale preview invalidation', () => {
@@ -1158,8 +1441,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         let call = 0;
         const replies = ['reply one', 'reply two', 'reply three', 'reply four'];
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () => {
                 const content = replies[call];
                 call += 1;
@@ -1167,7 +1449,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
             }
         });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
-        await selectFirstConversation();
+        await selectConversation();
 
         const generateAndExpect = async (expected: string) => {
             click(byTestId('generate-text-generate'));
@@ -1202,12 +1484,11 @@ describe('GenerateTextDialog stale preview invalidation', () => {
 
     it('keeps a valid preview when only unrelated UI state changes', async () => {
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () => jsonResponse({ message: { content: 'kept reply' } })
         });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
-        await selectFirstConversation();
+        await selectConversation();
         click(byTestId('generate-text-generate'));
         await flush();
         expect(byTestId('generate-text-response')!.textContent).toBe('kept reply');
@@ -1216,7 +1497,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         // generation inputs; the preview and Accept stay valid.
         setInput(
             byTestId<HTMLInputElement>('generate-text-api-root')!,
-            'http://draft.example/v1/harness'
+            'http://draft.example/v1/chat-assistant'
         );
         const search = focusSearch();
         setInput(search, 'live');
@@ -1230,16 +1511,171 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         expect(onAccept).toHaveBeenCalledWith('kept reply');
     });
 
+    it('keeps a preview when a resolved catalog does not change the effective model', async () => {
+        let releaseModels: ((response: Response) => void) | null = null;
+        stubChatFetch({
+            conversations: () =>
+                page([{ id: 's1', title: 'Live chat', updated_at: 1, model: 'conversation-model' }]),
+            models: () =>
+                new Promise<Response>((resolve) => {
+                    releaseModels = resolve;
+                }),
+            sample: () => jsonResponse({ message: { content: 'conversation reply' } })
+        });
+        await renderDialog({ initialValue: 'seed' });
+        expect(byTestId('generate-text-models-loading')).not.toBeNull();
+
+        await selectConversation();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using conversation model: conversation-model'
+        );
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(byTestId('generate-text-response')!.textContent).toBe('conversation reply');
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+
+        // The catalog resolves a different server default, but the
+        // conversation model still wins precedence, so the effective model is
+        // unchanged and the preview stays valid.
+        expect(releaseModels).not.toBeNull();
+        act(() => releaseModels!(modelCatalog(['alpha'], 'catalog-default')));
+        await flush();
+
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using conversation model: conversation-model'
+        );
+        expect(byTestId('generate-text-response')!.textContent).toBe('conversation reply');
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+    });
+
+    it('invalidates a preview when a catalog retry resolves a different effective model', async () => {
+        let modelAttempts = 0;
+        let replyIndex = 0;
+        const replies = ['reply before catalog', 'reply after catalog'];
+        const fetchMock = stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            models: () => {
+                modelAttempts += 1;
+                return modelAttempts === 1
+                    ? jsonResponse({ error: { message: 'models failed' } }, 503)
+                    : modelCatalog(['alpha'], 'resolved-model');
+            },
+            sample: () => {
+                const content = replies[replyIndex];
+                replyIndex += 1;
+                return jsonResponse({ message: { content } });
+            }
+        });
+        const { onAccept } = await renderDialog({ initialValue: 'seed' });
+        expect(byTestId('generate-text-models-error')!.textContent).toBe('models failed');
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'No model selected — the server default will be used.'
+        );
+
+        await selectConversation();
+        click(byTestId('generate-text-generate'));
+        await flush();
+
+        // Generated while the catalog was unavailable: no model was sent and
+        // the answer was acceptable for that effective model (blank).
+        expect(sampleBody(fetchMock)).toEqual({
+            messages: [{ role: 'user', content: 'seed' }]
+        });
+        expect(byTestId('generate-text-response')!.textContent).toBe('reply before catalog');
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+
+        // Retrying resolves a server default model. The effective model changes
+        // without any model-input edit, so the old preview is invalid: it must
+        // disappear and Accept must be disabled before any new generation.
+        click(byTestId('generate-text-models-retry'));
+        await flush();
+
+        expect(modelAttempts).toBe(2);
+        expect(byTestId('generate-text-models-error')).toBeNull();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using server default model: resolved-model'
+        );
+        expect(byTestId('generate-text-response')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(onAccept).not.toHaveBeenCalled();
+
+        // A new generation sends the resolved model and only THAT answer can
+        // be accepted.
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(sampleBody(fetchMock)).toEqual({
+            messages: [{ role: 'user', content: 'seed' }],
+            model: 'resolved-model'
+        });
+        expect(byTestId('generate-text-response')!.textContent).toBe('reply after catalog');
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        click(byTestId('generate-text-accept'));
+        expect(onAccept).toHaveBeenCalledTimes(1);
+        expect(onAccept).toHaveBeenCalledWith('reply after catalog');
+    });
+
+    it('cancels an in-flight attempt when a pending catalog resolves and rejects its late answer', async () => {
+        let releaseModels: ((response: Response) => void) | null = null;
+        let resolveSample: ((response: Response) => void) | null = null;
+        stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            models: () =>
+                new Promise<Response>((resolve) => {
+                    releaseModels = resolve;
+                }),
+            sample: () =>
+                new Promise<Response>((resolve) => {
+                    // Ignores abort on purpose: the attempt started with the
+                    // blank model must still be rejected after the catalog
+                    // resolved a different effective model.
+                    resolveSample = resolve;
+                })
+        });
+        const { onAccept } = await renderDialog({ initialValue: 'seed' });
+        expect(byTestId('generate-text-models-loading')!.textContent).toBe('Loading models…');
+        await selectConversation();
+
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(byTestId('generate-text-stop')).not.toBeNull();
+
+        // The catalog resolves while the blank-model attempt is in flight.
+        expect(releaseModels).not.toBeNull();
+        act(() => releaseModels!(modelCatalog(['alpha'], 'resolved-model')));
+        await flush();
+
+        expect(byTestId('generate-text-models-loading')).toBeNull();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'Using server default model: resolved-model'
+        );
+        // The attempt was invalidated silently (neither Stop nor provider
+        // error) and the controls are idle again.
+        expect(byTestId('generate-text-stop')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-notice')).toBeNull();
+        expect(byTestId('generate-text-error')).toBeNull();
+
+        // The abort-ignoring request settles late: its answer belongs to the
+        // old effective model and must not land for the new one.
+        expect(resolveSample).not.toBeNull();
+        act(() => resolveSample!(jsonResponse({ message: { content: 'late stale reply' } })));
+        await flush();
+
+        expect(byTestId('generate-text-response')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(onAccept).not.toHaveBeenCalled();
+    });
+
     it('clears the preview when the conversation or applied root changes', async () => {
         let call = 0;
         const replies = ['first reply', 'second reply'];
         const fetchMock = stubChatFetch({
-            sessions: () =>
+            conversations: () =>
                 page([
                     { id: 's1', title: 'First chat', updated_at: 2 },
                     { id: 's2', title: 'Second chat', updated_at: 1 }
                 ]),
-            threads: () => page([HOST_THREAD]),
             sample: () => {
                 const content = replies[call];
                 call += 1;
@@ -1247,14 +1683,14 @@ describe('GenerateTextDialog stale preview invalidation', () => {
             }
         });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
-        await selectFirstConversation(); // newest first → s1
+        await selectConversation(); // newest first → s1
         click(byTestId('generate-text-generate'));
         await flush();
         expect(byTestId('generate-text-response')!.textContent).toBe('first reply');
 
-        // Selecting another conversation resolves its thread and invalidates
-        // the answer produced for s1. (The search keeps focus after the first
-        // option pick, so click it to reopen the list.)
+        // Selecting another conversation invalidates the answer produced for
+        // s1. (The search keeps focus after the first option pick, so click it
+        // to reopen the list.)
         focusSearch();
         click(byTestId('generate-text-session-search'));
         click(byTestId('generate-text-session-option-1'));
@@ -1264,9 +1700,6 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         );
         expect(byTestId('generate-text-response')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
-        expect(byTestId('generate-text-thread-status')!.textContent).toBe(
-            'Thread IT2 · 4 messages'
-        );
 
         // Generate for s2, then apply a new root: the answer for the old root
         // is invalid immediately, before the new roster resolves.
@@ -1288,8 +1721,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
     it('cancels an in-flight generation when its inputs change, so no stale answer can land', async () => {
         let resolveSample: ((response: Response) => void) | null = null;
         stubChatFetch({
-            sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            threads: () => page([HOST_THREAD]),
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
             sample: () =>
                 new Promise<Response>((resolve) => {
                     // Ignores abort on purpose: a late answer must still be
@@ -1298,7 +1730,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
                 })
         });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
-        await selectFirstConversation();
+        await selectConversation();
         click(byTestId('generate-text-generate'));
         await flush();
         expect(byTestId('generate-text-stop')).not.toBeNull();
@@ -1327,7 +1759,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
 
 describe('GenerateTextDialog focus and live region', () => {
     it('focuses the root field on open, contains Tab, and restores the trigger on close', async () => {
-        stubChatFetch({ sessions: () => page([]) });
+        stubChatFetch({ conversations: () => page([]) });
         const trigger = document.createElement('button');
         trigger.textContent = 'Open generation';
         document.body.appendChild(trigger);
@@ -1384,12 +1816,11 @@ describe('GenerateTextDialog focus and live region', () => {
         (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView = scrollIntoView;
         try {
             stubChatFetch({
-                sessions: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-                threads: () => page([HOST_THREAD]),
+                conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
                 sample: () => jsonResponse({ message: { content: 'visible reply' } })
             });
             await renderDialog();
-            await selectFirstConversation();
+            await selectConversation();
 
             scrollIntoView.mockClear();
             click(byTestId('generate-text-generate'));
@@ -1418,7 +1849,7 @@ describe('GenerateTextDialog focus and live region', () => {
 
 describe('GenerateTextDialog cancel semantics', () => {
     it('Cancel closes without accepting anything', async () => {
-        stubChatFetch({ sessions: () => page([]) });
+        stubChatFetch({ conversations: () => page([]) });
         const { onAccept, onClose } = await renderDialog({ initialValue: 'untouched' });
 
         setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'changed locally');
@@ -1429,7 +1860,7 @@ describe('GenerateTextDialog cancel semantics', () => {
     });
 
     it('backdrop click closes without accepting', async () => {
-        stubChatFetch({ sessions: () => page([]) });
+        stubChatFetch({ conversations: () => page([]) });
         const { onAccept, onClose } = await renderDialog();
 
         click(byTestId('generate-text-dialog'));
@@ -1438,7 +1869,7 @@ describe('GenerateTextDialog cancel semantics', () => {
     });
 
     it('Escape dismisses without accepting', async () => {
-        stubChatFetch({ sessions: () => page([]) });
+        stubChatFetch({ conversations: () => page([]) });
         const { onAccept, onClose } = await renderDialog();
 
         pressKey(byTestId('generate-text-api-root')!, 'Escape');

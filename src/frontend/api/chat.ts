@@ -1,74 +1,83 @@
-// Chat API client for the Comfy Dashboard text-generation dialog.
+// Chat-assistant API client for the Comfy Dashboard text-generation dialog.
 //
-// WHY THIS FILE EXISTS (R1/R2): the dashboard needs to drive ONE chat
-// conversation (list sessions, pick a readable thread, sample the next reply)
-// against the harness REST surface. The harness package's browser client
-// resolves its API root ONCE at module load; this dialog must honor a root the
-// user edits inside it and re-list immediately, so every request here takes an
-// explicit root. That is also why this module does not import the harness
-// package: it is a thin, typed local client over exactly the routes the
-// dashboard uses.
+// WHY THIS FILE EXISTS: the dashboard needs exactly one browser-facing surface
+// for model-assisted generation — the chat-assistant server rooted at
+// `/v1/chat-assistant` (default listener port 5181). It must NOT touch the
+// generic harness (`/v1/harness`) or the old sessions/threads/definition
+// concepts: the chat-assistant server resolves host/entry threads internally,
+// so the client only knows conversations and models. The client is local and
+// typed instead of importing @loadscript/harness or @underload/harness: those
+// browser clients resolve their API root once at module load, while this
+// dialog honors a root the user edits and re-lists immediately.
 //
 // CONTRACT (fixed by the concurrently implemented server routes — do not
 // change one side alone):
-//   GET  {root}/sessions?harness=chat&limit=100[&cursor=…]  → SessionSummaryPage
-//   GET  {root}/sessions/{id}/threads?limit=100[&cursor=…]  → ThreadSummaryPage
-//   GET  {root}/sessions/{id}/definition                    → {definition:{entry}}
-//   POST {root}/sessions/{id}/sample                        → {…, message:{content}}
-//
-// THREAD RESOLUTION: `GET /threads` lists HOST conversations only, so a fresh
-// or seeded session may exist with no host row at all while its implicit
-// `agent:<entry>` conversation is perfectly samplable. When no readable host
-// thread exists the definition read supplies the frozen `entry`; the client
-// derives `agent:<entry>` from it (never a hardcoded agent name) and samples
-// that implicit thread. A host row is readable unless its `transcript_state`
-// is `unreadable`; idle/running rows rank above paused/stopped ones, but a
-// readable stopped/paused row is still a better target than opening the entry
-// conversation's empty history.
+//   GET   {root}/conversations?limit=100[&cursor=…] → {items,next_cursor,…}
+//         each item {id,title?,model,status,created_at,updated_at,turn_count,thread_count}
+//         `model` is the conversation's last-used/current model.
+//   GET   {root}/models → {models:string[],default_model?:string,observed_at:number}
+//   POST  {root}/conversations/{id}/sample
+//         body {messages:[{role:'user'|'assistant',content:string}],model?:string}
+//         → {conversation_id,message:{content,reasoning?,model?,usage?}}
+//   GET/PATCH {root}/conversations/{id} are supported by the server, but this
+//         client does not call them: the list supplies the summary, and a
+//         sample-time model override is ONE-SHOT (never silently PATCHed).
 //
 // PAGING: a page with `next_cursor` is followed until that field is null. The
 // loop is guarded against a repeating cursor (a broken server) and against
 // duplicate item ids across pages; neither guard truncates the first 100-item
 // page, which is the only page a small chat roster ever returns.
 //
-// ROOT RESOLUTION: `?chatApiRoot=` override beats the remembered root, which
-// beats the host-aware preset (localhost ↔ the local chat server, anything else
-// ↔ the LAN chat server). Only absolute http/https URLs and same-origin
-// absolute paths are accepted; trailing slashes are trimmed because every
-// request builder appends its own route.
+// ROOT RESOLUTION: `?chatAssistantRoot=` override beats the newly versioned
+// remembered root, which beats the host-aware preset. Only absolute http/https
+// URLs and same-origin absolute paths are accepted; trailing slashes are
+// trimmed because every request builder appends its own route.
+//
+// ROOT MIGRATION: the old `comfyDashboard:chatApiRoot` / `?chatApiRoot=` values
+// are deliberately IGNORED (never read, never rewritten). They may point at the
+// generic harness; silently reusing them would put the dashboard back on the
+// CORS-failing surface. The versioned keys are `comfyDashboard:chatAssistantRoot:v2`
+// and `?chatAssistantRoot=`.
 //
 // SAME-ORIGIN ROOT SENTINEL: `''` is the ONE internal representation of the
-// same-origin root `/`. `normalizeChatApiRoot('/')` returns it, storage keeps
-// it as an empty string, and every URL builder accepts it explicitly (a blank
-// string is otherwise an INVALID raw input). That keeps apply/persist/reload
-// and all four request builders on one policy instead of treating the root as
-// blank in the request layer.
+// same-origin root `/`. `normalizeChatAssistantRoot('/')` returns it, storage
+// keeps it as an empty string, and every URL builder accepts it explicitly (a
+// blank string is otherwise an INVALID raw input). That keeps
+// apply/persist/reload and every request builder on one policy.
 //
 // Cross-references:
-//   - src/frontend/config.ts          — the `?baseUrl=`/preset resolution this mirrors
-//   - src/frontend/config.ts (src/)   — LOCAL_AREA_NETWORK_HOST_NAME for the LAN preset
-//   - packages/underload/harness/src/engine/shared/harness-api.ts:1537,3022
-//     — SessionSummary / ThreadSummary wire fields used for deterministic selection
-//   - GenerateTextDialog.tsx          — the only consumer
+//   - src/frontend/config.ts        — getPageProtocol / isMixedContentBlocked
+//   - src/frontend/config.ts (src/) — LOCAL_AREA_NETWORK_HOST_NAME for the LAN preset
+//   - GenerateTextDialog.tsx        — the only consumer
+//   - CopyableTextarea.tsx          — the wand action that opens the dialog
 
 import { arrayEach, isNumber, isObject } from '@presource/core';
 import { LOCAL_AREA_NETWORK_HOST_NAME } from '../../config';
+import { getPageProtocol, isMixedContentBlocked } from '../config';
 
-/** localStorage key for the remembered chat API root. */
-export const CHAT_API_ROOT_STORAGE_KEY = 'comfyDashboard:chatApiRoot';
+/** localStorage key for the remembered chat-assistant root (new versioned key). */
+export const CHAT_ASSISTANT_ROOT_STORAGE_KEY = 'comfyDashboard:chatAssistantRoot:v2';
+
+/** The old ambiguous key: IGNORED on purpose (may target the generic harness). */
+export const LEGACY_CHAT_API_ROOT_STORAGE_KEY = 'comfyDashboard:chatApiRoot';
 
 /** Query-string override for one page load (mirrors `?baseUrl=`). */
-export const CHAT_API_ROOT_PARAM = 'chatApiRoot';
+export const CHAT_ASSISTANT_ROOT_PARAM = 'chatAssistantRoot';
 
-/** Page size sent to both list routes (100 is the harness page maximum). */
+/** The old ambiguous query parameter: IGNORED on purpose. */
+export const LEGACY_CHAT_API_ROOT_PARAM = 'chatApiRoot';
+
+/** localStorage key for the explicit dashboard model override. */
+export const CHAT_ASSISTANT_MODEL_STORAGE_KEY = 'comfyDashboard:chatAssistantModel:v1';
+
+/** Default chat-assistant listener port. */
+export const CHAT_ASSISTANT_PORT = 5181;
+
+/** Fixed route root the browser-facing client appends its calls to. */
+export const CHAT_ASSISTANT_PATH = '/v1/chat-assistant';
+
+/** Page size sent to the list route (100 is the server page maximum). */
 export const CHAT_PAGE_LIMIT = 100;
-
-/**
- * Prefix of an implicit agent conversation id. Kept local instead of importing
- * the harness package so this thin client stays dependency-free; the server's
- * `THREAD_AGENT_PREFIX` is the other half of the same wire fact.
- */
-export const CHAT_THREAD_AGENT_PREFIX = 'agent:';
 
 /**
  * Hard stop for a server that keeps answering novel cursors forever. The cycle
@@ -77,49 +86,31 @@ export const CHAT_THREAD_AGENT_PREFIX = 'agent:';
  */
 export const CHAT_MAX_PAGES = 500;
 
-// Host-aware presets, matching the chat deployment's own root: the loopback
-// chat server for a localhost page, the LAN chat server for every other host.
-// Plain http mirrors the backend (no TLS listener of its own).
-export const CHAT_LOCALHOST_API_ROOT = 'http://localhost:5181/v1/harness';
-export const CHAT_LAN_API_ROOT = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:5181/v1/harness`;
+// Host-aware presets. A loopback dashboard talks to the loopback chat-assistant
+// listener through 127.0.0.1 (the chat server's default bind address); any
+// other same-host deployment uses the page hostname on the chat port. The LAN
+// preset survives only as the GitHub-Pages/no-window fallback, because a
+// github.io page has no same-host server. Plain http mirrors the backend (the
+// chat-assistant listener has no TLS listener of its own).
+export const CHAT_ASSISTANT_LOCALHOST_ROOT = `http://127.0.0.1:${CHAT_ASSISTANT_PORT}${CHAT_ASSISTANT_PATH}`;
+export const CHAT_ASSISTANT_LAN_ROOT = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:${CHAT_ASSISTANT_PORT}${CHAT_ASSISTANT_PATH}`;
 
 // ── Wire types ───────────────────────────────────────────────────────────────
 
 /**
  * One conversation as the dashboard uses it. Only the fields the UI reads are
- * typed; the server's summary is wider (harness, status, counters) and unknown
- * fields are intentionally dropped so a server addition cannot leak into state.
+ * typed; unknown fields are intentionally dropped so a server addition cannot
+ * leak into state. `model` is the conversation's last-used/current model.
  */
-export type ChatSessionSummary = {
+export type ChatConversationSummary = {
     id: string;
     title?: string;
-    harness?: string;
-    status?: string;
     model?: string;
+    status?: string;
     created_at?: number;
     updated_at?: number;
     turn_count?: number;
     thread_count?: number;
-};
-
-/** One host conversation row — the fields that pick the best thread. */
-export type ChatThreadSummary = {
-    id: string;
-    agent?: string;
-    origin?: 'agent' | 'host';
-    status?: 'idle' | 'running' | 'paused' | 'stopped';
-    sequence?: number;
-    label?: string;
-    message_count?: number;
-    chars?: number;
-    has_transcript?: boolean;
-    transcript_state?: 'ok' | 'unreadable';
-    transcript_error?: string;
-};
-
-/** The frozen definition fields this dialog needs: only the routing entry. */
-export type ChatSessionDefinition = {
-    entry: string;
 };
 
 /** One entry appended by the client; the dialog owns the whole array. */
@@ -128,14 +119,20 @@ export type ChatMessageInput = {
     content: string;
 };
 
-/** The generated reply returned by `POST /sessions/{id}/sample`. */
+/** The generated reply returned by `POST /conversations/{id}/sample`. */
 export type ChatSampleResponse = {
-    sessionId: string;
-    threadId: string;
+    conversationId: string;
     content: string;
     reasoning?: string;
     model?: string;
     usage?: Record<string, unknown>;
+};
+
+/** Decoded `GET /models`: the ids the operator allows plus an optional default. */
+export type ChatModelCatalog = {
+    models: string[];
+    defaultModel?: string;
+    observedAt?: number;
 };
 
 /** Injectable fetch/signal so tests never touch the network. */
@@ -151,13 +148,14 @@ export type ChatRequestOptions = {
  * target.
  *
  * Accepted:
- *   - absolute http/https URLs with a non-empty host (`http://h:5181/v1/harness`)
- *   - same-origin absolute paths (`/v1/harness`, or `/` normalized to '')
+ *   - absolute http/https URLs with a non-empty host
+ *     (`http://127.0.0.1:5181/v1/chat-assistant`)
+ *   - same-origin absolute paths (`/v1/chat-assistant`, or `/` normalized to '')
  * Rejected: other schemes, missing hosts, protocol-relative `//host`, query or
  * hash fragments, and blank input. The result never ends in '/': request
- * builders append `/sessions…` themselves.
+ * builders append `/conversations…` themselves.
  */
-export const normalizeChatApiRoot = (raw: string): string | null => {
+export const normalizeChatAssistantRoot = (raw: string): string | null => {
     const trimmed = raw.trim();
     if (trimmed.length === 0) return null;
 
@@ -191,54 +189,54 @@ const chatStorage = (): Storage | null => {
     }
 };
 
-/** The `?chatApiRoot=` override when it is valid, else null. */
-export const resolveChatApiRootOverride = (search?: string): string | null => {
+/** The `?chatAssistantRoot=` override when it is valid, else null. */
+export const resolveChatAssistantRootOverride = (search?: string): string | null => {
     const source = search ?? (typeof window === 'undefined' ? '' : window.location.search);
-    const raw = new URLSearchParams(source).get(CHAT_API_ROOT_PARAM);
-    return raw === null ? null : normalizeChatApiRoot(raw);
+    const raw = new URLSearchParams(source).get(CHAT_ASSISTANT_ROOT_PARAM);
+    return raw === null ? null : normalizeChatAssistantRoot(raw);
 };
 
 /**
  * The remembered root, or null when absent/invalid/unreadable. A stored empty
  * string is a real value: it means "same origin" (the user saved `/`).
+ * The legacy `comfyDashboard:chatApiRoot` key is never read.
  */
-export const readStoredChatApiRoot = (): string | null => {
+export const readStoredChatAssistantRoot = (): string | null => {
     const storage = chatStorage();
     if (storage === null) return null;
     let raw: string | null;
     try {
-        raw = storage.getItem(CHAT_API_ROOT_STORAGE_KEY);
+        raw = storage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY);
     } catch {
         // Storage can exist but refuse reads (Safari private mode / disabled).
         return null;
     }
     if (raw === null) return null;
     if (raw === '') return '';
-    return normalizeChatApiRoot(raw);
+    return normalizeChatAssistantRoot(raw);
 };
 
 /** Persistence outcome: the usable root plus whether the browser remembered it. */
-export type ChatApiRootSaveResult = {
+export type ChatRootSaveResult = {
     root: string;
     stored: boolean;
 };
 
 /**
- * Persist one root. Returns null when the input is invalid (nothing is
- * written). `stored` distinguishes a real write from the same-origin sentinel
- * `''` (which is legal and stored as an empty string) and from a denied/quota
- * failure: the dialog still uses the root in memory, but must not claim it was
- * saved when the storage write did not happen.
+ * Persist one root under the versioned chat-assistant key. Returns null when
+ * the input is invalid (nothing is written). `stored` distinguishes a real
+ * write from the same-origin sentinel `''` (which is legal and stored as an
+ * empty string) and from a denied/quota failure.
  */
-export const persistChatApiRoot = (root: string): ChatApiRootSaveResult | null => {
+export const persistChatAssistantRoot = (root: string): ChatRootSaveResult | null => {
     // '' is the internal same-origin sentinel; normalize() rejects blank RAW
     // input, so the sentinel is handled before that guard.
-    const normalized = root === '' ? '' : normalizeChatApiRoot(root);
+    const normalized = root === '' ? '' : normalizeChatAssistantRoot(root);
     if (normalized === null) return null;
     const storage = chatStorage();
     if (storage === null) return { root: normalized, stored: false };
     try {
-        storage.setItem(CHAT_API_ROOT_STORAGE_KEY, normalized);
+        storage.setItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY, normalized);
         return { root: normalized, stored: true };
     } catch {
         // Quota/denied storage — the in-memory selection in the dialog is the
@@ -247,15 +245,198 @@ export const persistChatApiRoot = (root: string): ChatApiRootSaveResult | null =
     }
 };
 
-/** The host-aware preset (localhost pages stay on loopback). */
-export const defaultChatApiRoot = (hostname?: string): string => {
-    const host = hostname ?? (typeof window === 'undefined' ? '' : window.location.hostname);
-    return host === 'localhost' ? CHAT_LOCALHOST_API_ROOT : CHAT_LAN_API_ROOT;
+/** Loopback page hosts whose chat traffic must stay on the loopback listener. */
+const LOOPBACK_PAGE_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
+
+/** GitHub Pages has no same-host server, so it keeps the operator LAN preset. */
+const isGithubPagesHost = (host: string): boolean =>
+    host === 'github.io' || host.endsWith('.github.io');
+
+/** The host-aware preset (loopback pages stay on loopback). */
+export const defaultChatAssistantRoot = (hostname?: string): string => {
+    const host = (
+        hostname ?? (typeof window === 'undefined' ? '' : window.location.hostname)
+    ).toLowerCase();
+    // No window (SSR/test import) or GitHub Pages: the operator LAN fallback.
+    if (host.length === 0 || isGithubPagesHost(host)) return CHAT_ASSISTANT_LAN_ROOT;
+    if (LOOPBACK_PAGE_HOSTS.has(host)) return CHAT_ASSISTANT_LOCALHOST_ROOT;
+    // Normal same-host deployment: same hostname, chat-assistant port.
+    return `http://${host}:${CHAT_ASSISTANT_PORT}${CHAT_ASSISTANT_PATH}`;
 };
 
 /** The root the dialog starts with: override → remembered → preset. */
-export const resolveChatApiRoot = (hostname?: string, search?: string): string =>
-    resolveChatApiRootOverride(search) ?? readStoredChatApiRoot() ?? defaultChatApiRoot(hostname);
+export const resolveChatAssistantRoot = (hostname?: string, search?: string): string =>
+    resolveChatAssistantRootOverride(search) ??
+    readStoredChatAssistantRoot() ??
+    defaultChatAssistantRoot(hostname);
+
+// ── Model override persistence ───────────────────────────────────────────────
+
+/**
+ * The explicit dashboard model override, or '' when none is set. This value is
+ * separate from any conversation/model-catalog default: those are derived on
+ * every render and are NEVER written to storage by reading them.
+ */
+export const readStoredChatAssistantModel = (): string => {
+    const storage = chatStorage();
+    if (storage === null) return '';
+    let raw: string | null;
+    try {
+        raw = storage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY);
+    } catch {
+        return '';
+    }
+    if (raw === null) return '';
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : '';
+};
+
+/**
+ * Persist the explicit override. A blank model REMOVES the key: the dialog's
+ * "Use conversation model" reset is exactly this operation, so an empty
+ * override can never linger as a global default.
+ */
+export const persistChatAssistantModel = (model: string): string => {
+    const trimmed = model.trim();
+    const storage = chatStorage();
+    if (storage === null) return trimmed;
+    try {
+        if (trimmed.length === 0) {
+            storage.removeItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY);
+        } else {
+            storage.setItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY, trimmed);
+        }
+    } catch {
+        // Denied/quota storage: the in-dialog value still applies; persistence
+        // is best-effort and the next dialog simply starts without it.
+    }
+    return trimmed;
+};
+
+/** Remove the explicit override (the reset action's storage half). */
+export const clearStoredChatAssistantModel = (): void => {
+    persistChatAssistantModel('');
+};
+
+// ── Root problem diagnostics ─────────────────────────────────────────────────
+
+/** Show the same-origin root as '/' rather than an empty string. */
+export const displayChatAssistantRoot = (root: string): string => (root === '' ? '/' : root);
+
+/** Pathname of a normalized root, without origin. */
+const chatRootPathname = (root: string): string => {
+    if (root === '' || root.startsWith('/')) return root;
+    try {
+        return new URL(root).pathname;
+    } catch {
+        return root;
+    }
+};
+
+/**
+ * True for a root that targets the OLD generic harness surface. Those roots
+ * answer `/sessions…`, not `/conversations…`, so they are a configuration
+ * error — never silently probed or migrated.
+ */
+export const isGenericHarnessChatRoot = (root: string): boolean => {
+    const normalized = root === '' ? '' : normalizeChatAssistantRoot(root);
+    if (normalized === null) return false;
+    return /(^|\/)v1\/harness(\/|$)/.test(chatRootPathname(normalized));
+};
+
+/** The chat-assistant equivalent of a configured root (for error copy). */
+const chatAssistantRootSuggestion = (root: string): string => {
+    if (root === '' || root.startsWith('/')) return CHAT_ASSISTANT_PATH;
+    try {
+        return `${new URL(root).origin}${CHAT_ASSISTANT_PATH}`;
+    } catch {
+        return CHAT_ASSISTANT_LOCALHOST_ROOT;
+    }
+};
+
+/** Hostname of a mixed-content target (for error copy). */
+const mixedContentHost = (root: string): string => {
+    try {
+        return new URL(root).hostname;
+    } catch {
+        return root;
+    }
+};
+
+/** The exact server-side allowlist variable operators must configure. */
+export const CHAT_ASSISTANT_ALLOWED_ORIGINS = 'CHAT_ASSISTANT_ALLOWED_ORIGINS';
+
+/** The exact server-side bind variable operators must configure on a LAN. */
+export const CHAT_ASSISTANT_HOST_VARIABLE = 'CHAT_ASSISTANT_HOST';
+
+/**
+ * Explain why a configured root cannot work, or null when it is plausible.
+ *
+ *   1. Generic `/v1/harness` roots: the dashboard's only chat surface is the
+ *      chat-assistant routes, so name the replacement directly.
+ *   2. HTTPS page + plain-http non-loopback root: browsers block this as
+ *      mixed content, which commonly surfaces as a bare CORS-looking fetch
+ *      failure. Name the real cause and both fixes.
+ */
+export const chatAssistantRootProblem = (
+    root: string,
+    pageProtocol: string
+): string | null => {
+    const normalized = root === '' ? '' : normalizeChatAssistantRoot(root);
+    if (normalized === null) return null;
+
+    if (isGenericHarnessChatRoot(normalized)) {
+        return (
+            `This root targets the generic harness (/v1/harness). The dashboard only ` +
+            `uses the chat-assistant server: enter ${chatAssistantRootSuggestion(normalized)} ` +
+            `(port ${CHAT_ASSISTANT_PORT}, path ${CHAT_ASSISTANT_PATH}).`
+        );
+    }
+
+    if (isMixedContentBlocked(normalized, pageProtocol)) {
+        return (
+            `This page is served over HTTPS, so the browser blocks plain-http requests to ` +
+            `${mixedContentHost(normalized)} (often reported as a CORS error). Use an HTTPS ` +
+            `chat-assistant root (a TLS proxy or tunnel in front of port ${CHAT_ASSISTANT_PORT}), ` +
+            `or open the dashboard over HTTP.`
+        );
+    }
+
+    return null;
+};
+
+/**
+ * The generic "what to check" tail for a transport failure.
+ *
+ * A browser fetch failure that looks like CORS has TWO independent possible
+ * causes and both must be named: the exact page origin may be missing from the
+ * server allowlist (cross-origin authorization), or the listener may simply be
+ * bound to an interface the dashboard cannot reach (LAN reachability). Adding
+ * the origin to the allowlist never fixes an unreachable bind, so the hint
+ * states both variables instead of implying the allowlist is the only check.
+ */
+export const chatAssistantServerHint = (): string =>
+    `Check that the chat-assistant server is running on port ${CHAT_ASSISTANT_PORT} ` +
+    `and that the root ends with ${CHAT_ASSISTANT_PATH}. A page served from a different ` +
+    `origin must have its exact origin listed in ${CHAT_ASSISTANT_ALLOWED_ORIGINS} on the ` +
+    `server; a dashboard reaching the server over the LAN also requires the server to bind ` +
+    `a reachable interface with ${CHAT_ASSISTANT_HOST_VARIABLE}=0.0.0.0 — the allowlist ` +
+    `alone cannot make an unreachable listener answer.`;
+
+/**
+ * Turn a fetch-level failure into an actionable message. Called only when the
+ * request never produced a response (network/CORS/mixed-content); abort errors
+ * are propagated untouched by the caller.
+ */
+export const describeChatAssistantTransportError = (
+    root: string,
+    action: string,
+    pageProtocol: string
+): string => {
+    const base = `${action}: could not reach the chat-assistant server at ${displayChatAssistantRoot(root)}.`;
+    const problem = chatAssistantRootProblem(root, pageProtocol);
+    return problem === null ? `${base} ${chatAssistantServerHint()}` : `${base} ${problem}`;
+};
 
 // ── URL builders ─────────────────────────────────────────────────────────────
 
@@ -263,13 +444,15 @@ export const resolveChatApiRoot = (hostname?: string, search?: string): string =
  * Normalize the root for URL building; throws on an unusable root.
  *
  * The same-origin sentinel `''` is accepted here even though blank RAW input is
- * rejected by `normalizeChatApiRoot`: appending `/sessions…` to `''` produces
- * the correct same-origin URL, which is exactly what a stored/applied `/` means.
+ * rejected by `normalizeChatAssistantRoot`: appending `/conversations…` to `''`
+ * produces the correct same-origin URL, which is exactly what a saved `/` means.
  */
 const chatApiBase = (apiRoot: string): string => {
     if (apiRoot === '') return '';
-    const normalized = normalizeChatApiRoot(apiRoot);
-    if (normalized === null) throw new Error('The chat API root is not a valid http(s) URL or same-origin path.');
+    const normalized = normalizeChatAssistantRoot(apiRoot);
+    if (normalized === null) {
+        throw new Error('The chat-assistant root is not a valid http(s) URL or same-origin path.');
+    }
     return normalized;
 };
 
@@ -277,76 +460,41 @@ const chatApiBase = (apiRoot: string): string => {
 const withChatCursor = (url: string, cursor: string | null): string =>
     cursor === null ? url : `${url}&cursor=${encodeURIComponent(cursor)}`;
 
-/** `GET {root}/sessions?harness=chat&limit=100[&cursor=…]`. */
-export const chatSessionsUrl = (apiRoot: string, cursor: string | null = null): string =>
-    withChatCursor(`${chatApiBase(apiRoot)}/sessions?harness=chat&limit=${CHAT_PAGE_LIMIT}`, cursor);
-
-/** `GET {root}/sessions/{id}/threads?limit=100[&cursor=…]`. */
-export const chatThreadsUrl = (
-    apiRoot: string,
-    sessionId: string,
-    cursor: string | null = null
-): string =>
+/** `GET {root}/conversations?limit=100[&cursor=…]`. */
+export const chatConversationsUrl = (apiRoot: string, cursor: string | null = null): string =>
     withChatCursor(
-        `${chatApiBase(apiRoot)}/sessions/${encodeURIComponent(sessionId)}/threads?limit=${CHAT_PAGE_LIMIT}`,
+        `${chatApiBase(apiRoot)}/conversations?limit=${CHAT_PAGE_LIMIT}`,
         cursor
     );
 
-/** `GET {root}/sessions/{id}/definition`. */
-export const chatSessionDefinitionUrl = (apiRoot: string, sessionId: string): string =>
-    `${chatApiBase(apiRoot)}/sessions/${encodeURIComponent(sessionId)}/definition`;
+/** `GET {root}/models`. */
+export const chatModelsUrl = (apiRoot: string): string => `${chatApiBase(apiRoot)}/models`;
 
-/** `POST {root}/sessions/{id}/sample`. */
-export const chatSampleUrl = (apiRoot: string, sessionId: string): string =>
-    `${chatApiBase(apiRoot)}/sessions/${encodeURIComponent(sessionId)}/sample`;
+/** `POST {root}/conversations/{id}/sample`. */
+export const chatSampleUrl = (apiRoot: string, conversationId: string): string =>
+    `${chatApiBase(apiRoot)}/conversations/${encodeURIComponent(conversationId)}/sample`;
 
 // ── Wire parsing ─────────────────────────────────────────────────────────────
 
 /** Skip malformed rows rather than failing the whole list on one bad record. */
-const parseChatSessionSummary = (value: unknown): ChatSessionSummary | null => {
+const parseChatConversationSummary = (value: unknown): ChatConversationSummary | null => {
     if (!isObject(value)) return null;
     const record = value as Record<string, unknown>;
     if (typeof record.id !== 'string' || record.id.length === 0) return null;
 
-    const session: ChatSessionSummary = { id: record.id };
-    if (typeof record.title === 'string') session.title = record.title;
-    if (typeof record.harness === 'string') session.harness = record.harness;
-    if (typeof record.status === 'string') session.status = record.status;
-    if (typeof record.model === 'string') session.model = record.model;
-    if (isNumber(record.created_at)) session.created_at = record.created_at;
-    if (isNumber(record.updated_at)) session.updated_at = record.updated_at;
-    if (isNumber(record.turn_count)) session.turn_count = record.turn_count;
-    if (isNumber(record.thread_count)) session.thread_count = record.thread_count;
-    return session;
-};
-
-/** Same rule as sessions: one malformed thread row never fails the roster. */
-const parseChatThreadSummary = (value: unknown): ChatThreadSummary | null => {
-    if (!isObject(value)) return null;
-    const record = value as Record<string, unknown>;
-    if (typeof record.id !== 'string' || record.id.length === 0) return null;
-
-    const thread: ChatThreadSummary = { id: record.id };
-    if (typeof record.agent === 'string') thread.agent = record.agent;
-    if (record.origin === 'agent' || record.origin === 'host') thread.origin = record.origin;
-    if (
-        record.status === 'idle' ||
-        record.status === 'running' ||
-        record.status === 'paused' ||
-        record.status === 'stopped'
-    ) {
-        thread.status = record.status;
+    const conversation: ChatConversationSummary = { id: record.id };
+    if (typeof record.title === 'string') conversation.title = record.title;
+    // `model` is the conversation's last-used model. Blank means "not set";
+    // the dialog then falls back to the catalog/default chain.
+    if (typeof record.model === 'string' && record.model.trim().length > 0) {
+        conversation.model = record.model;
     }
-    if (isNumber(record.sequence)) thread.sequence = record.sequence;
-    if (typeof record.label === 'string') thread.label = record.label;
-    if (isNumber(record.message_count)) thread.message_count = record.message_count;
-    if (isNumber(record.chars)) thread.chars = record.chars;
-    if (typeof record.has_transcript === 'boolean') thread.has_transcript = record.has_transcript;
-    if (record.transcript_state === 'ok' || record.transcript_state === 'unreadable') {
-        thread.transcript_state = record.transcript_state;
-    }
-    if (typeof record.transcript_error === 'string') thread.transcript_error = record.transcript_error;
-    return thread;
+    if (typeof record.status === 'string') conversation.status = record.status;
+    if (isNumber(record.created_at)) conversation.created_at = record.created_at;
+    if (isNumber(record.updated_at)) conversation.updated_at = record.updated_at;
+    if (isNumber(record.turn_count)) conversation.turn_count = record.turn_count;
+    if (isNumber(record.thread_count)) conversation.thread_count = record.thread_count;
+    return conversation;
 };
 
 /** One decoded page: valid rows plus the raw next-cursor (null at the end). */
@@ -384,14 +532,69 @@ const readChatPage = <T>(
     };
 };
 
+/**
+ * Decode `GET /models`. `models` MUST be an array (missing is a contract
+ * violation); malformed entries and duplicates are skipped so one bad id never
+ * breaks the whole catalog. A blank `default_model` is treated as absent.
+ */
+export const parseChatModelCatalog = (value: unknown): ChatModelCatalog => {
+    if (!isObject(value)) {
+        throw new Error('The chat API returned an invalid model catalog response.');
+    }
+    const record = value as Record<string, unknown>;
+    if (!Array.isArray(record.models)) {
+        throw new Error('The chat API returned an invalid model catalog response.');
+    }
+
+    const models: string[] = [];
+    const seen = new Set<string>();
+    arrayEach(record.models, ({ value: entry }) => {
+        if (typeof entry !== 'string') return;
+        if (entry.trim().length === 0) return;
+        if (seen.has(entry)) return;
+        seen.add(entry);
+        models.push(entry);
+    });
+
+    const catalog: ChatModelCatalog = { models };
+    if (typeof record.default_model === 'string' && record.default_model.trim().length > 0) {
+        catalog.defaultModel = record.default_model;
+    }
+    if (isNumber(record.observed_at)) catalog.observedAt = record.observed_at;
+    return catalog;
+};
+
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
+/** True for an aborted request (DOMException in browsers, Error in tests). */
+const isAbortError = (error: unknown): boolean =>
+    (typeof DOMException !== 'undefined' &&
+        error instanceof DOMException &&
+        error.name === 'AbortError') ||
+    (error instanceof Error && error.name === 'AbortError');
+
 /**
- * Read the harness error envelope (`{ error: { message } }`, also tolerating a
+ * Read the server error envelope (`{ error: { message } }`, also tolerating a
  * bare `{ error: string }` / `{ message: string }`). The status-based fallback
- * keeps malformed bodies from hiding the HTTP outcome.
+ * keeps malformed bodies from hiding the HTTP outcome. A 404/405 from a legacy
+ * harness root is replaced by the actionable root explanation instead of a bare
+ * status print.
  */
-const chatResponseError = async (response: Response, action: string): Promise<Error> => {
+const chatResponseError = async (
+    response: Response,
+    root: string,
+    action: string
+): Promise<Error> => {
+    if (
+        isGenericHarnessChatRoot(root) &&
+        (response.status === 404 || response.status === 405)
+    ) {
+        return new Error(
+            chatAssistantRootProblem(root, getPageProtocol()) ??
+                `${action} (HTTP ${response.status})`
+        );
+    }
+
     let message = `${action} (HTTP ${response.status})`;
     try {
         const data = await response.json();
@@ -400,9 +603,16 @@ const chatResponseError = async (response: Response, action: string): Promise<Er
             const error = record.error;
             if (typeof error === 'string' && error.length > 0) {
                 message = error;
-            } else if (isObject(error) && typeof error.message === 'string' && error.message.length > 0) {
+            } else if (
+                isObject(error) &&
+                typeof error.message === 'string' &&
+                error.message.length > 0
+            ) {
                 message = error.message;
-            } else if (typeof record.message === 'string' && record.message.length > 0) {
+            } else if (
+                typeof record.message === 'string' &&
+                record.message.length > 0
+            ) {
                 message = record.message;
             }
         }
@@ -412,16 +622,29 @@ const chatResponseError = async (response: Response, action: string): Promise<Er
     return new Error(message);
 };
 
-/** Fetch and decode one JSON response, mapping transport/contract errors. */
+/**
+ * Fetch and decode one JSON response, mapping transport failures (network,
+ * CORS, mixed content) to actionable text and contract errors to the action.
+ */
 const chatRequestJson = async (
     url: string,
+    root: string,
     init: RequestInit,
     options: ChatRequestOptions | undefined,
     action: string
 ): Promise<unknown> => {
     const fetchImpl = options?.fetchImpl ?? fetch;
-    const response = await fetchImpl(url, { ...init, signal: options?.signal });
-    if (!response.ok) throw await chatResponseError(response, action);
+    let response: Response;
+    try {
+        response = await fetchImpl(url, { ...init, signal: options?.signal });
+    } catch (error) {
+        // Aborts propagate untouched so callers can ignore cancelled lookups.
+        if (options?.signal?.aborted || isAbortError(error)) throw error;
+        throw new Error(
+            describeChatAssistantTransportError(root, action, getPageProtocol())
+        );
+    }
+    if (!response.ok) throw await chatResponseError(response, root, action);
     try {
         return await response.json();
     } catch {
@@ -437,6 +660,7 @@ const chatRequestJson = async (
 const fetchChatPages = async <T extends { id: string }>(
     buildUrl: (cursor: string | null) => string,
     options: ChatRequestOptions | undefined,
+    root: string,
     action: string,
     label: string,
     parse: (row: unknown) => T | null
@@ -447,7 +671,13 @@ const fetchChatPages = async <T extends { id: string }>(
     let cursor: string | null = null;
 
     for (let page = 0; page < CHAT_MAX_PAGES; page += 1) {
-        const decoded = await chatRequestJson(buildUrl(cursor), { method: 'GET' }, options, action);
+        const decoded = await chatRequestJson(
+            buildUrl(cursor),
+            root,
+            { method: 'GET' },
+            options,
+            action
+        );
         const pageData = readChatPage(decoded, label, parse);
 
         arrayEach(pageData.items, ({ value: item }) => {
@@ -467,200 +697,64 @@ const fetchChatPages = async <T extends { id: string }>(
 
 // ── Public reads ─────────────────────────────────────────────────────────────
 
-/** Sort sessions most-recently-updated first; id breaks ties deterministically. */
-export const sortChatSessions = (sessions: ChatSessionSummary[]): ChatSessionSummary[] =>
-    [...sessions].sort((a, b) => {
+/** Sort conversations most-recently-updated first; id breaks ties deterministically. */
+export const sortChatConversations = (
+    conversations: ChatConversationSummary[]
+): ChatConversationSummary[] =>
+    [...conversations].sort((a, b) => {
         const aUpdated = a.updated_at ?? a.created_at ?? 0;
         const bUpdated = b.updated_at ?? b.created_at ?? 0;
         if (aUpdated !== bUpdated) return bUpdated - aUpdated;
         return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
 
-/** Display label for one session row: its title, else the stable id. */
-export const chatSessionLabel = (session: ChatSessionSummary): string => {
-    const title = session.title?.trim();
-    return title && title.length > 0 ? title : session.id;
+/** Display label for one conversation row: its title, else the stable id. */
+export const chatConversationLabel = (conversation: ChatConversationSummary): string => {
+    const title = conversation.title?.trim();
+    return title && title.length > 0 ? title : conversation.id;
 };
 
-/** Display label for one thread row: its stable agent-prefixed label, else id. */
-export const chatThreadLabel = (thread: ChatThreadSummary): string => {
-    const label = thread.label?.trim();
-    return label && label.length > 0 ? label : thread.id;
-};
-
-/** Load the chat sessions, paging safely, ordered for the dropdown. */
-export const fetchChatSessions = async (
+/** Load the chat conversations, paging safely, ordered for the dropdown. */
+export const fetchChatConversations = async (
     apiRoot: string,
     options?: ChatRequestOptions
-): Promise<ChatSessionSummary[]> => {
-    const sessions = await fetchChatPages(
-        (cursor) => chatSessionsUrl(apiRoot, cursor),
+): Promise<ChatConversationSummary[]> => {
+    const conversations = await fetchChatPages(
+        (cursor) => chatConversationsUrl(apiRoot, cursor),
         options,
+        apiRoot,
         'Failed to load chat conversations',
         'conversations',
-        parseChatSessionSummary
+        parseChatConversationSummary
     );
-    return sortChatSessions(sessions);
+    return sortChatConversations(conversations);
 };
 
-/**
- * Choose the best readable HOST conversation to sample into.
- *
- * Eligibility: any HOST row whose stored transcript is readable (a row without
- * `transcript_state` is readable). The implicit `agent` row is never chosen
- * here — it is the definition fallback's job in `resolveChatThread`.
- *
- * Ranking is deterministic:
- *   0. idle/running rows before paused/stopped (a live conversation is the
- *      most representative target, but the no-write sample route can still
- *      read a stopped/paused transcript, so those rows are NOT discarded),
- *   1. a thread that already has recorded messages before an empty one,
- *   2. newest `sequence`, then id.
- * Rows with an unreadable transcript answer null; `resolveChatThread` reports
- * that state honestly instead of calling it a missing live thread.
- */
-export const selectChatThread = (
-    threads: ChatThreadSummary[]
-): ChatThreadSummary | null => {
-    const readableHosts = threads.filter(
-        (thread) => thread.origin !== 'agent' && thread.transcript_state !== 'unreadable'
-    );
-    if (readableHosts.length === 0) return null;
-
-    // Live rows outrank paused/stopped ones regardless of message counts.
-    const statusRank = (thread: ChatThreadSummary): number =>
-        thread.status === 'idle' || thread.status === 'running' ? 0 : 1;
-    const messageRank = (thread: ChatThreadSummary): number =>
-        (thread.message_count ?? 0) > 0 ? 0 : 1;
-
-    return readableHosts.sort((a, b) => {
-        const statusDelta = statusRank(a) - statusRank(b);
-        if (statusDelta !== 0) return statusDelta;
-        const messageDelta = messageRank(a) - messageRank(b);
-        if (messageDelta !== 0) return messageDelta;
-        const sequenceDelta = (b.sequence ?? 0) - (a.sequence ?? 0);
-        if (sequenceDelta !== 0) return sequenceDelta;
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    })[0];
-};
-
-/** Load every thread row for one session, paging safely. */
-export const fetchChatThreads = async (
+/** Load the model catalog exposed by `GET /models`. */
+export const fetchChatModelCatalog = async (
     apiRoot: string,
-    sessionId: string,
     options?: ChatRequestOptions
-): Promise<ChatThreadSummary[]> =>
-    fetchChatPages(
-        (cursor) => chatThreadsUrl(apiRoot, sessionId, cursor),
-        options,
-        'Failed to load chat threads',
-        'threads',
-        parseChatThreadSummary
-    );
-
-/**
- * Decode `GET /sessions/{id}/definition`. Only the frozen routing `entry` is
- * needed; the rest of the definition resource is intentionally ignored.
- */
-export const parseChatSessionDefinition = (value: unknown): ChatSessionDefinition => {
-    if (!isObject(value)) {
-        throw new Error('The chat API returned an invalid session definition response.');
-    }
-    const definition = (value as Record<string, unknown>).definition;
-    if (!isObject(definition)) {
-        throw new Error('The chat API returned an invalid session definition response.');
-    }
-    const entry = (definition as Record<string, unknown>).entry;
-    if (typeof entry !== 'string' || entry.trim().length === 0) {
-        throw new Error('The chat API returned an invalid session definition response.');
-    }
-    return { entry };
-};
-
-/** `GET {root}/sessions/{id}/definition` — the entry fallback's data source. */
-export const fetchChatSessionDefinition = async (
-    apiRoot: string,
-    sessionId: string,
-    options?: ChatRequestOptions
-): Promise<ChatSessionDefinition> =>
-    parseChatSessionDefinition(
+): Promise<ChatModelCatalog> =>
+    parseChatModelCatalog(
         await chatRequestJson(
-            chatSessionDefinitionUrl(apiRoot, sessionId),
+            chatModelsUrl(apiRoot),
+            apiRoot,
             { method: 'GET' },
             options,
-            'Failed to load the chat session definition'
+            'Failed to load chat models'
         )
     );
-
-/** One implicit conversation derived from the session's frozen `entry` agent. */
-const entryThreadOf = (entry: string): ChatThreadSummary => ({
-    id: `${CHAT_THREAD_AGENT_PREFIX}${entry}`,
-    origin: 'agent',
-    agent: entry,
-    status: 'idle',
-    transcript_state: 'ok'
-});
-
-/**
- * Resolve the conversation thread to sample into.
- *
- * 1. Prefer the best readable HOST row (`selectChatThread`: live first, then
- *    readable paused/stopped).
- * 2. A host roster with ANY unreadable row is a hard stop. The selected chat
- *    has real host history that cannot be read; falling back to the implicit
- *    `agent:<entry>` conversation would silently sample the wrong history. The
- *    thrown message names the row's provided `transcript_error`/state, and the
- *    definition is never fetched (V4 proved the old code bypassed it).
- * 3. Only a genuinely empty HOST roster (fresh/entry-only/seeded chat) may read
- *    the session definition and sample `agent:<entry>`. `GET /threads` is
- *    host-only, so this is the only way such a session can generate.
- * 4. Never fall back to a fabricated agent name: the entry comes from the
- *    frozen definition or the call fails with the real error.
- *
- * Aborts propagate untouched so callers can ignore cancelled lookups.
- */
-export const resolveChatThread = async (
-    apiRoot: string,
-    sessionId: string,
-    options?: ChatRequestOptions
-): Promise<ChatThreadSummary> => {
-    const threads = await fetchChatThreads(apiRoot, sessionId, options);
-    const thread = selectChatThread(threads);
-    if (thread !== null) return thread;
-
-    // Unreadable host rows are checked BEFORE the definition lookup so even a
-    // successful definition response cannot become a bypass. Readable
-    // stopped/paused rows still win above; agent-only and empty rosters reach
-    // the sanctioned fallback below.
-    const unreadable = threads.filter(
-        (row) => row.origin !== 'agent' && row.transcript_state === 'unreadable'
-    );
-    if (unreadable.length > 0) {
-        // Name the real blocker: the per-row transcript error when the server
-        // provided one, else the state itself. No definition request is made.
-        const reason = unreadable[0].transcript_error?.trim();
-        throw new Error(
-            `This conversation has host threads with unreadable transcripts` +
-                `${reason && reason.length > 0 ? ` (${reason})` : ' (transcript state: unreadable)'}; ` +
-                `no readable host conversation is available to sample.`
-        );
-    }
-
-    // Definition lookup is the sanctioned fallback for entry-only sessions.
-    const definition = await fetchChatSessionDefinition(apiRoot, sessionId, options);
-    return entryThreadOf(definition.entry);
-};
 
 // ── Generation ───────────────────────────────────────────────────────────────
 
 /**
  * Decode the sample response. Only `message.content` is required; reasoning,
- * model and usage are optional metadata the server may omit.
+ * model and usage are optional metadata the server may omit. The conversation
+ * id falls back to what the caller requested when the server omits its echo.
  */
 export const parseChatSampleResponse = (
     value: unknown,
-    sessionId: string,
-    threadId: string
+    conversationId: string
 ): ChatSampleResponse => {
     if (!isObject(value)) throw new Error('The chat API returned an invalid generation response.');
     const record = value as Record<string, unknown>;
@@ -678,15 +772,11 @@ export const parseChatSampleResponse = (
     }
 
     const response: ChatSampleResponse = {
-        // Fall back to what the caller asked for when the server omits its echo.
-        sessionId:
-            typeof record.session_id === 'string' && record.session_id.length > 0
-                ? record.session_id
-                : sessionId,
-        threadId:
-            typeof record.thread_id === 'string' && record.thread_id.length > 0
-                ? record.thread_id
-                : threadId,
+        conversationId:
+            typeof record.conversation_id === 'string' &&
+            record.conversation_id.length > 0
+                ? record.conversation_id
+                : conversationId,
         content
     };
     if (typeof messageRecord.reasoning === 'string') response.reasoning = messageRecord.reasoning;
@@ -698,26 +788,30 @@ export const parseChatSampleResponse = (
 };
 
 /**
- * Ask the harness for the next reply. The client-supplied message array is the
- * WHOLE input: no field value rides alongside it, which is why the dialog seeds
- * `messages` with the field text and lets the user edit the array.
+ * Ask the chat-assistant server for the next reply. The client-supplied
+ * message array is the WHOLE input: no field value rides alongside it. The
+ * effective model is sent as a ONE-SHOT sample override when nonblank; the
+ * server's conversation record is never PATCHed here.
  */
 export const sampleChatResponse = async (
     apiRoot: string,
-    sessionId: string,
-    threadId: string,
+    conversationId: string,
     messages: ChatMessageInput[],
+    model?: string,
     options?: ChatRequestOptions
 ): Promise<ChatSampleResponse> => {
     // Copy only the contract fields so local editor state (ids, keys) can never
-    // leak into the request body.
-    const body = {
-        thread_id: threadId,
+    // leak into the request body. `model` is omitted entirely when blank so the
+    // server applies its own default.
+    const body: { messages: ChatMessageInput[]; model?: string } = {
         messages: messages.map((message) => ({ role: message.role, content: message.content }))
     };
+    const trimmedModel = model?.trim() ?? '';
+    if (trimmedModel.length > 0) body.model = trimmedModel;
 
     const decoded = await chatRequestJson(
-        chatSampleUrl(apiRoot, sessionId),
+        chatSampleUrl(apiRoot, conversationId),
+        apiRoot,
         {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -727,5 +821,5 @@ export const sampleChatResponse = async (
         'Failed to generate a chat response'
     );
 
-    return parseChatSampleResponse(decoded, sessionId, threadId);
+    return parseChatSampleResponse(decoded, conversationId);
 };
