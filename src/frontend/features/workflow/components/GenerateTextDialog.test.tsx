@@ -3,9 +3,10 @@
 // The harness renders the REAL dialog with a routed fetch mock (no network) and
 // pins the accepted UX contract:
 //   - the field value is copied into one initial user message,
-//   - the chat-assistant root is preset, can be applied (normalized + persisted)
-//     and reloads conversations + models in the same dialog; generic-harness
-//     roots are refused with actionable copy,
+//   - the fixed 5182 chat-assistant root is preset, GET /health verifies the
+//     server identity before conversations/models, and the root can be applied
+//     (normalized + persisted under v3) and reloaded in the same dialog;
+//     generic-harness and reserved-5181 roots are refused with actionable copy,
 //   - conversation search filters title/id with an accessible combobox and
 //     ArrowUp/ArrowDown/Enter/Escape handling, and selection enables generation
 //     immediately (the server resolves threads internally),
@@ -22,9 +23,13 @@ import { act } from 'react-dom/test-utils';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+    CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR,
+    CHAT_ASSISTANT_LAN_ROOT,
     CHAT_ASSISTANT_LOCALHOST_ROOT,
     CHAT_ASSISTANT_MODEL_STORAGE_KEY,
     CHAT_ASSISTANT_ROOT_STORAGE_KEY,
+    SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2,
+    chatAssistantServerHint,
     persistChatAssistantModel,
     persistChatAssistantRoot
 } from '../../../api';
@@ -72,16 +77,32 @@ const modelCatalog = (
         observed_at: 1
     });
 
+// The identity probe every applied root now answers before conversations and
+// models. `port` may be any listener port (5182 is the fixed default, not a
+// requirement for custom/ephemeral deployments).
+const healthResponse = (port = 5182): Response =>
+    jsonResponse({
+        ok: true,
+        service: 'noobscript-chat-assistant',
+        api_version: 'v1',
+        api_root: '/v1/chat-assistant',
+        port,
+        epoch: 'test-epoch'
+    });
+
 type FetchHandler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
 /**
- * Route the dialog's three calls by URL. Conversations/models default to a
- * small deterministic fixture; a test that never generates can omit the sample
- * handler entirely and any unexpected request throws immediately. There is no
- * /threads, /definition, /sessions or /v1/harness route: those requests are
- * contract violations and fail the test loudly.
+ * Route the dialog's four calls by URL: health identity, conversations, models,
+ * then sample. Health defaults to a valid chat-assistant identity and
+ * conversations/models default to a small deterministic fixture; a test that
+ * never generates can omit the sample handler entirely and any unexpected
+ * request throws immediately. There is no /threads, /definition, /sessions or
+ * /v1/harness route: those requests are contract violations and fail the test
+ * loudly.
  */
 const stubChatFetch = (handlers: {
+    health?: FetchHandler;
     conversations?: FetchHandler;
     models?: FetchHandler;
     sample?: FetchHandler;
@@ -89,6 +110,9 @@ const stubChatFetch = (handlers: {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         const request = init ?? {};
+        if (url.endsWith('/health')) {
+            return handlers.health ? handlers.health(url, request) : healthResponse();
+        }
         if (url.endsWith('/models')) {
             return handlers.models
                 ? handlers.models(url, request)
@@ -209,9 +233,16 @@ describe('GenerateTextDialog initial state', () => {
             CHAT_ASSISTANT_LOCALHOST_ROOT
         );
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);
+        expect(
+            urls(fetchMock).some((url) =>
+                /\/v1\/harness|\/sessions|\/threads|\/definition/.test(url)
+            )
+        ).toBe(false);
+        expect(urls(fetchMock).some((url) => url.includes('comfy.erosire.com'))).toBe(false);
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
             'No chat conversations found on this API root.'
         );
@@ -248,9 +279,54 @@ describe('GenerateTextDialog initial state', () => {
             'http://remembered.example/v1/chat-assistant'
         );
         expect(urls(fetchMock)).toEqual([
+            'http://remembered.example/v1/chat-assistant/health',
             'http://remembered.example/v1/chat-assistant/conversations?limit=100',
             'http://remembered.example/v1/chat-assistant/models'
         ]);
+    });
+
+    it('ignores a v2 inferred-DNS root and leaves it untouched', async () => {
+        localStorage.setItem(
+            SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2,
+            'http://comfy.erosire.com:5182/v1/chat-assistant'
+        );
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
+
+        await renderDialog();
+
+        expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe(
+            CHAT_ASSISTANT_LOCALHOST_ROOT
+        );
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
+        ]);
+        expect(
+            localStorage.getItem(SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2)
+        ).toBe('http://comfy.erosire.com:5182/v1/chat-assistant');
+    });
+
+    it('ignores a v2 5181 root and leaves it untouched', async () => {
+        localStorage.setItem(
+            SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2,
+            'http://192.168.50.109:5181/v1/chat-assistant'
+        );
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
+
+        await renderDialog();
+
+        expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe(
+            CHAT_ASSISTANT_LOCALHOST_ROOT
+        );
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
+        ]);
+        expect(
+            localStorage.getItem(SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2)
+        ).toBe('http://192.168.50.109:5181/v1/chat-assistant');
     });
 
     it('ignores the legacy generic-harness root key and uses the chat-assistant preset', async () => {
@@ -263,6 +339,7 @@ describe('GenerateTextDialog initial state', () => {
             CHAT_ASSISTANT_LOCALHOST_ROOT
         );
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);
@@ -273,22 +350,45 @@ describe('GenerateTextDialog initial state', () => {
     });
 
     it('renders the actionable warning when a query root is the old generic harness', async () => {
-        // Pin the NEW versioned query parameter to an old harness value: the
+        // Pin the versioned query parameter to an old harness value: the
         // dialog must name the configuration error instead of waiting for a
-        // bare fetch/CORS failure.
+        // bare fetch/CORS failure, and it must not issue any request at all.
         window.history.replaceState(
             {},
             '',
             `/?chatAssistantRoot=${encodeURIComponent('/v1/harness')}`
         );
-        stubChatFetch({ conversations: () => page([]) });
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
 
         await renderDialog();
 
         expect(byTestId('generate-text-root-warning')!.textContent).toBe(
             'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
                 'the chat-assistant server: enter /v1/chat-assistant ' +
-                '(port 5181, path /v1/chat-assistant).'
+                '(port 5182, path /v1/chat-assistant).'
+        );
+        expect(urls(fetchMock)).toEqual([]);
+    });
+
+    it('renders the reserved-5181 correction for a query root and never fetches', async () => {
+        window.history.replaceState(
+            {},
+            '',
+            `/?chatAssistantRoot=${encodeURIComponent('http://h:5181/v1/chat-assistant')}`
+        );
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
+
+        await renderDialog();
+
+        expect(byTestId('generate-text-root-warning')!.textContent).toBe(
+            'This root targets port 5181, which is reserved for the generic harness. The ' +
+                'dashboard only uses the chat-assistant server on port 5182: enter ' +
+                'http://h:5182/v1/chat-assistant (port 5182, path /v1/chat-assistant).'
+        );
+        expect(urls(fetchMock)).toEqual([]);
+        expect(byTestId('generate-text-sessions-status')).toBeNull();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'No model selected — the server default will be used.'
         );
     });
 
@@ -308,6 +408,37 @@ describe('GenerateTextDialog initial state', () => {
                 'server. A dashboard reaching the server over the LAN also needs the ' +
                 'server to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0; ' +
                 'the allowlist alone cannot make an unreachable listener answer.'
+        );
+    });
+
+    it('documents the fixed 5182 presets and the health identity probe', async () => {
+        stubChatFetch({ conversations: () => page([]) });
+        await renderDialog();
+
+        // The preset hint names BOTH fixed roots and never the old page-host
+        // inference. The LAN root is the only non-loopback target.
+        const presetHint = [...container.querySelectorAll('div')].find((element) =>
+            element.textContent?.startsWith('Preset: loopback dashboards use')
+        )!;
+        expect(presetHint.textContent).toBe(
+            `Preset: loopback dashboards use ${CHAT_ASSISTANT_LOCALHOST_ROOT}; every other ` +
+                `page (LAN, public DNS, custom domain or GitHub Pages) uses the fixed LAN ` +
+                `server ${CHAT_ASSISTANT_LAN_ROOT}. The page hostname is never used as the ` +
+                'API host. Absolute http(s) roots and same-origin paths are accepted; ' +
+                'custom non-5181 ports are allowed, while 5181 is reserved for the generic ' +
+                'harness.'
+        );
+        expect(presetHint.textContent).not.toContain("this page's hostname on port");
+
+        // The health hint explains the identity gate before either list.
+        const healthHint = [...container.querySelectorAll('div')].find((element) =>
+            element.textContent?.startsWith('The dashboard verifies GET /health')
+        )!;
+        expect(healthHint.textContent).toBe(
+            'The dashboard verifies GET /health identifies the NoobScript chat assistant ' +
+                '(service noobscript-chat-assistant, api_root /v1/chat-assistant) before ' +
+                'listing conversations or models; a custom root on the wrong server fails ' +
+                'here first.'
         );
     });
 });
@@ -333,7 +464,10 @@ describe('GenerateTextDialog lifecycle', () => {
         await flush();
 
         // The replayed setup must restore the mounted flag: the roster status
-        // and options are rendered, not a stuck "Loading conversations…".
+        // and options are rendered, not a stuck "Loading conversations…", and
+        // the health replay must not leave an identity/loading error behind.
+        expect(byTestId('generate-text-health-loading')).toBeNull();
+        expect(byTestId('generate-text-health-error')).toBeNull();
         expect(byTestId('generate-text-sessions-loading')).toBeNull();
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
             '1 conversation loaded.'
@@ -387,8 +521,10 @@ describe('GenerateTextDialog API root apply', () => {
         );
 
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            'http://other.example/v1/chat-assistant/health',
             'http://other.example/v1/chat-assistant/conversations?limit=100',
             'http://other.example/v1/chat-assistant/models'
         ]);
@@ -414,11 +550,66 @@ describe('GenerateTextDialog API root apply', () => {
 
         expect(byTestId('generate-text-root-error')!.textContent).toBe(
             'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
-                'the chat-assistant server: enter http://h:5181/v1/chat-assistant ' +
-                '(port 5181, path /v1/chat-assistant).'
+                'the chat-assistant server: enter http://h:5182/v1/chat-assistant ' +
+                '(port 5182, path /v1/chat-assistant).'
         );
         expect(fetchMock.mock.calls.length).toBe(callsBefore);
         expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBeNull();
+    });
+
+    it('refuses a chat-assistant root on the reserved generic 5181 port', async () => {
+        const fetchMock = stubChatFetch({ conversations: () => page([]) });
+        await renderDialog();
+        const callsBefore = fetchMock.mock.calls.length;
+
+        setInput(
+            byTestId<HTMLInputElement>('generate-text-api-root')!,
+            'http://h:5181/v1/chat-assistant'
+        );
+        click(byTestId('generate-text-apply-root'));
+        await flush();
+
+        expect(byTestId('generate-text-root-error')!.textContent).toBe(
+            'This root targets port 5181, which is reserved for the generic harness. The ' +
+                'dashboard only uses the chat-assistant server on port 5182: enter ' +
+                'http://h:5182/v1/chat-assistant (port 5182, path /v1/chat-assistant).'
+        );
+        expect(fetchMock.mock.calls.length).toBe(callsBefore);
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBeNull();
+    });
+
+    it('accepts a custom non-5181 port after the health identity check', async () => {
+        const fetchMock = stubChatFetch({
+            health: (_url, _init) => healthResponse(6001),
+            conversations: () =>
+                page([{ id: 's-custom', title: 'Custom chat', updated_at: 1 }])
+        });
+        await renderDialog();
+
+        setInput(
+            byTestId<HTMLInputElement>('generate-text-api-root')!,
+            'http://custom.example:6001/v1/chat-assistant'
+        );
+        click(byTestId('generate-text-apply-root'));
+        await flush();
+
+        expect(byTestId<HTMLInputElement>('generate-text-api-root')!.value).toBe(
+            'http://custom.example:6001/v1/chat-assistant'
+        );
+        expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe(
+            'http://custom.example:6001/v1/chat-assistant'
+        );
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            'http://custom.example:6001/v1/chat-assistant/health',
+            'http://custom.example:6001/v1/chat-assistant/conversations?limit=100',
+            'http://custom.example:6001/v1/chat-assistant/models'
+        ]);
+        expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
+            '1 conversation loaded.'
+        );
     });
 
     it('applies, persists, reloads and samples through the same-origin root /', async () => {
@@ -443,8 +634,10 @@ describe('GenerateTextDialog API root apply', () => {
         );
         expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('');
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            '/health',
             '/conversations?limit=100',
             '/models'
         ]);
@@ -458,8 +651,10 @@ describe('GenerateTextDialog API root apply', () => {
         click(byTestId('generate-text-generate'));
         await flush();
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            '/health',
             '/conversations?limit=100',
             '/models',
             '/conversations/s1/sample'
@@ -489,11 +684,14 @@ describe('GenerateTextDialog API root apply', () => {
             )!.value
         ).toBe('/');
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`,
+            '/health',
             '/conversations?limit=100',
             '/models',
             '/conversations/s1/sample',
+            '/health',
             '/conversations?limit=100',
             '/models'
         ]);
@@ -585,6 +783,10 @@ describe('GenerateTextDialog API root apply', () => {
         expect(byTestId('generate-text-session-list')).toBeNull();
         expect(container.querySelector('[role="option"]')).toBeNull();
 
+        // The new root now passes its identity probe and starts the roster
+        // request; that request is held so the stale-row assertions above
+        // cover the real pending window.
+        await flush();
         expect(releaseNewRoster).not.toBeNull();
         act(() =>
             releaseNewRoster!(
@@ -594,8 +796,10 @@ describe('GenerateTextDialog API root apply', () => {
         await flush();
 
         expect(urls(fetchMock)).toEqual([
+            'http://old.example/v1/chat-assistant/health',
             'http://old.example/v1/chat-assistant/conversations?limit=100',
             'http://old.example/v1/chat-assistant/models',
+            'http://new.example/v1/chat-assistant/health',
             'http://new.example/v1/chat-assistant/conversations?limit=100',
             'http://new.example/v1/chat-assistant/models'
         ]);
@@ -638,6 +842,244 @@ describe('GenerateTextDialog API root apply', () => {
             '1 conversation loaded.'
         );
         expect(attempts).toBe(2);
+    });
+});
+
+// ── Health identity gate ────────────────────────────────────────────────────
+
+describe('GenerateTextDialog health identity gate', () => {
+    it('verifies /health before requesting conversations or models', async () => {
+        let releaseHealth: ((response: Response) => void) | null = null;
+        const fetchMock = stubChatFetch({
+            health: () =>
+                new Promise<Response>((resolve) => {
+                    releaseHealth = resolve;
+                }),
+            conversations: () => page([{ id: 's1', title: 'Ready chat', updated_at: 1 }])
+        });
+        await renderDialog();
+
+        // Only the identity probe is in flight; neither list has started.
+        expect(urls(fetchMock)).toEqual([`${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`]);
+        expect(byTestId('generate-text-health-loading')!.textContent).toBe(
+            'Verifying chat-assistant server…'
+        );
+        expect(byTestId('generate-text-sessions-loading')).toBeNull();
+        expect(byTestId('generate-text-models-loading')).toBeNull();
+
+        expect(releaseHealth).not.toBeNull();
+        act(() => releaseHealth!(healthResponse()));
+        await flush();
+
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
+        ]);
+        expect(byTestId('generate-text-health-loading')).toBeNull();
+        expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
+            '1 conversation loaded.'
+        );
+    });
+
+    it('a non-identity health response fails clearly and establishes no list/model state', async () => {
+        const fetchMock = stubChatFetch({
+            health: () =>
+                jsonResponse({
+                    ok: true,
+                    service: 'generic-harness',
+                    api_version: 'v1',
+                    api_root: '/v1/chat-assistant',
+                    port: 5182,
+                    epoch: 'wrong-server'
+                }),
+            conversations: () => {
+                throw new Error('conversations must not be requested after a health failure');
+            },
+            models: () => {
+                throw new Error('models must not be requested after a health failure');
+            }
+        });
+        await renderDialog();
+
+        expect(byTestId('generate-text-health-error')!.textContent).toBe(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+        expect(byTestId('generate-text-health-error')!.getAttribute('role')).toBe('alert');
+        expect(urls(fetchMock)).toEqual([`${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`]);
+        expect(byTestId('generate-text-sessions-loading')).toBeNull();
+        expect(byTestId('generate-text-sessions-status')).toBeNull();
+        expect(byTestId('generate-text-sessions-error')).toBeNull();
+        expect(byTestId('generate-text-models-loading')).toBeNull();
+        expect(byTestId('generate-text-models-error')).toBeNull();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'No model selected — the server default will be used.'
+        );
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
+    });
+
+    it('surfaces a health 404 as an actionable identity failure before lists', async () => {
+        const fetchMock = stubChatFetch({
+            health: () => jsonResponse({ error: { message: 'health missing' } }, 404),
+            conversations: () => {
+                throw new Error('conversations must not be requested after a health 404');
+            }
+        });
+        await renderDialog();
+
+        expect(byTestId('generate-text-health-error')!.textContent).toBe('health missing');
+        expect(urls(fetchMock)).toEqual([`${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`]);
+        expect(byTestId('generate-text-sessions-status')).toBeNull();
+    });
+
+    it('keeps mixed-content/transport guidance honest for an unreachable health probe', async () => {
+        const fetchMock = stubChatFetch({
+            health: () => Promise.reject(new TypeError('Failed to fetch'))
+        });
+        await renderDialog();
+
+        expect(byTestId('generate-text-health-error')!.textContent).toBe(
+            'Failed to verify the chat-assistant server: could not reach the chat-assistant ' +
+                `server at ${CHAT_ASSISTANT_LOCALHOST_ROOT}. ${chatAssistantServerHint()}`
+        );
+        expect(urls(fetchMock)).toEqual([`${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`]);
+        expect(byTestId('generate-text-sessions-loading')).toBeNull();
+        expect(byTestId('generate-text-model-status')!.textContent).toBe(
+            'No model selected — the server default will be used.'
+        );
+    });
+
+    it('re-verifies identity on health Retry because failures are not cached', async () => {
+        let attempts = 0;
+        const fetchMock = stubChatFetch({
+            health: () => {
+                attempts += 1;
+                return attempts === 1
+                    ? jsonResponse({
+                          ok: true,
+                          service: 'wrong-service',
+                          api_version: 'v1',
+                          api_root: '/v1/chat-assistant',
+                          port: 5182,
+                          epoch: 'first'
+                      })
+                    : healthResponse();
+            },
+            conversations: () => page([{ id: 's1', title: 'Recovered chat', updated_at: 1 }])
+        });
+        await renderDialog();
+
+        expect(byTestId('generate-text-health-error')!.textContent).toBe(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+        click(byTestId('generate-text-health-retry'));
+        await flush();
+
+        expect(attempts).toBe(2);
+        expect(byTestId('generate-text-health-error')).toBeNull();
+        expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
+            '1 conversation loaded.'
+        );
+        expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
+        ]);
+    });
+
+    it('caches a successful identity check across conversation/model retries', async () => {
+        let healthCalls = 0;
+        let conversationAttempts = 0;
+        let modelAttempts = 0;
+        stubChatFetch({
+            health: () => {
+                healthCalls += 1;
+                return healthResponse();
+            },
+            conversations: () => {
+                conversationAttempts += 1;
+                return conversationAttempts === 1
+                    ? jsonResponse({ error: { message: 'discovery failed' } }, 503)
+                    : page([{ id: 's1', title: 'Recovered chat', updated_at: 1 }]);
+            },
+            models: () => {
+                modelAttempts += 1;
+                return modelAttempts === 1
+                    ? jsonResponse({ error: { message: 'catalog failed' } }, 503)
+                    : modelCatalog([]);
+            }
+        });
+        await renderDialog();
+
+        expect(healthCalls).toBe(1);
+        expect(byTestId('generate-text-sessions-error')!.textContent).toBe('discovery failed');
+        expect(byTestId('generate-text-models-error')!.textContent).toBe('catalog failed');
+
+        click(byTestId('generate-text-sessions-retry'));
+        await flush();
+        expect(healthCalls).toBe(1);
+        expect(conversationAttempts).toBe(2);
+        expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
+            '1 conversation loaded.'
+        );
+
+        click(byTestId('generate-text-models-retry'));
+        await flush();
+        expect(healthCalls).toBe(1);
+        expect(modelAttempts).toBe(2);
+        expect(byTestId('generate-text-models-error')).toBeNull();
+    });
+
+    it('ignores a late health answer from the previous root after a root change', async () => {
+        let releaseInitialHealth: ((response: Response) => void) | null = null;
+        const fetchMock = stubChatFetch({
+            health: (url) => {
+                if (url === `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`) {
+                    return new Promise<Response>((resolve) => {
+                        releaseInitialHealth = resolve;
+                    });
+                }
+                return healthResponse();
+            },
+            conversations: (url) =>
+                url.startsWith('http://next.example')
+                    ? page([{ id: 's-next', title: 'Next chat', updated_at: 1 }])
+                    : page([{ id: 's-stale', title: 'Stale chat', updated_at: 1 }])
+        });
+        await renderDialog();
+        expect(releaseInitialHealth).not.toBeNull();
+
+        setInput(
+            byTestId<HTMLInputElement>('generate-text-api-root')!,
+            'http://next.example/v1/chat-assistant'
+        );
+        click(byTestId('generate-text-apply-root'));
+        await flush();
+
+        const settledUrls = urls(fetchMock);
+        expect(settledUrls).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
+            'http://next.example/v1/chat-assistant/health',
+            'http://next.example/v1/chat-assistant/conversations?limit=100',
+            'http://next.example/v1/chat-assistant/models'
+        ]);
+        expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
+            '1 conversation loaded.'
+        );
+
+        // The first root's health answers late, after its abort and after the
+        // new root became current. It must not add stale lists or state.
+        act(() => releaseInitialHealth!(healthResponse()));
+        await flush();
+        expect(urls(fetchMock)).toEqual(settledUrls);
+        expect(byTestId('generate-text-sessions-status')!.textContent).toBe(
+            '1 conversation loaded.'
+        );
+        focusSearch();
+        expect(
+            [...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)
+        ).toEqual(['Next chats-next']);
     });
 });
 
@@ -699,6 +1141,7 @@ describe('GenerateTextDialog conversation search', () => {
         );
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);
@@ -745,6 +1188,7 @@ describe('GenerateTextDialog conversation search', () => {
             'Selected: Beta chat (s-beta)'
         );
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);
@@ -823,6 +1267,7 @@ describe('GenerateTextDialog message array', () => {
 
         // No network work happened while editing.
         expect(urls(fetchMock)).toEqual([
+            `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/models`
         ]);

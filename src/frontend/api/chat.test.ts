@@ -1,12 +1,17 @@
 // Chat-assistant API client tests.
 //
 // These tests pin the dashboard's side of the fixed chat-assistant contract:
-//   - exact conversation/models/sample URLs (100-item page size, cursor append),
+//   - exact health/conversation/models/sample URLs (100-item page size, cursor
+//     append), and the GET /health identity envelope (service/api_version/
+//     api_root validated; any real listener port accepted),
 //   - safe multi-page walking (repeating cursor, duplicate ids),
 //   - the exact POST body (client-owned message array + optional one-shot model),
-//   - root normalization/persistence/override precedence under the NEW versioned
-//     keys, while the legacy generic-harness keys are ignored and untouched,
-//   - actionable diagnostics for generic-harness roots and HTTPS→HTTP roots,
+//   - fixed 5182 presets: loopback pages stay on 127.0.0.1, EVERY other page
+//     uses 192.168.50.109 and never derives the page hostname,
+//   - root storage under the v3 key, while legacy/v2 keys are ignored and left
+//     untouched,
+//   - actionable diagnostics for generic-harness roots, the reserved 5181 port
+//     (corrected to 5182), and HTTPS→HTTP roots,
 //   - model catalog parsing (default/observed/malformed entries),
 //   - explicit model-override storage (blank clears; conversation defaults are
 //     never persisted by this module).
@@ -14,24 +19,33 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+    CHAT_ASSISTANT_HEALTH_API_VERSION,
+    CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR,
+    CHAT_ASSISTANT_HEALTH_SERVICE,
     CHAT_ASSISTANT_LAN_ROOT,
     CHAT_ASSISTANT_LOCALHOST_ROOT,
     CHAT_ASSISTANT_MODEL_STORAGE_KEY,
+    CHAT_ASSISTANT_PATH,
     CHAT_ASSISTANT_ROOT_STORAGE_KEY,
     LEGACY_CHAT_API_ROOT_STORAGE_KEY,
+    SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2,
     chatAssistantRootProblem,
     chatAssistantServerHint,
     chatConversationsUrl,
     chatConversationLabel,
+    chatHealthUrl,
     chatModelsUrl,
     chatSampleUrl,
     clearStoredChatAssistantModel,
     defaultChatAssistantRoot,
     describeChatAssistantTransportError,
+    fetchChatAssistantHealth,
     fetchChatConversations,
     fetchChatModelCatalog,
     isGenericHarnessChatRoot,
+    isReservedGenericHarnessPortRoot,
     normalizeChatAssistantRoot,
+    parseChatAssistantHealth,
     parseChatModelCatalog,
     persistChatAssistantModel,
     persistChatAssistantRoot,
@@ -64,13 +78,13 @@ afterEach(() => {
 
 describe('chat-assistant root normalization', () => {
     it('accepts absolute http(s) roots and trims every trailing slash', () => {
-        expect(normalizeChatAssistantRoot('http://127.0.0.1:5181/v1/chat-assistant///')).toBe(
-            'http://127.0.0.1:5181/v1/chat-assistant'
+        expect(normalizeChatAssistantRoot('http://127.0.0.1:5182/v1/chat-assistant///')).toBe(
+            'http://127.0.0.1:5182/v1/chat-assistant'
         );
         expect(normalizeChatAssistantRoot(' https://api.example.com/v1/chat-assistant/ ')).toBe(
             'https://api.example.com/v1/chat-assistant'
         );
-        expect(normalizeChatAssistantRoot('http://host:5181')).toBe('http://host:5181');
+        expect(normalizeChatAssistantRoot('http://host:5182')).toBe('http://host:5182');
     });
 
     it('accepts same-origin paths and represents the origin root as empty', () => {
@@ -91,22 +105,31 @@ describe('chat-assistant root normalization', () => {
         expect(normalizeChatAssistantRoot('http://host/v1/chat-assistant?x=1')).toBeNull();
     });
 
-    it('presets loopback to 127.0.0.1, same-host deployments to their hostname, and GitHub Pages to the LAN address', () => {
+    it('presets loopback to 127.0.0.1 and every non-loopback page to the fixed LAN server', () => {
         expect(CHAT_ASSISTANT_LOCALHOST_ROOT).toBe(
-            'http://127.0.0.1:5181/v1/chat-assistant'
+            'http://127.0.0.1:5182/v1/chat-assistant'
         );
-        expect(CHAT_ASSISTANT_LAN_ROOT).toBe('http://192.168.50.109:5181/v1/chat-assistant');
+        expect(CHAT_ASSISTANT_LAN_ROOT).toBe('http://192.168.50.109:5182/v1/chat-assistant');
 
         expect(defaultChatAssistantRoot('localhost')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
         expect(defaultChatAssistantRoot('127.0.0.1')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
+        expect(defaultChatAssistantRoot('0.0.0.0')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
         expect(defaultChatAssistantRoot('[::1]')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
-        expect(defaultChatAssistantRoot('192.168.50.20')).toBe(
-            'http://192.168.50.20:5181/v1/chat-assistant'
-        );
-        // GitHub Pages has no same-host server and keeps the operator LAN preset.
-        expect(defaultChatAssistantRoot('erosire.github.io')).toBe(CHAT_ASSISTANT_LAN_ROOT);
-        // No-window/SSR import has no page hostname either.
-        expect(defaultChatAssistantRoot('')).toBe(CHAT_ASSISTANT_LAN_ROOT);
+
+        // Every non-loopback page uses the SAME fixed LAN server. The page
+        // hostname is never inserted into the URL, so a custom DNS page such
+        // as comfy.erosire.com cannot generate an API host of its own.
+        const nonLoopbackHosts = [
+            'comfy.erosire.com',
+            'dashboard.example.org',
+            '192.168.50.20',
+            'erosire.github.io',
+            ''
+        ];
+        for (const host of nonLoopbackHosts) {
+            expect(defaultChatAssistantRoot(host)).toBe(CHAT_ASSISTANT_LAN_ROOT);
+            expect(defaultChatAssistantRoot(host)).not.toContain('comfy.erosire.com');
+        }
     });
 
     it('reads and validates the ?chatAssistantRoot= override and ignores the legacy parameter', () => {
@@ -132,13 +155,22 @@ describe('chat-assistant root normalization', () => {
         ).toBe('/v1/chat-assistant');
         expect(resolveChatAssistantRootOverride('?baseUrl=x')).toBeNull();
         expect(resolveChatAssistantRootOverride('')).toBeNull();
+
+        // The custom DNS string may appear only when the user explicitly sets
+        // it as the override; it is never derived from the page hostname.
+        expect(
+            resolveChatAssistantRootOverride(
+                '?chatAssistantRoot=http%3A%2F%2Fcomfy.erosire.com%3A5182%2Fv1%2Fchat-assistant'
+            )
+        ).toBe('http://comfy.erosire.com:5182/v1/chat-assistant');
     });
 
     it('resolves override > remembered > preset', () => {
-        // Bare state → host-aware preset.
+        // Bare state → fixed preset; a public page hostname never leaks in.
         expect(resolveChatAssistantRoot('localhost', '')).toBe(CHAT_ASSISTANT_LOCALHOST_ROOT);
-        expect(resolveChatAssistantRoot('example.com', '')).toBe(
-            'http://example.com:5181/v1/chat-assistant'
+        expect(resolveChatAssistantRoot('example.com', '')).toBe(CHAT_ASSISTANT_LAN_ROOT);
+        expect(resolveChatAssistantRoot('comfy.erosire.com', '')).toBe(
+            CHAT_ASSISTANT_LAN_ROOT
         );
 
         // Remembered root beats the preset.
@@ -159,7 +191,7 @@ describe('chat-assistant root normalization', () => {
         ).toBe('http://override.example/v1/chat-assistant');
     });
 
-    it('persists the normalized root under the versioned key only', () => {
+    it('persists the normalized root under the v3 key only', () => {
         expect(persistChatAssistantRoot('/v1/chat-assistant/')).toEqual({
             root: '/v1/chat-assistant',
             stored: true
@@ -167,9 +199,46 @@ describe('chat-assistant root normalization', () => {
         expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('/v1/chat-assistant');
         expect(readStoredChatAssistantRoot()).toBe('/v1/chat-assistant');
         expect(localStorage.getItem(LEGACY_CHAT_API_ROOT_STORAGE_KEY)).toBeNull();
+        expect(
+            localStorage.getItem(SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2)
+        ).toBeNull();
 
         expect(persistChatAssistantRoot('ftp://nope')).toBeNull();
         expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe('/v1/chat-assistant');
+    });
+
+    it('ignores and leaves every v2 remembered root untouched', () => {
+        const supersededRoots = [
+            'http://comfy.erosire.com:5182/v1/chat-assistant',
+            'http://192.168.50.109:5181/v1/chat-assistant',
+            'http://custom.example:6001/v1/chat-assistant'
+        ];
+
+        supersededRoots.forEach((supersededRoot) => {
+            localStorage.clear();
+            localStorage.setItem(
+                SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2,
+                supersededRoot
+            );
+
+            // The v2 value is NOT a fallback: the fixed preset wins.
+            expect(readStoredChatAssistantRoot()).toBeNull();
+            expect(resolveChatAssistantRoot('localhost', '')).toBe(
+                CHAT_ASSISTANT_LOCALHOST_ROOT
+            );
+            expect(resolveChatAssistantRoot('comfy.erosire.com', '')).toBe(
+                CHAT_ASSISTANT_LAN_ROOT
+            );
+
+            // Persisting a new root writes v3 and leaves the v2 bytes alone.
+            persistChatAssistantRoot('/v1/chat-assistant');
+            expect(
+                localStorage.getItem(SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2)
+            ).toBe(supersededRoot);
+            expect(localStorage.getItem(CHAT_ASSISTANT_ROOT_STORAGE_KEY)).toBe(
+                '/v1/chat-assistant'
+            );
+        });
     });
 
     it('ignores and never rewrites the legacy generic-harness root key', () => {
@@ -265,7 +334,10 @@ describe('chat-assistant model override storage', () => {
 // ── URL builders ────────────────────────────────────────────────────────────
 
 describe('chat-assistant URL builders', () => {
-    it('builds exact conversation/models/sample URLs and encodes ids and cursors', () => {
+    it('builds exact health/conversation/models/sample URLs and encodes ids and cursors', () => {
+        expect(chatHealthUrl('http://h:5182/v1/chat-assistant/')).toBe(
+            'http://h:5182/v1/chat-assistant/health'
+        );
         expect(chatConversationsUrl('http://h:1/v1/chat-assistant/')).toBe(
             'http://h:1/v1/chat-assistant/conversations?limit=100'
         );
@@ -282,6 +354,7 @@ describe('chat-assistant URL builders', () => {
     });
 
     it('builds same-origin URLs from the empty-string root sentinel', () => {
+        expect(chatHealthUrl('')).toBe('/health');
         expect(chatConversationsUrl('')).toBe('/conversations?limit=100');
         expect(chatConversationsUrl('', 'a b')).toBe('/conversations?limit=100&cursor=a%20b');
         expect(chatModelsUrl('')).toBe('/models');
@@ -292,48 +365,70 @@ describe('chat-assistant URL builders', () => {
 // ── Root diagnostics ────────────────────────────────────────────────────────
 
 describe('chat-assistant root diagnostics', () => {
-    it('detects generic harness roots only', () => {
+    it('detects generic harness roots and the reserved 5181 port', () => {
         expect(isGenericHarnessChatRoot('/v1/harness')).toBe(true);
         expect(isGenericHarnessChatRoot('/v1/harness/')).toBe(true);
         expect(isGenericHarnessChatRoot('http://h:5181/v1/harness')).toBe(true);
         expect(isGenericHarnessChatRoot('http://h:5181/v1/harness/')).toBe(true);
         expect(isGenericHarnessChatRoot('/v1/chat-assistant')).toBe(false);
-        expect(isGenericHarnessChatRoot('http://h:5181/v1/chat-assistant')).toBe(false);
+        expect(isGenericHarnessChatRoot('http://h:5182/v1/chat-assistant')).toBe(false);
         expect(isGenericHarnessChatRoot('')).toBe(false);
+
+        expect(isReservedGenericHarnessPortRoot('http://h:5181/v1/chat-assistant')).toBe(true);
+        expect(isReservedGenericHarnessPortRoot('http://h:5181')).toBe(true);
+        expect(isReservedGenericHarnessPortRoot('http://192.168.50.109:5181/v1/chat-assistant')).toBe(
+            true
+        );
+        // Custom non-5181 ports stay legal for intentional deployments.
+        expect(isReservedGenericHarnessPortRoot('http://h:6001/v1/chat-assistant')).toBe(false);
+        expect(isReservedGenericHarnessPortRoot('http://h:5182/v1/chat-assistant')).toBe(false);
+        expect(isReservedGenericHarnessPortRoot('/v1/chat-assistant')).toBe(false);
+        expect(isReservedGenericHarnessPortRoot('')).toBe(false);
     });
 
-    it('explains a generic harness root and names the chat-assistant replacement', () => {
+    it('explains a generic harness root and names the 5182 chat-assistant replacement', () => {
         expect(chatAssistantRootProblem('http://h:5181/v1/harness', 'http:')).toBe(
             'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
-                'the chat-assistant server: enter http://h:5181/v1/chat-assistant ' +
-                '(port 5181, path /v1/chat-assistant).'
+                'the chat-assistant server: enter http://h:5182/v1/chat-assistant ' +
+                '(port 5182, path /v1/chat-assistant).'
         );
         expect(chatAssistantRootProblem('/v1/harness', 'http:')).toBe(
             'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
                 'the chat-assistant server: enter /v1/chat-assistant ' +
-                '(port 5181, path /v1/chat-assistant).'
+                '(port 5182, path /v1/chat-assistant).'
         );
+    });
+
+    it('corrects a chat-assistant URL on the reserved generic 5181 port to 5182', () => {
+        expect(chatAssistantRootProblem('http://h:5181/v1/chat-assistant', 'http:')).toBe(
+            'This root targets port 5181, which is reserved for the generic harness. The ' +
+                'dashboard only uses the chat-assistant server on port 5182: enter ' +
+                'http://h:5182/v1/chat-assistant (port 5182, path /v1/chat-assistant).'
+        );
+        // A custom non-5181 port is intentionally NOT prevented.
+        expect(chatAssistantRootProblem('http://h:6001/v1/chat-assistant', 'http:')).toBeNull();
+        expect(chatAssistantRootProblem('http://h:5182/v1/chat-assistant', 'http:')).toBeNull();
     });
 
     it('explains HTTPS pages calling plain-http non-loopback roots (mixed content)', () => {
         expect(
             chatAssistantRootProblem(
-                'http://192.168.50.109:5181/v1/chat-assistant',
+                'http://192.168.50.109:5182/v1/chat-assistant',
                 'https:'
             )
         ).toBe(
             'This page is served over HTTPS, so the browser blocks plain-http requests to ' +
                 '192.168.50.109 (often reported as a CORS error). Use an HTTPS ' +
-                'chat-assistant root (a TLS proxy or tunnel in front of port 5181), ' +
+                'chat-assistant root (a TLS proxy or tunnel in front of port 5182), ' +
                 'or open the dashboard over HTTP.'
         );
         // Loopback is exempt from the mixed-content rule.
         expect(
-            chatAssistantRootProblem('http://127.0.0.1:5181/v1/chat-assistant', 'https:')
+            chatAssistantRootProblem('http://127.0.0.1:5182/v1/chat-assistant', 'https:')
         ).toBeNull();
         // An HTTP page never has mixed content.
         expect(
-            chatAssistantRootProblem('http://192.168.50.109:5181/v1/chat-assistant', 'http:')
+            chatAssistantRootProblem('http://192.168.50.109:5182/v1/chat-assistant', 'http:')
         ).toBeNull();
         // A valid chat-assistant root on an HTTP page is fine.
         expect(chatAssistantRootProblem('/v1/chat-assistant', 'http:')).toBeNull();
@@ -353,16 +448,16 @@ describe('chat-assistant root diagnostics', () => {
         // The mixed-content explanation replaces the generic allowlist tail.
         expect(
             describeChatAssistantTransportError(
-                'http://192.168.50.109:5181/v1/chat-assistant',
+                'http://192.168.50.109:5182/v1/chat-assistant',
                 'Failed to load chat models',
                 'https:'
             )
         ).toBe(
             'Failed to load chat models: could not reach the chat-assistant server at ' +
-                'http://192.168.50.109:5181/v1/chat-assistant. This page is served over ' +
+                'http://192.168.50.109:5182/v1/chat-assistant. This page is served over ' +
                 'HTTPS, so the browser blocks plain-http requests to 192.168.50.109 ' +
                 '(often reported as a CORS error). Use an HTTPS chat-assistant root ' +
-                '(a TLS proxy or tunnel in front of port 5181), or open the dashboard ' +
+                '(a TLS proxy or tunnel in front of port 5182), or open the dashboard ' +
                 'over HTTP.'
         );
     });
@@ -372,7 +467,7 @@ describe('chat-assistant root diagnostics', () => {
         // authorization AND listener reachability are separate causes, and the
         // allowlist text must not pretend it can fix an unreachable bind.
         expect(chatAssistantServerHint()).toBe(
-            'Check that the chat-assistant server is running on port 5181 and that the root ' +
+            'Check that the chat-assistant server is running on port 5182 and that the root ' +
                 'ends with /v1/chat-assistant. A page served from a different origin must ' +
                 'have its exact origin listed in CHAT_ASSISTANT_ALLOWED_ORIGINS on the ' +
                 'server; a dashboard reaching the server over the LAN also requires the ' +
@@ -402,8 +497,8 @@ describe('chat-assistant root diagnostics', () => {
         );
         await expect(fetchChatConversations('http://h:5181/v1/harness')).rejects.toThrow(
             'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
-                'the chat-assistant server: enter http://h:5181/v1/chat-assistant ' +
-                '(port 5181, path /v1/chat-assistant).'
+                'the chat-assistant server: enter http://h:5182/v1/chat-assistant ' +
+                '(port 5182, path /v1/chat-assistant).'
         );
     });
 });
@@ -615,6 +710,150 @@ describe('chat model catalog', () => {
             `Failed to load chat models: could not reach the chat-assistant server at ` +
                 `/v1/chat-assistant. ${chatAssistantServerHint()}`
         );
+    });
+});
+
+// ── Health identity ─────────────────────────────────────────────────────────
+
+describe('chat-assistant health identity', () => {
+    const healthEnvelope = {
+        ok: true,
+        service: CHAT_ASSISTANT_HEALTH_SERVICE,
+        api_version: CHAT_ASSISTANT_HEALTH_API_VERSION,
+        api_root: CHAT_ASSISTANT_PATH,
+        port: 6001,
+        epoch: 'epoch-7'
+    };
+
+    const decodedHealth = {
+        service: CHAT_ASSISTANT_HEALTH_SERVICE,
+        apiVersion: CHAT_ASSISTANT_HEALTH_API_VERSION,
+        apiRoot: CHAT_ASSISTANT_PATH,
+        port: 6001,
+        epoch: 'epoch-7'
+    };
+
+    it('decodes the exact health envelope and does not require port 5182', () => {
+        expect(parseChatAssistantHealth(healthEnvelope)).toEqual(decodedHealth);
+        expect(parseChatAssistantHealth({ ...healthEnvelope, port: 5182 })).toEqual({
+            ...decodedHealth,
+            port: 5182
+        });
+    });
+
+    it('rejects malformed health envelopes with the identity error', () => {
+        expect(() => parseChatAssistantHealth(null)).toThrow(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+        expect(() => parseChatAssistantHealth([])).toThrow(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+        expect(() => parseChatAssistantHealth({})).toThrow(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+        expect(() => parseChatAssistantHealth({ ...healthEnvelope, ok: false })).toThrow(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+        expect(() =>
+            parseChatAssistantHealth({ ...healthEnvelope, service: 'generic-harness' })
+        ).toThrow(CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR);
+        expect(() =>
+            parseChatAssistantHealth({ ...healthEnvelope, api_version: 'v2' })
+        ).toThrow(CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR);
+        expect(() =>
+            parseChatAssistantHealth({ ...healthEnvelope, api_root: '/v1/harness' })
+        ).toThrow(CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR);
+        expect(() =>
+            parseChatAssistantHealth({ ...healthEnvelope, port: '6001' })
+        ).toThrow(CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR);
+        expect(() => parseChatAssistantHealth({ ...healthEnvelope, epoch: 7 })).toThrow(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+
+        const withoutPort: Record<string, unknown> = { ...healthEnvelope };
+        delete withoutPort.port;
+        expect(() => parseChatAssistantHealth(withoutPort)).toThrow(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+
+        const withoutEpoch: Record<string, unknown> = { ...healthEnvelope };
+        delete withoutEpoch.epoch;
+        expect(() => parseChatAssistantHealth(withoutEpoch)).toThrow(
+            CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR
+        );
+    });
+
+    it('fetches {root}/health with GET and returns the typed identity', async () => {
+        const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse(healthEnvelope));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(
+            fetchChatAssistantHealth('http://h:6001/v1/chat-assistant')
+        ).resolves.toEqual(decodedHealth);
+        expect(fetchMock.mock.calls[0]).toEqual([
+            'http://h:6001/v1/chat-assistant/health',
+            { method: 'GET', signal: undefined }
+        ]);
+    });
+
+    it('maps health HTTP/non-JSON/transport failures distinctly', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValueOnce(
+                jsonResponse({ error: { message: 'health missing' } }, 404)
+            )
+        );
+        await expect(
+            fetchChatAssistantHealth('http://h:6001/v1/chat-assistant')
+        ).rejects.toThrow('health missing');
+
+        vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValueOnce(new Response('upstream down', { status: 502 }))
+        );
+        await expect(
+            fetchChatAssistantHealth('http://h:6001/v1/chat-assistant')
+        ).rejects.toThrow('Failed to verify the chat-assistant server (HTTP 502)');
+
+        vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValueOnce(new Response('not json', { status: 200 }))
+        );
+        await expect(
+            fetchChatAssistantHealth('http://h:6001/v1/chat-assistant')
+        ).rejects.toThrow(
+            'Failed to verify the chat-assistant server: the chat API returned a non-JSON response.'
+        );
+
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
+        await expect(
+            fetchChatAssistantHealth('http://h:6001/v1/chat-assistant')
+        ).rejects.toThrow(
+            'Failed to verify the chat-assistant server: could not reach the chat-assistant ' +
+                'server at http://h:6001/v1/chat-assistant. ' +
+                chatAssistantServerHint()
+        );
+    });
+
+    it('rejects a 200 response that is not the chat-assistant service', async () => {
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValueOnce(jsonResponse({ ...healthEnvelope, service: 'other' }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(
+            fetchChatAssistantHealth('http://h:6001/v1/chat-assistant')
+        ).rejects.toThrow(CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('propagates abort errors untouched', async () => {
+        const abort = new DOMException('Aborted', 'AbortError');
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(abort));
+
+        await expect(
+            fetchChatAssistantHealth('/v1/chat-assistant')
+        ).rejects.toBe(abort);
     });
 });
 

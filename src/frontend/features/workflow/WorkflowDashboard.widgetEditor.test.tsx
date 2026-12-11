@@ -999,6 +999,16 @@ describe('WidgetValueEditor — model generation eligibility', () => {
                         headers: { 'Content-Type': 'application/json' }
                     });
                 if (url.endsWith('/sample')) return json({ message: { content: 'nested reply' } });
+                if (url.endsWith('/health')) {
+                    return json({
+                        ok: true,
+                        service: 'noobscript-chat-assistant',
+                        api_version: 'v1',
+                        api_root: '/v1/chat-assistant',
+                        port: 5182,
+                        epoch: 'widget-editor-epoch'
+                    });
+                }
                 if (url.endsWith('/models')) {
                     return json({ models: [], observed_at: 1 });
                 }
@@ -1093,6 +1103,16 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
                 const url = String(input);
                 if (url.endsWith('/sample')) {
                     return jsonResponse({ message: { content: 'generated reply' } });
+                }
+                if (url.endsWith('/health')) {
+                    return jsonResponse({
+                        ok: true,
+                        service: 'noobscript-chat-assistant',
+                        api_version: 'v1',
+                        api_root: '/v1/chat-assistant',
+                        port: 5182,
+                        epoch: 'widget-editor-epoch'
+                    });
                 }
                 if (url.endsWith('/models')) {
                     return jsonResponse({ models: [], observed_at: 1 });

@@ -8,11 +8,15 @@
 // preview it, and Accept it into the original widget value. Cancel, backdrop
 // and Escape never touch the field.
 //
-// CHAT-ASSISTANT ONLY: every request goes to `/v1/chat-assistant` on port 5181
-// (loopback 127.0.0.1 preset for a localhost page, page hostname otherwise). The
-// dialog never calls the generic harness (`/v1/harness`), `/sessions`,
-// `/threads`, `/definition` or any client-side thread resolver — the server
-// resolves host/entry threads internally.
+// CHAT-ASSISTANT ONLY: every request goes to `/v1/chat-assistant` on port 5182
+// (loopback 127.0.0.1 preset for a loopback page, fixed LAN 192.168.50.109 for
+// every other page — the page hostname is never used to build an API URL). The
+// dialog verifies `GET {root}/health` identifies the NoobScript chat assistant
+// before it lists conversations or models, so a custom root on the wrong server
+// fails clearly first. It never calls the generic harness (`/v1/harness`),
+// `/sessions`, `/threads`, `/definition` or any client-side thread resolver —
+// the server resolves host/entry threads internally. Port 5181 is reserved for
+// the generic harness and is rejected with a 5182 correction.
 //
 // WHY THE ARRAY IS CLIENT-OWNED: the server route appends the client-supplied
 // `messages` to the selected conversation, so the dialog owns the whole array
@@ -44,13 +48,18 @@
 import React from 'react';
 import { styledComponent } from '@presource/react';
 import {
+    CHAT_ASSISTANT_LAN_ROOT,
+    CHAT_ASSISTANT_LOCALHOST_ROOT,
+    CHAT_ASSISTANT_PORT,
     chatAssistantRootProblem,
     chatConversationLabel,
     clearStoredChatAssistantModel,
     displayChatAssistantRoot,
+    fetchChatAssistantHealth,
     fetchChatConversations,
     fetchChatModelCatalog,
     isGenericHarnessChatRoot,
+    isReservedGenericHarnessPortRoot,
     normalizeChatAssistantRoot,
     persistChatAssistantModel,
     persistChatAssistantRoot,
@@ -487,7 +496,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const baseId = React.useId().replace(/:/g, '');
 
     // Root: the input is seeded from the same resolution the applied root uses
-    // (override → remembered → host-aware preset), so the first open already
+    // (override → remembered → fixed preset), so the first open already
     // targets the expected chat-assistant server.
     const [apiRootInput, setApiRootInput] = React.useState(() =>
         displayChatAssistantRoot(resolveChatAssistantRoot())
@@ -495,6 +504,13 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const [appliedRoot, setAppliedRoot] = React.useState(() => resolveChatAssistantRoot());
     const [rootError, setRootError] = React.useState('');
     const [rootMessage, setRootMessage] = React.useState('');
+
+    // Identity gate state. A root is only usable for conversations/models after
+    // GET /health has proven it is the chat-assistant service; this error is the
+    // visible outcome of a wrong server (generic harness, unrelated HTTP server,
+    // 404 route) and must never coexist with roster/model state.
+    const [healthLoading, setHealthLoading] = React.useState(false);
+    const [healthError, setHealthError] = React.useState('');
 
     // Conversation roster + combobox state. `query` is SEARCH text only; the
     // selected conversation is shown as a chip so reopening the list is not
@@ -546,6 +562,17 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const generatingRef = React.useRef(false);
     const mountedRef = React.useRef(true);
 
+    // Health identity cache + the root-load epoch. `verifiedRoots` remembers
+    // successful health checks for THIS dialog instance, keyed by normalized
+    // applied root: retries/listing reloads for that root never re-probe. A
+    // failure is never cached, so Retry re-verifies. `rootLoadEpoch` invalidates
+    // any health/load continuation that started for an older root or an earlier
+    // StrictMode setup; a stale health answer can therefore never establish
+    // rosters/models (or overwrite the current root's state).
+    const verifiedRoots = React.useRef(new Set<string>());
+    const healthAbort = React.useRef<AbortController | null>(null);
+    const rootLoadEpoch = React.useRef(0);
+
     // Dialog focus management (a bounded modal contract):
     //   - remember the trigger before the panel grabs initial focus, and
     //     restore it on unmount (Cancel/Accept/backdrop/Escape all unmount);
@@ -564,6 +591,12 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         mountedRef.current = true;
         return () => {
             mountedRef.current = false;
+            // Invalidate the whole root-load pipeline BEFORE aborting: a mocked
+            // or abort-ignoring fetch that settles later must fail both the
+            // mounted check and the epoch check, including on StrictMode's
+            // setup → cleanup → setup replay.
+            rootLoadEpoch.current += 1;
+            healthAbort.current?.abort();
             conversationsAbort.current?.abort();
             modelsAbort.current?.abort();
             generateAbort.current?.abort();
@@ -672,12 +705,113 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         }
     }, []);
 
-    // First open (and every applied-root change) lists conversations and models
-    // immediately — no reload and no second action.
+    // Identity-gated root load. Every applied-root open, root change and
+    // health Retry enters here:
+    //   1. if the root was already verified in this dialog, reuse the cache;
+    //   2. otherwise call GET /health BEFORE any conversations/models request;
+    //   3. on success cache the root and start both listers in parallel;
+    //   4. on failure clear roster/model state and stop — no generic session
+    //      endpoint is ever touched for an unverified root.
+    // The epoch guards stale continuations from an old root or StrictMode's
+    // replayed effect; the controller aborts a superseded probe.
+    const runRootLoad = React.useCallback(
+        async (root: string) => {
+            const epoch = ++rootLoadEpoch.current;
+            healthAbort.current?.abort();
+            healthAbort.current = null;
+            setHealthLoading(false);
+            setHealthError('');
+
+            // Configured roots that can never answer the chat routes (generic
+            // harness path or reserved 5181 port) are rejected BEFORE any
+            // network call. The root section's warning already carries the
+            // actionable correction, so no /health, /sessions or generic
+            // harness request is ever issued for them.
+            if (isGenericHarnessChatRoot(root) || isReservedGenericHarnessPortRoot(root)) {
+                conversationsRequestId.current += 1;
+                conversationsAbort.current?.abort();
+                conversationsAbort.current = null;
+                modelsRequestId.current += 1;
+                modelsAbort.current?.abort();
+                modelsAbort.current = null;
+                setConversations([]);
+                setConversationsLoading(false);
+                setConversationsError('');
+                setConversationsMessage('');
+                setModelCatalog(null);
+                setModelsLoading(false);
+                setModelsError('');
+                return;
+            }
+
+            if (!verifiedRoots.current.has(root)) {
+                const controller = new AbortController();
+                healthAbort.current = controller;
+                setHealthLoading(true);
+                try {
+                    await fetchChatAssistantHealth(root, { signal: controller.signal });
+                    if (!mountedRef.current || epoch !== rootLoadEpoch.current) return;
+                    verifiedRoots.current.add(root);
+                } catch (error) {
+                    if (!mountedRef.current || epoch !== rootLoadEpoch.current) return;
+                    if (controller.signal.aborted) return;
+                    // A health failure must not establish list/model state:
+                    // invalidate any old in-flight listers and clear both
+                    // surfaces before showing the identity error.
+                    conversationsRequestId.current += 1;
+                    conversationsAbort.current?.abort();
+                    conversationsAbort.current = null;
+                    modelsRequestId.current += 1;
+                    modelsAbort.current?.abort();
+                    modelsAbort.current = null;
+                    setConversations([]);
+                    setConversationsLoading(false);
+                    setConversationsError('');
+                    setConversationsMessage('');
+                    setModelCatalog(null);
+                    setModelsLoading(false);
+                    setModelsError('');
+                    setHealthError(errorText(error));
+                    return;
+                } finally {
+                    if (healthAbort.current === controller) healthAbort.current = null;
+                    if (mountedRef.current && epoch === rootLoadEpoch.current) {
+                        setHealthLoading(false);
+                    }
+                }
+            }
+
+            if (!mountedRef.current || epoch !== rootLoadEpoch.current) return;
+            void loadConversations(root);
+            void loadModels(root);
+        },
+        [loadConversations, loadModels]
+    );
+
+    // First open (and every applied-root change) verifies identity, then lists
+    // conversations and models immediately — no reload and no second action.
     React.useEffect(() => {
-        void loadConversations(appliedRoot);
-        void loadModels(appliedRoot);
-    }, [appliedRoot, loadConversations, loadModels]);
+        void runRootLoad(appliedRoot);
+    }, [appliedRoot, runRootLoad]);
+
+    // Per-surface Retry keeps its original narrow behavior once the root is
+    // verified. If identity failed, the same button re-runs the health gate
+    // first and only then loads both lists; a failed gate is never cached.
+    const retryConversations = () => {
+        if (verifiedRoots.current.has(appliedRoot)) {
+            void loadConversations(appliedRoot);
+            return;
+        }
+        void runRootLoad(appliedRoot);
+    };
+
+    const retryModels = () => {
+        if (verifiedRoots.current.has(appliedRoot)) {
+            void loadModels(appliedRoot);
+            return;
+        }
+        void runRootLoad(appliedRoot);
+    };
 
     // Reset the highlighted option whenever the visible set changes.
     React.useEffect(() => {
@@ -750,6 +884,20 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             return;
         }
 
+        // Port 5181 is reserved for the generic standalone harness by
+        // architecture. Refuse a chat-assistant URL there even when the path
+        // looks right, and point at 5182 immediately — health would fail, but
+        // the configuration error deserves the direct correction.
+        if (isReservedGenericHarnessPortRoot(normalized)) {
+            setRootError(
+                chatAssistantRootProblem(normalized, getPageProtocol()) ??
+                    `This root targets port 5181, which is reserved for the generic harness. ` +
+                        `Enter the chat-assistant root on port ${CHAT_ASSISTANT_PORT}.`
+            );
+            setRootMessage('');
+            return;
+        }
+
         // Never claim a save the browser refused. `appliedRoot`/`load*` are
         // React state inside THIS dialog instance — reopening resolves the
         // root afresh (override → remembered → preset), so a refused write does
@@ -767,10 +915,16 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         const rootChanged = normalized !== appliedRoot;
 
         // A root change invalidates everything fetched from the old one,
-        // including an in-flight generation and any stale roster/selection.
-        // The request ids are bumped BEFORE the new effect starts so an
-        // abort-ignoring old fetch cannot repopulate the old conversations.
+        // including an in-flight generation, health probe and any stale
+        // roster/selection. The request ids/epoch are bumped BEFORE the new
+        // effect starts so an abort-ignoring old fetch can never repopulate the
+        // old conversations or attach an old-root health result.
         cancelGeneration();
+        rootLoadEpoch.current += 1;
+        healthAbort.current?.abort();
+        healthAbort.current = null;
+        setHealthLoading(false);
+        setHealthError('');
         conversationsRequestId.current += 1;
         conversationsAbort.current?.abort();
         conversationsAbort.current = null;
@@ -798,8 +952,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             return;
         }
 
-        void loadConversations(normalized);
-        void loadModels(normalized);
+        void runRootLoad(normalized);
     };
 
     // Select one conversation. A reply generated for the previously selected
@@ -1111,7 +1264,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                 type="text"
                                 value={apiRootInput}
                                 aria-label="Chat-assistant API root"
-                                placeholder="http://127.0.0.1:5181/v1/chat-assistant"
+                                placeholder="http://127.0.0.1:5182/v1/chat-assistant"
                                 onChange={(event) => setApiRootInput(event.target.value)}
                                 onKeyDown={(event) => {
                                     if (event.key === 'Enter') applyApiRoot();
@@ -1128,10 +1281,18 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                             </Btn>
                         </GenerateRow>
                         <GenerateHint>
-                            Preset: loopback dashboards use http://127.0.0.1:5181/v1/chat-assistant;
-                            other hosts use this page's hostname on port 5181; GitHub Pages falls
-                            back to the LAN address. Absolute http(s) roots and same-origin paths
-                            are accepted.
+                            Preset: loopback dashboards use {CHAT_ASSISTANT_LOCALHOST_ROOT}; every
+                            other page (LAN, public DNS, custom domain or GitHub Pages) uses the
+                            fixed LAN server {CHAT_ASSISTANT_LAN_ROOT}. The page hostname is never
+                            used as the API host. Absolute http(s) roots and same-origin paths are
+                            accepted; custom non-5181 ports are allowed, while 5181 is reserved for
+                            the generic harness.
+                        </GenerateHint>
+                        <GenerateHint>
+                            The dashboard verifies GET /health identifies the NoobScript
+                            chat assistant (service noobscript-chat-assistant, api_root
+                            /v1/chat-assistant) before listing conversations or models; a custom
+                            root on the wrong server fails here first.
                         </GenerateHint>
                         <GenerateHint>
                             Serving the dashboard from a different host than the chat-assistant
@@ -1140,6 +1301,34 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                             the server to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0;
                             the allowlist alone cannot make an unreachable listener answer.
                         </GenerateHint>
+                        {healthLoading && (
+                            <GenerateStatus
+                                tone="muted"
+                                role="status"
+                                data-testid="generate-text-health-loading"
+                            >
+                                Verifying chat-assistant server…
+                            </GenerateStatus>
+                        )}
+                        {healthError && (
+                            <GenerateRow>
+                                <GenerateStatus
+                                    tone="error"
+                                    role="alert"
+                                    data-testid="generate-text-health-error"
+                                >
+                                    {healthError}
+                                </GenerateStatus>
+                                <Btn
+                                    type="button"
+                                    onClick={() => void runRootLoad(appliedRoot)}
+                                    aria-label="Retry chat-assistant health check"
+                                    data-testid="generate-text-health-retry"
+                                >
+                                    Retry
+                                </Btn>
+                            </GenerateRow>
+                        )}
                         {rootError && (
                             <GenerateStatus
                                 tone="error"
@@ -1254,7 +1443,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                 </GenerateStatus>
                                 <Btn
                                     type="button"
-                                    onClick={() => void loadConversations(appliedRoot)}
+                                    onClick={retryConversations}
                                     aria-label="Retry loading conversations"
                                     data-testid="generate-text-sessions-retry"
                                 >
@@ -1340,7 +1529,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                 </GenerateStatus>
                                 <Btn
                                     type="button"
-                                    onClick={() => void loadModels(appliedRoot)}
+                                    onClick={retryModels}
                                     aria-label="Retry loading models"
                                     data-testid="generate-text-models-retry"
                                 >

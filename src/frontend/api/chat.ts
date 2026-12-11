@@ -2,16 +2,24 @@
 //
 // WHY THIS FILE EXISTS: the dashboard needs exactly one browser-facing surface
 // for model-assisted generation — the chat-assistant server rooted at
-// `/v1/chat-assistant` (default listener port 5181). It must NOT touch the
-// generic harness (`/v1/harness`) or the old sessions/threads/definition
-// concepts: the chat-assistant server resolves host/entry threads internally,
-// so the client only knows conversations and models. The client is local and
-// typed instead of importing @loadscript/harness or @underload/harness: those
-// browser clients resolve their API root once at module load, while this
-// dialog honors a root the user edits and re-lists immediately.
+// `/v1/chat-assistant` on its exclusive standalone port 5182. Port 5181 is
+// reserved by architecture for the generic harness (`/v1/harness`), so a
+// chat-assistant URL on 5181 is a configuration error, never a fallback. The
+// client must NOT touch the generic harness or the old sessions/threads/
+// definition concepts: the chat-assistant server resolves host/entry threads
+// internally, so the client only knows conversations and models. The client is
+// local and typed instead of importing @loadscript/harness or
+// @underload/harness: those browser clients resolve their API root once at
+// module load, while this dialog honors a root the user edits and re-lists
+// immediately.
 //
 // CONTRACT (fixed by the concurrently implemented server routes — do not
 // change one side alone):
+//   GET   {root}/health → {ok:true,service:'noobscript-chat-assistant',
+//         api_version:'v1',api_root:'/v1/chat-assistant',port,epoch}
+//         Identity probe. The dialog verifies it once per applied root BEFORE
+//         conversations/models, so a custom root pointing at the wrong server
+//         (or at 5181) fails clearly instead of adopting generic session APIs.
 //   GET   {root}/conversations?limit=100[&cursor=…] → {items,next_cursor,…}
 //         each item {id,title?,model,status,created_at,updated_at,turn_count,thread_count}
 //         `model` is the conversation's last-used/current model.
@@ -29,15 +37,23 @@
 // page, which is the only page a small chat roster ever returns.
 //
 // ROOT RESOLUTION: `?chatAssistantRoot=` override beats the newly versioned
-// remembered root, which beats the host-aware preset. Only absolute http/https
+// remembered root, which beats the fixed host preset. Only absolute http/https
 // URLs and same-origin absolute paths are accepted; trailing slashes are
 // trimmed because every request builder appends its own route.
 //
+// FIXED PRESETS (never page-derived): a loopback page talks to the loopback
+// listener at 127.0.0.1:5182; EVERY other page — LAN, public DNS/custom domain
+// (including comfy.erosire.com), GitHub Pages and SSR — talks to the fixed LAN
+// server at 192.168.50.109:5182. The old "page hostname on the chat port"
+// inference is gone: it generated wrong URLs such as
+// `http://comfy.erosire.com:5181/v1/chat-assistant`.
+//
 // ROOT MIGRATION: the old `comfyDashboard:chatApiRoot` / `?chatApiRoot=` values
-// are deliberately IGNORED (never read, never rewritten). They may point at the
-// generic harness; silently reusing them would put the dashboard back on the
-// CORS-failing surface. The versioned keys are `comfyDashboard:chatAssistantRoot:v2`
-// and `?chatAssistantRoot=`.
+// are deliberately IGNORED (never read, never rewritten). The v2 remembered
+// root (`comfyDashboard:chatAssistantRoot:v2`) is also IGNORED and left
+// untouched: it may hold an inferred custom-DNS host or a 5181 endpoint from
+// the page-derived era. Values are now remembered under the v3 key; the
+// `?chatAssistantRoot=` override remains the one-shot escape hatch.
 //
 // SAME-ORIGIN ROOT SENTINEL: `''` is the ONE internal representation of the
 // same-origin root `/`. `normalizeChatAssistantRoot('/')` returns it, storage
@@ -55,8 +71,16 @@ import { arrayEach, isNumber, isObject } from '@presource/core';
 import { LOCAL_AREA_NETWORK_HOST_NAME } from '../../config';
 import { getPageProtocol, isMixedContentBlocked } from '../config';
 
-/** localStorage key for the remembered chat-assistant root (new versioned key). */
-export const CHAT_ASSISTANT_ROOT_STORAGE_KEY = 'comfyDashboard:chatAssistantRoot:v2';
+/** localStorage key for the remembered chat-assistant root (clean v3 key). */
+export const CHAT_ASSISTANT_ROOT_STORAGE_KEY = 'comfyDashboard:chatAssistantRoot:v3';
+
+/**
+ * The superseded v2 key: IGNORED on purpose and never rewritten. It may hold an
+ * old page-host-inferred custom DNS root or a 5181 endpoint; either would put
+ * the dashboard back on the wrong server.
+ */
+export const SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2 =
+    'comfyDashboard:chatAssistantRoot:v2';
 
 /** The old ambiguous key: IGNORED on purpose (may target the generic harness). */
 export const LEGACY_CHAT_API_ROOT_STORAGE_KEY = 'comfyDashboard:chatApiRoot';
@@ -70,11 +94,20 @@ export const LEGACY_CHAT_API_ROOT_PARAM = 'chatApiRoot';
 /** localStorage key for the explicit dashboard model override. */
 export const CHAT_ASSISTANT_MODEL_STORAGE_KEY = 'comfyDashboard:chatAssistantModel:v1';
 
-/** Default chat-assistant listener port. */
-export const CHAT_ASSISTANT_PORT = 5181;
+/** Exclusive chat-assistant listener port (generic harness keeps 5181). */
+export const CHAT_ASSISTANT_PORT = 5182;
+
+/** The generic standalone harness port; 5181 is reserved and never a chat root. */
+export const CHAT_ASSISTANT_GENERIC_HARNESS_PORT = 5181;
 
 /** Fixed route root the browser-facing client appends its calls to. */
 export const CHAT_ASSISTANT_PATH = '/v1/chat-assistant';
+
+/** Service name `GET /health` must report to identify the chat assistant. */
+export const CHAT_ASSISTANT_HEALTH_SERVICE = 'noobscript-chat-assistant';
+
+/** API version `GET /health` must report for this client contract. */
+export const CHAT_ASSISTANT_HEALTH_API_VERSION = 'v1';
 
 /** Page size sent to the list route (100 is the server page maximum). */
 export const CHAT_PAGE_LIMIT = 100;
@@ -86,12 +119,13 @@ export const CHAT_PAGE_LIMIT = 100;
  */
 export const CHAT_MAX_PAGES = 500;
 
-// Host-aware presets. A loopback dashboard talks to the loopback chat-assistant
-// listener through 127.0.0.1 (the chat server's default bind address); any
-// other same-host deployment uses the page hostname on the chat port. The LAN
-// preset survives only as the GitHub-Pages/no-window fallback, because a
-// github.io page has no same-host server. Plain http mirrors the backend (the
-// chat-assistant listener has no TLS listener of its own).
+// Fixed presets. A loopback dashboard talks to the loopback chat-assistant
+// listener through 127.0.0.1 (the chat server's default bind address). Every
+// other page — LAN IP, public DNS/custom domain, GitHub Pages, or no-window
+// SSR — uses the operator LAN address. The page hostname is deliberately NOT
+// part of either root: deriving the API host produced wrong URLs on custom
+// domains. Plain http mirrors the backend (the chat-assistant listener has no
+// TLS listener of its own).
 export const CHAT_ASSISTANT_LOCALHOST_ROOT = `http://127.0.0.1:${CHAT_ASSISTANT_PORT}${CHAT_ASSISTANT_PATH}`;
 export const CHAT_ASSISTANT_LAN_ROOT = `http://${LOCAL_AREA_NETWORK_HOST_NAME}:${CHAT_ASSISTANT_PORT}${CHAT_ASSISTANT_PATH}`;
 
@@ -135,6 +169,29 @@ export type ChatModelCatalog = {
     observedAt?: number;
 };
 
+/**
+ * Decoded `GET /health` identity envelope. `service` and `apiRoot` prove the
+ * root points at THIS chat-assistant API rather than the generic harness or an
+ * unrelated server. `port` is the listener's real port (ephemeral/custom ports
+ * are valid and must not be forced to 5182); `epoch` identifies the server boot.
+ */
+export type ChatAssistantHealth = {
+    service: typeof CHAT_ASSISTANT_HEALTH_SERVICE;
+    apiVersion: typeof CHAT_ASSISTANT_HEALTH_API_VERSION;
+    apiRoot: typeof CHAT_ASSISTANT_PATH;
+    port: number;
+    epoch: string;
+};
+
+/**
+ * Identity failure copy for an envelope that is not the chat-assistant health
+ * contract. Kept as one constant so the dialog and tests agree exactly.
+ */
+export const CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR =
+    `The server did not identify as the NoobScript chat assistant: GET /health must report ` +
+    `ok:true, service "${CHAT_ASSISTANT_HEALTH_SERVICE}", api_version ` +
+    `"${CHAT_ASSISTANT_HEALTH_API_VERSION}" and api_root "${CHAT_ASSISTANT_PATH}".`;
+
 /** Injectable fetch/signal so tests never touch the network. */
 export type ChatRequestOptions = {
     signal?: AbortSignal;
@@ -149,7 +206,7 @@ export type ChatRequestOptions = {
  *
  * Accepted:
  *   - absolute http/https URLs with a non-empty host
- *     (`http://127.0.0.1:5181/v1/chat-assistant`)
+ *     (`http://127.0.0.1:5182/v1/chat-assistant`)
  *   - same-origin absolute paths (`/v1/chat-assistant`, or `/` normalized to '')
  * Rejected: other schemes, missing hosts, protocol-relative `//host`, query or
  * hash fragments, and blank input. The result never ends in '/': request
@@ -199,7 +256,8 @@ export const resolveChatAssistantRootOverride = (search?: string): string | null
 /**
  * The remembered root, or null when absent/invalid/unreadable. A stored empty
  * string is a real value: it means "same origin" (the user saved `/`).
- * The legacy `comfyDashboard:chatApiRoot` key is never read.
+ * Only the v3 key is read. The legacy `comfyDashboard:chatApiRoot` key and the
+ * superseded v2 root key are never read and never rewritten.
  */
 export const readStoredChatAssistantRoot = (): string | null => {
     const storage = chatStorage();
@@ -248,20 +306,20 @@ export const persistChatAssistantRoot = (root: string): ChatRootSaveResult | nul
 /** Loopback page hosts whose chat traffic must stay on the loopback listener. */
 const LOOPBACK_PAGE_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
 
-/** GitHub Pages has no same-host server, so it keeps the operator LAN preset. */
-const isGithubPagesHost = (host: string): boolean =>
-    host === 'github.io' || host.endsWith('.github.io');
-
-/** The host-aware preset (loopback pages stay on loopback). */
+/**
+ * The fixed preset: loopback pages use the loopback listener; EVERY other page
+ * uses the operator LAN server. `hostname` is injectable for deterministic
+ * tests, but it only selects those two branches — it is never inserted into the
+ * URL, so a page on comfy.erosire.com (or any public/custom DNS) cannot
+ * generate an API host of its own. An empty/SSR host is non-loopback → LAN.
+ */
 export const defaultChatAssistantRoot = (hostname?: string): string => {
     const host = (
         hostname ?? (typeof window === 'undefined' ? '' : window.location.hostname)
     ).toLowerCase();
-    // No window (SSR/test import) or GitHub Pages: the operator LAN fallback.
-    if (host.length === 0 || isGithubPagesHost(host)) return CHAT_ASSISTANT_LAN_ROOT;
-    if (LOOPBACK_PAGE_HOSTS.has(host)) return CHAT_ASSISTANT_LOCALHOST_ROOT;
-    // Normal same-host deployment: same hostname, chat-assistant port.
-    return `http://${host}:${CHAT_ASSISTANT_PORT}${CHAT_ASSISTANT_PATH}`;
+    return LOOPBACK_PAGE_HOSTS.has(host)
+        ? CHAT_ASSISTANT_LOCALHOST_ROOT
+        : CHAT_ASSISTANT_LAN_ROOT;
 };
 
 /** The root the dialog starts with: override → remembered → preset. */
@@ -344,11 +402,36 @@ export const isGenericHarnessChatRoot = (root: string): boolean => {
     return /(^|\/)v1\/harness(\/|$)/.test(chatRootPathname(normalized));
 };
 
+/**
+ * True for an absolute root that uses port 5181. That port is reserved for the
+ * generic standalone harness, so it can never be the chat-assistant target — even
+ * when the pathname looks right. Same-origin paths cannot express a port and are
+ * never rejected here. Custom non-5181 ports remain legal: they are accepted and
+ * verified through `GET /health`, which keeps ephemeral/custom deployments working.
+ */
+export const isReservedGenericHarnessPortRoot = (root: string): boolean => {
+    if (root === '' || root.startsWith('/')) return false;
+    const normalized = normalizeChatAssistantRoot(root);
+    if (normalized === null) return false;
+    try {
+        return new URL(normalized).port === String(CHAT_ASSISTANT_GENERIC_HARNESS_PORT);
+    } catch {
+        return false;
+    }
+};
+
 /** The chat-assistant equivalent of a configured root (for error copy). */
 const chatAssistantRootSuggestion = (root: string): string => {
     if (root === '' || root.startsWith('/')) return CHAT_ASSISTANT_PATH;
     try {
-        return `${new URL(root).origin}${CHAT_ASSISTANT_PATH}`;
+        const parsed = new URL(root);
+        // 5181 is the reserved generic-harness port: correct it to the chat
+        // server's exclusive 5182. A custom non-5181 port is preserved because
+        // the operator may deliberately run the chat server there.
+        if (parsed.port === String(CHAT_ASSISTANT_GENERIC_HARNESS_PORT)) {
+            parsed.port = String(CHAT_ASSISTANT_PORT);
+        }
+        return `${parsed.origin}${CHAT_ASSISTANT_PATH}`;
     } catch {
         return CHAT_ASSISTANT_LOCALHOST_ROOT;
     }
@@ -374,9 +457,13 @@ export const CHAT_ASSISTANT_HOST_VARIABLE = 'CHAT_ASSISTANT_HOST';
  *
  *   1. Generic `/v1/harness` roots: the dashboard's only chat surface is the
  *      chat-assistant routes, so name the replacement directly.
- *   2. HTTPS page + plain-http non-loopback root: browsers block this as
+ *   2. Any absolute root on port 5181: that port is reserved for the generic
+ *      standalone harness, so a chat-assistant URL there can never be the
+ *      intended server; correct it to 5182.
+ *   3. HTTPS page + plain-http non-loopback root: browsers block this as
  *      mixed content, which commonly surfaces as a bare CORS-looking fetch
- *      failure. Name the real cause and both fixes.
+ *      failure. Name the real cause and both fixes. This stays honest for the
+ *      fixed LAN default (192.168.50.109:5182) on an HTTPS custom domain.
  */
 export const chatAssistantRootProblem = (
     root: string,
@@ -389,6 +476,15 @@ export const chatAssistantRootProblem = (
         return (
             `This root targets the generic harness (/v1/harness). The dashboard only ` +
             `uses the chat-assistant server: enter ${chatAssistantRootSuggestion(normalized)} ` +
+            `(port ${CHAT_ASSISTANT_PORT}, path ${CHAT_ASSISTANT_PATH}).`
+        );
+    }
+
+    if (isReservedGenericHarnessPortRoot(normalized)) {
+        return (
+            `This root targets port ${CHAT_ASSISTANT_GENERIC_HARNESS_PORT}, which is reserved ` +
+            `for the generic harness. The dashboard only uses the chat-assistant server on ` +
+            `port ${CHAT_ASSISTANT_PORT}: enter ${chatAssistantRootSuggestion(normalized)} ` +
             `(port ${CHAT_ASSISTANT_PORT}, path ${CHAT_ASSISTANT_PATH}).`
         );
     }
@@ -459,6 +555,9 @@ const chatApiBase = (apiRoot: string): string => {
 /** Append an opaque paging cursor to an already-built list URL. */
 const withChatCursor = (url: string, cursor: string | null): string =>
     cursor === null ? url : `${url}&cursor=${encodeURIComponent(cursor)}`;
+
+/** `GET {root}/health`. */
+export const chatHealthUrl = (apiRoot: string): string => `${chatApiBase(apiRoot)}/health`;
 
 /** `GET {root}/conversations?limit=100[&cursor=…]`. */
 export const chatConversationsUrl = (apiRoot: string, cursor: string | null = null): string =>
@@ -651,6 +750,56 @@ const chatRequestJson = async (
         throw new Error(`${action}: the chat API returned a non-JSON response.`);
     }
 };
+
+/**
+ * Decode `GET /health` and prove the envelope is the chat-assistant identity
+ * contract. `ok` must be exactly true and `service`/`api_version`/`api_root`
+ * must match; `port` must be a number but is deliberately allowed to be any
+ * listener port (5182 is the default, not a requirement: ephemeral and custom
+ * deployments report their real port). `epoch` is carried through as the server
+ * boot identity.
+ */
+export const parseChatAssistantHealth = (value: unknown): ChatAssistantHealth => {
+    if (!isObject(value)) throw new Error(CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR);
+    const record = value as Record<string, unknown>;
+    if (
+        record.ok !== true ||
+        record.service !== CHAT_ASSISTANT_HEALTH_SERVICE ||
+        record.api_version !== CHAT_ASSISTANT_HEALTH_API_VERSION ||
+        record.api_root !== CHAT_ASSISTANT_PATH ||
+        !isNumber(record.port) ||
+        typeof record.epoch !== 'string'
+    ) {
+        throw new Error(CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR);
+    }
+
+    return {
+        service: CHAT_ASSISTANT_HEALTH_SERVICE,
+        apiVersion: CHAT_ASSISTANT_HEALTH_API_VERSION,
+        apiRoot: CHAT_ASSISTANT_PATH,
+        port: record.port,
+        epoch: record.epoch
+    };
+};
+
+/**
+ * `GET {root}/health` identity probe. The dialog calls this once per applied
+ * root before conversations/models; transport, HTTP and malformed-envelope
+ * failures all propagate (aborts untouched) so the caller can refuse to load.
+ */
+export const fetchChatAssistantHealth = async (
+    apiRoot: string,
+    options?: ChatRequestOptions
+): Promise<ChatAssistantHealth> =>
+    parseChatAssistantHealth(
+        await chatRequestJson(
+            chatHealthUrl(apiRoot),
+            apiRoot,
+            { method: 'GET' },
+            options,
+            'Failed to verify the chat-assistant server'
+        )
+    );
 
 /**
  * Follow every `next_cursor` page for one collection. Repeating cursors stop
