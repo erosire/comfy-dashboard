@@ -71,7 +71,6 @@ import {
     type ChatModelCatalog,
     type ChatSampleResponse
 } from '../../../api';
-import { getPageProtocol } from '../../../config';
 import { theme } from '../../../styles';
 import { AutoGrowTextarea, type AutoGrowTextareaProps } from './AutoGrowTextarea';
 import { Btn, BtnPrimary } from './ui';
@@ -877,7 +876,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         // only fails later as a bare fetch/CORS error.
         if (isGenericHarnessChatRoot(normalized)) {
             setRootError(
-                chatAssistantRootProblem(normalized, getPageProtocol()) ??
+                chatAssistantRootProblem(normalized) ??
                     'This root targets the generic harness. Enter the chat-assistant root instead.'
             );
             setRootMessage('');
@@ -890,7 +889,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         // the configuration error deserves the direct correction.
         if (isReservedGenericHarnessPortRoot(normalized)) {
             setRootError(
-                chatAssistantRootProblem(normalized, getPageProtocol()) ??
+                chatAssistantRootProblem(normalized) ??
                     `This root targets port 5181, which is reserved for the generic harness. ` +
                         `Enter the chat-assistant root on port ${CHAT_ASSISTANT_PORT}.`
             );
@@ -1211,9 +1210,9 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     // resolves its host/entry thread internally, so no thread lookup gate.
     const canGenerate = selectedConversation !== null;
 
-    // A configured root that cannot work is named immediately (legacy harness
-    // or HTTPS→plain-http mixed content), not only after a failed fetch.
-    const rootWarning = chatAssistantRootProblem(appliedRoot, getPageProtocol());
+    // A configured root that cannot work is named immediately (legacy harness),
+    // not only after a failed fetch.
+    const rootWarning = chatAssistantRootProblem(appliedRoot);
 
     return (
         <GenerateOverlay
@@ -1298,10 +1297,9 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                             All browser origins are allowed, so a cross-origin page needs no
                             server configuration. If the dialog still cannot reach the server,
                             check the root and port above; a LAN dashboard also needs the server
-                            to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0; an
-                            HTTPS page cannot call a plain-http listener (mixed content, not
-                            CORS); and a private-network request may still need the browser's
-                            Private Network Access permission.
+                            to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0; and a
+                            private-network request may still need the browser's Private Network
+                            Access permission.
                         </GenerateHint>
                         {healthLoading && (
                             <GenerateStatus

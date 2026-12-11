@@ -62,14 +62,12 @@
 // apply/persist/reload and every request builder on one policy.
 //
 // Cross-references:
-//   - src/frontend/config.ts        — getPageProtocol / isMixedContentBlocked
-//   - src/frontend/config.ts (src/) — LOCAL_AREA_NETWORK_HOST_NAME for the LAN preset
+//   - src/config.ts                  — LOCAL_AREA_NETWORK_HOST_NAME for the LAN preset
 //   - GenerateTextDialog.tsx        — the only consumer
 //   - CopyableTextarea.tsx          — the wand action that opens the dialog
 
 import { arrayEach, isNumber, isObject } from '@presource/core';
 import { LOCAL_AREA_NETWORK_HOST_NAME } from '../../config';
-import { getPageProtocol, isMixedContentBlocked } from '../config';
 
 /** localStorage key for the remembered chat-assistant root (clean v3 key). */
 export const CHAT_ASSISTANT_ROOT_STORAGE_KEY = 'comfyDashboard:chatAssistantRoot:v3';
@@ -437,15 +435,6 @@ const chatAssistantRootSuggestion = (root: string): string => {
     }
 };
 
-/** Hostname of a mixed-content target (for error copy). */
-const mixedContentHost = (root: string): string => {
-    try {
-        return new URL(root).hostname;
-    } catch {
-        return root;
-    }
-};
-
 /** The exact server-side bind variable operators must configure on a LAN. */
 export const CHAT_ASSISTANT_HOST_VARIABLE = 'CHAT_ASSISTANT_HOST';
 
@@ -457,16 +446,8 @@ export const CHAT_ASSISTANT_HOST_VARIABLE = 'CHAT_ASSISTANT_HOST';
  *   2. Any absolute root on port 5181: that port is reserved for the generic
  *      standalone harness, so a chat-assistant URL there can never be the
  *      intended server; correct it to 5182.
- *   3. HTTPS page + plain-http non-loopback root: browsers block this as
- *      mixed content. It commonly surfaces as a bare CORS-looking fetch
- *      failure, but it is NOT a CORS failure and no origin setting fixes it.
- *      Name the real cause and both fixes. This stays honest for the fixed LAN
- *      default (192.168.50.109:5182) on an HTTPS custom domain.
  */
-export const chatAssistantRootProblem = (
-    root: string,
-    pageProtocol: string
-): string | null => {
+export const chatAssistantRootProblem = (root: string): string | null => {
     const normalized = root === '' ? '' : normalizeChatAssistantRoot(root);
     if (normalized === null) return null;
 
@@ -487,15 +468,6 @@ export const chatAssistantRootProblem = (
         );
     }
 
-    if (isMixedContentBlocked(normalized, pageProtocol)) {
-        return (
-            `This page is served over HTTPS, so the browser blocks plain-http requests to ` +
-            `${mixedContentHost(normalized)} as mixed content — this is NOT a CORS failure ` +
-            `and no origin setting can fix it. Use an HTTPS chat-assistant root (a TLS proxy ` +
-            `or tunnel in front of port ${CHAT_ASSISTANT_PORT}), or open the dashboard over HTTP.`
-        );
-    }
-
     return null;
 };
 
@@ -510,8 +482,6 @@ export const chatAssistantRootProblem = (
  *   - wrong root or port (the request never reaches the assistant routes);
  *   - listener reachability (a LAN dashboard needs the server bound to a
  *     reachable interface, `CHAT_ASSISTANT_HOST=0.0.0.0`);
- *   - HTTPS page → plain-http listener, which the browser blocks as MIXED
- *     CONTENT (not CORS), covered separately by `chatAssistantRootProblem`;
  *   - a private-network request the browser has not granted PNA permission for.
  *
  * An HTTP response the server DID produce keeps its real error envelope; this
@@ -522,22 +492,20 @@ export const chatAssistantServerHint = (): string =>
     `All browser origins are allowed by the chat-assistant server, so check that it is ` +
     `running on port ${CHAT_ASSISTANT_PORT} and that the root ends with ` +
     `${CHAT_ASSISTANT_PATH}. A dashboard reaching it over the LAN needs the server to bind ` +
-    `a reachable interface with ${CHAT_ASSISTANT_HOST_VARIABLE}=0.0.0.0; an HTTPS page ` +
-    `cannot call a plain-http listener (mixed content, not CORS); and a private-network ` +
+    `a reachable interface with ${CHAT_ASSISTANT_HOST_VARIABLE}=0.0.0.0; and a private-network ` +
     `request may still need the browser's Private Network Access permission.`;
 
 /**
  * Turn a fetch-level failure into an actionable message. Called only when the
- * request never produced a response (network/CORS/mixed-content); abort errors
- * are propagated untouched by the caller.
+ * request never produced a response (network/CORS); abort errors are propagated
+ * untouched by the caller.
  */
 export const describeChatAssistantTransportError = (
     root: string,
-    action: string,
-    pageProtocol: string
+    action: string
 ): string => {
     const base = `${action}: could not reach the chat-assistant server at ${displayChatAssistantRoot(root)}.`;
-    const problem = chatAssistantRootProblem(root, pageProtocol);
+    const problem = chatAssistantRootProblem(root);
     return problem === null ? `${base} ${chatAssistantServerHint()}` : `${base} ${problem}`;
 };
 
@@ -696,8 +664,7 @@ const chatResponseError = async (
         (response.status === 404 || response.status === 405)
     ) {
         return new Error(
-            chatAssistantRootProblem(root, getPageProtocol()) ??
-                `${action} (HTTP ${response.status})`
+            chatAssistantRootProblem(root) ?? `${action} (HTTP ${response.status})`
         );
     }
 
@@ -730,7 +697,7 @@ const chatResponseError = async (
 
 /**
  * Fetch and decode one JSON response, mapping transport failures (network,
- * CORS, mixed content) to actionable text and contract errors to the action.
+ * CORS) to actionable text and contract errors to the action.
  */
 const chatRequestJson = async (
     url: string,
@@ -746,9 +713,7 @@ const chatRequestJson = async (
     } catch (error) {
         // Aborts propagate untouched so callers can ignore cancelled lookups.
         if (options?.signal?.aborted || isAbortError(error)) throw error;
-        throw new Error(
-            describeChatAssistantTransportError(root, action, getPageProtocol())
-        );
+        throw new Error(describeChatAssistantTransportError(root, action));
     }
     if (!response.ok) throw await chatResponseError(response, root, action);
     try {
@@ -864,10 +829,17 @@ export const sortChatConversations = (
         return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
 
-/** Display label for one conversation row: its title, else the stable id. */
+/** Title shown for a conversation the server reports without one. */
+export const CHAT_CONVERSATION_UNTITLED_LABEL = 'New conversation';
+
+/**
+ * Display label for one conversation row: its title, else the standard untitled
+ * label. The row's id is rendered separately beside the label, so falling back
+ * to the id here would show the same UUID twice instead of a title.
+ */
 export const chatConversationLabel = (conversation: ChatConversationSummary): string => {
     const title = conversation.title?.trim();
-    return title && title.length > 0 ? title : conversation.id;
+    return title && title.length > 0 ? title : CHAT_CONVERSATION_UNTITLED_LABEL;
 };
 
 /** Load the chat conversations, paging safely, ordered for the dropdown. */

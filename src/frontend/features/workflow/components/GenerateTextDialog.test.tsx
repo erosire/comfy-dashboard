@@ -397,8 +397,8 @@ describe('GenerateTextDialog initial state', () => {
         await renderDialog();
 
         // There is no origin allowlist to configure. The guidance names the
-        // layers that can still fail: wrong root/port, LAN bind, mixed content
-        // (not CORS) and the browser's PNA permission.
+        // layers that can still fail: wrong root/port, LAN bind and the
+        // browser's PNA permission.
         const hint = [...container.querySelectorAll('div')].find((element) =>
             element.textContent?.startsWith('All browser origins are allowed')
         )!;
@@ -406,8 +406,7 @@ describe('GenerateTextDialog initial state', () => {
             'All browser origins are allowed, so a cross-origin page needs no server ' +
                 'configuration. If the dialog still cannot reach the server, check the root ' +
                 'and port above; a LAN dashboard also needs the server to bind a reachable ' +
-                'interface with CHAT_ASSISTANT_HOST=0.0.0.0; an HTTPS page cannot call a ' +
-                'plain-http listener (mixed content, not CORS); and a private-network ' +
+                'interface with CHAT_ASSISTANT_HOST=0.0.0.0; and a private-network ' +
                 "request may still need the browser's Private Network Access permission."
         );
     });
@@ -933,7 +932,7 @@ describe('GenerateTextDialog health identity gate', () => {
         expect(byTestId('generate-text-sessions-status')).toBeNull();
     });
 
-    it('keeps mixed-content/transport guidance honest for an unreachable health probe', async () => {
+    it('keeps transport guidance honest for an unreachable health probe', async () => {
         const fetchMock = stubChatFetch({
             health: () => Promise.reject(new TypeError('Failed to fetch'))
         });
@@ -1161,6 +1160,22 @@ describe('GenerateTextDialog conversation search', () => {
         pressKey(search, 'Escape');
         expect(search.getAttribute('aria-expanded')).toBe('false');
         expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+    });
+
+    it('shows the untitled label beside the id for a conversation without a title', async () => {
+        const id = '08f07ee8-5a9e-4ec0-af1d-0a4361ecb103';
+        stubChatFetch({ conversations: () => page([{ id, updated_at: 1 }]) });
+        await renderDialog();
+
+        focusSearch();
+        expect(byTestId('generate-text-session-option-0')!.textContent).toBe(
+            `New conversation${id}`
+        );
+
+        await selectConversation(0);
+        expect(byTestId('generate-text-selected-session')!.textContent).toBe(
+            `Selected: New conversation (${id})`
+        );
     });
 
     it('Escape with the list already closed dismisses through the dialog close path', async () => {

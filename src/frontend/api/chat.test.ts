@@ -27,6 +27,7 @@ import {
     CHAT_ASSISTANT_MODEL_STORAGE_KEY,
     CHAT_ASSISTANT_PATH,
     CHAT_ASSISTANT_ROOT_STORAGE_KEY,
+    CHAT_CONVERSATION_UNTITLED_LABEL,
     LEGACY_CHAT_API_ROOT_STORAGE_KEY,
     SUPERSEDED_CHAT_ASSISTANT_ROOT_STORAGE_KEY_V2,
     chatAssistantRootProblem,
@@ -387,12 +388,12 @@ describe('chat-assistant root diagnostics', () => {
     });
 
     it('explains a generic harness root and names the 5182 chat-assistant replacement', () => {
-        expect(chatAssistantRootProblem('http://h:5181/v1/harness', 'http:')).toBe(
+        expect(chatAssistantRootProblem('http://h:5181/v1/harness')).toBe(
             'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
                 'the chat-assistant server: enter http://h:5182/v1/chat-assistant ' +
                 '(port 5182, path /v1/chat-assistant).'
         );
-        expect(chatAssistantRootProblem('/v1/harness', 'http:')).toBe(
+        expect(chatAssistantRootProblem('/v1/harness')).toBe(
             'This root targets the generic harness (/v1/harness). The dashboard only uses ' +
                 'the chat-assistant server: enter /v1/chat-assistant ' +
                 '(port 5182, path /v1/chat-assistant).'
@@ -400,79 +401,53 @@ describe('chat-assistant root diagnostics', () => {
     });
 
     it('corrects a chat-assistant URL on the reserved generic 5181 port to 5182', () => {
-        expect(chatAssistantRootProblem('http://h:5181/v1/chat-assistant', 'http:')).toBe(
+        expect(chatAssistantRootProblem('http://h:5181/v1/chat-assistant')).toBe(
             'This root targets port 5181, which is reserved for the generic harness. The ' +
                 'dashboard only uses the chat-assistant server on port 5182: enter ' +
                 'http://h:5182/v1/chat-assistant (port 5182, path /v1/chat-assistant).'
         );
         // A custom non-5181 port is intentionally NOT prevented.
-        expect(chatAssistantRootProblem('http://h:6001/v1/chat-assistant', 'http:')).toBeNull();
-        expect(chatAssistantRootProblem('http://h:5182/v1/chat-assistant', 'http:')).toBeNull();
+        expect(chatAssistantRootProblem('http://h:6001/v1/chat-assistant')).toBeNull();
+        expect(chatAssistantRootProblem('http://h:5182/v1/chat-assistant')).toBeNull();
     });
 
-    it('explains HTTPS pages calling plain-http non-loopback roots (mixed content)', () => {
-        expect(
-            chatAssistantRootProblem(
-                'http://192.168.50.109:5182/v1/chat-assistant',
-                'https:'
-            )
-        ).toBe(
-            'This page is served over HTTPS, so the browser blocks plain-http requests to ' +
-                '192.168.50.109 as mixed content — this is NOT a CORS failure and no ' +
-                'origin setting can fix it. Use an HTTPS chat-assistant root (a TLS proxy ' +
-                'or tunnel in front of port 5182), or open the dashboard over HTTP.'
-        );
-        // Loopback is exempt from the mixed-content rule.
-        expect(
-            chatAssistantRootProblem('http://127.0.0.1:5182/v1/chat-assistant', 'https:')
-        ).toBeNull();
-        // An HTTP page never has mixed content.
-        expect(
-            chatAssistantRootProblem('http://192.168.50.109:5182/v1/chat-assistant', 'http:')
-        ).toBeNull();
-        // A valid chat-assistant root on an HTTP page is fine.
-        expect(chatAssistantRootProblem('/v1/chat-assistant', 'http:')).toBeNull();
+    it('accepts the fixed LAN root regardless of the page protocol (no mixed-content warning)', () => {
+        expect(chatAssistantRootProblem(CHAT_ASSISTANT_LAN_ROOT)).toBeNull();
     });
 
     it('turns an unreachable chat-assistant root into an actionable transport message', () => {
         expect(
             describeChatAssistantTransportError(
                 CHAT_ASSISTANT_LOCALHOST_ROOT,
-                'Failed to load chat conversations',
-                'http:'
+                'Failed to load chat conversations'
             )
         ).toBe(
             `Failed to load chat conversations: could not reach the chat-assistant server at ` +
                 `${CHAT_ASSISTANT_LOCALHOST_ROOT}. ${chatAssistantServerHint()}`
         );
-        // The mixed-content explanation replaces the generic transport tail.
+        // A LAN root keeps the same generic transport tail.
         expect(
             describeChatAssistantTransportError(
                 'http://192.168.50.109:5182/v1/chat-assistant',
-                'Failed to load chat models',
-                'https:'
+                'Failed to load chat models'
             )
         ).toBe(
             'Failed to load chat models: could not reach the chat-assistant server at ' +
-                'http://192.168.50.109:5182/v1/chat-assistant. This page is served over ' +
-                'HTTPS, so the browser blocks plain-http requests to 192.168.50.109 as ' +
-                'mixed content — this is NOT a CORS failure and no origin setting can ' +
-                'fix it. Use an HTTPS chat-assistant root (a TLS proxy or tunnel in ' +
-                'front of port 5182), or open the dashboard over HTTP.'
+                'http://192.168.50.109:5182/v1/chat-assistant. ' +
+                chatAssistantServerHint()
         );
     });
 
     it('says every origin is allowed and names the remaining transport causes', () => {
         // No origin allowlist exists any more: the hint must say so explicitly,
         // then name the layers that can still fail — wrong root/port, LAN bind,
-        // mixed content (not CORS), and the browser's PNA permission.
+        // and the browser's PNA permission.
         const hint = chatAssistantServerHint();
         expect(hint).toBe(
             'All browser origins are allowed by the chat-assistant server, so check that ' +
                 'it is running on port 5182 and that the root ends with /v1/chat-assistant. ' +
                 'A dashboard reaching it over the LAN needs the server to bind a reachable ' +
-                'interface with CHAT_ASSISTANT_HOST=0.0.0.0; an HTTPS page cannot call a ' +
-                'plain-http listener (mixed content, not CORS); and a private-network ' +
+                'interface with CHAT_ASSISTANT_HOST=0.0.0.0; and a private-network ' +
                 "request may still need the browser's Private Network Access permission."
         );
     });
@@ -638,12 +613,14 @@ describe('chat conversation listing', () => {
         ]);
     });
 
-    it('labels a conversation by title, falling back to its id', () => {
+    it('labels a conversation by title, falling back to the untitled label', () => {
         expect(chatConversationLabel({ id: 's1', title: '  Readable title  ' })).toBe(
             'Readable title'
         );
-        expect(chatConversationLabel({ id: 's2', title: '   ' })).toBe('s2');
-        expect(chatConversationLabel({ id: 's3' })).toBe('s3');
+        expect(chatConversationLabel({ id: 's2', title: '   ' })).toBe(
+            CHAT_CONVERSATION_UNTITLED_LABEL
+        );
+        expect(chatConversationLabel({ id: 's3' })).toBe(CHAT_CONVERSATION_UNTITLED_LABEL);
     });
 });
 
