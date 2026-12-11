@@ -18,6 +18,7 @@ import React from 'react';
 import { useStateHook } from '@presource/react';
 import type { WorkflowMeta } from '../../api';
 import { fetchWorkflow as fetchWorkflowApi, generationResultUrl } from '../../api';
+import { formatBuildStamp, formatComfyDashboardUiLabel } from '../../build-label';
 import { ComfyDashboard } from '../../components';
 import { resolveBaseUrl } from '../../config';
 import { useDashboardStore } from '../../context';
@@ -50,6 +51,16 @@ import {
     type PodEntry,
     type RunIntent
 } from './components';
+
+// Header app-name fallback: the deployed build's date stamp
+// ("Comfy Dashboard 12.11.143022"), not the package version. The build
+// timestamp is injected by vite.config.ts / vitest.config.ts; formatting
+// happens here so the stamp renders in the VIEWER's local timezone. A host
+// that does not define the constant gets the bare app name.
+const APP_TITLE =
+    typeof __APP_BUILD_TIMESTAMP__ === 'number'
+        ? formatComfyDashboardUiLabel(formatBuildStamp(new Date(__APP_BUILD_TIMESTAMP__)))
+        : 'Comfy Dashboard';
 
 export type WorkflowDashboardProps = {
     baseUrl?: string;
@@ -441,17 +452,18 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                     headerControls={
                         <DashboardHeaderControls
                             onToggleSidebar={toggleSidebar}
-                            // App-name fallback carries the package version so
-                            // the visible header always identifies the release
-                            // (e.g. "Comfy Dashboard v1.0.2"); a selected
-                            // saved workflow's name still replaces it verbatim.
-                            // The version is the compile-time __APP_VERSION__
-                            // constant injected by vite.config.ts `define`
-                            // (declared ambient in src/vite-env.d.ts).
+                            // App-name fallback carries the build's date stamp
+                            // so the visible header always identifies the
+                            // deployed artifact (e.g. "Comfy Dashboard
+                            // 12.11.143022"); a selected saved workflow's name
+                            // still replaces it verbatim. The timestamp is the
+                            // compile-time __APP_BUILD_TIMESTAMP__ constant
+                            // injected by vite.config.ts `define` (declared
+                            // ambient in src/vite-env.d.ts).
                             title={
                                 isEditingSaved && store.selectedWorkflow
                                     ? store.selectedWorkflow.name
-                                    : `Comfy Dashboard v${__APP_VERSION__}`
+                                    : APP_TITLE
                             }
                             titleClickable={isEditingSaved}
                             onTitleClick={actions.openRename}

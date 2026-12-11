@@ -1,29 +1,26 @@
 // =============================================================================
-// Visible version-title regression tests
+// Visible build-date title regression tests
 //
-// The header title's APP-NAME fallback now carries the package version
-// ("Comfy Dashboard v<version>") so users can see which release they are
-// running right where the product is named. The version comes from the
-// compile-time __APP_VERSION__ constant injected by vite.config.ts /
-// vitest.config.ts `define` (readFileSync(resolve(process.cwd(),
-// 'package.json')) → JSON.stringify(pkg.version)) and declared ambient in
-// src/vite-env.d.ts — the same convention as distribution/story-generator
-// (src/features/sidebar.tsx) and distribution/ScriptingSpaceFormatter
-// (src/dashboards/FormatterDashboard.tsx footer).
+// The header title's APP-NAME fallback now carries the deployed build's date
+// stamp ("Comfy Dashboard <MM.DD.HHMMSS>") so users can see which artifact
+// they are running right where the product is named. The timestamp comes from
+// the compile-time __APP_BUILD_TIMESTAMP__ constant injected by
+// vite.config.ts / vitest.config.ts `define` (Date.now()) and declared ambient
+// in src/vite-env.d.ts; src/frontend/build-label.ts formats it in the viewer's
+// local timezone — the same convention as packages/loadscript/chat.
 //
 // Verifies BOTH title branches at the real composition point
 // (WorkflowDashboard.tsx → DashboardHeaderControls title prop):
 //   1. Fresh dashboard (no selected workflow): the header shows exactly
-//      "Comfy Dashboard v" + __APP_VERSION__ — the versioned app-name
+//      "Comfy Dashboard " + the formatted build stamp — the dated app-name
 //      fallback. Using the SAME compile constant in the expectation keeps
-//      the test version-agnostic (package bumps never break it) while still
-//      failing loudly if the `define` wiring breaks (the constant becomes a
-//      literal ReferenceError inside the test module when undefined).
+//      the test clock-agnostic (builds never break it) while still failing
+//      loudly if the `define` wiring breaks.
 //   2. A saved workflow loaded through the REAL bootstrap flow
 //      (persisted selectedId → DashboardStoreProvider → BootstrapLayer →
 //      selectWorkflow → editor parse) shows the workflow's NAME as the
-//      title — no version suffix, no app name. This pins the
-//      named-workflow branch against regressions from the version change.
+//      title — no date suffix, no app name. This pins the named-workflow
+//      branch against regressions from the title change.
 //
 // The full <App /> is mounted with the package's existing createRoot + act
 // harness (WorkflowDashboard.gpuSelect.test.tsx pattern); only the network
@@ -38,6 +35,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react-dom/test-utils';
 import { App } from '../../App';
 import { fetchWorkflow } from '../../api';
+import { formatBuildStamp, formatComfyDashboardUiLabel } from '../../build-label';
 import type { Workflow, WorkflowMeta } from '../../api';
 
 // ── Fixtures (vi.hoisted: the vi.mock factory below runs during module
@@ -189,20 +187,25 @@ function headerElement(): HTMLElement {
     return header as HTMLElement;
 }
 
-describe('WorkflowDashboard visible version title', () => {
-    it('app-name fallback shows "Comfy Dashboard v<package version>" when no workflow is selected', async () => {
+describe('WorkflowDashboard visible build-date title', () => {
+    it('app-name fallback shows "Comfy Dashboard <build date>" when no workflow is selected', async () => {
         await renderApp();
 
-        // Exact title: app name + the compile-time version constant (the
-        // same `define`-injected value vite build bakes into the bundle).
-        expect(headerElement().textContent).toBe(`Comfy Dashboard v${__APP_VERSION__}`);
+        // Exact title: app name + the compile-time build stamp (the same
+        // `define`-injected timestamp vite build bakes into the bundle).
+        const expectedTitle = formatComfyDashboardUiLabel(
+            formatBuildStamp(new Date(__APP_BUILD_TIMESTAMP__))
+        );
+        // The fallback is a build stamp (MM.DD.HHMMSS), never the package version.
+        expect(expectedTitle).toMatch(/^Comfy Dashboard \d{2}\.\d{2}\.\d{6}$/);
+        expect(headerElement().textContent).toBe(expectedTitle);
 
         // The fallback branch must not have loaded any workflow detail —
-        // proving the versioned text really is the app-name fallback.
+        // proving the dated text really is the app-name fallback.
         expect(vi.mocked(fetchWorkflow).mock.calls).toEqual([]);
     });
 
-    it('saved-workflow branch shows the workflow name verbatim — no version suffix', async () => {
+    it('saved-workflow branch shows the workflow name verbatim — no date suffix', async () => {
         // Persisted selection → the store initializer picks it up, then the
         // real bootstrap flow loads the detail (mocked fetchWorkflow).
         localStorage.setItem('comfyDashboard:selectedId', fixtures.WORKFLOW_ID);
