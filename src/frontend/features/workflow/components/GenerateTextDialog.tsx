@@ -1295,11 +1295,13 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                             root on the wrong server fails here first.
                         </GenerateHint>
                         <GenerateHint>
-                            Serving the dashboard from a different host than the chat-assistant
-                            server? Add this page's exact origin to CHAT_ASSISTANT_ALLOWED_ORIGINS
-                            on the server. A dashboard reaching the server over the LAN also needs
-                            the server to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0;
-                            the allowlist alone cannot make an unreachable listener answer.
+                            All browser origins are allowed, so a cross-origin page needs no
+                            server configuration. If the dialog still cannot reach the server,
+                            check the root and port above; a LAN dashboard also needs the server
+                            to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0; an
+                            HTTPS page cannot call a plain-http listener (mixed content, not
+                            CORS); and a private-network request may still need the browser's
+                            Private Network Access permission.
                         </GenerateHint>
                         {healthLoading && (
                             <GenerateStatus

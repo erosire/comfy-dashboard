@@ -392,22 +392,23 @@ describe('GenerateTextDialog initial state', () => {
         );
     });
 
-    it('documents both the exact-origin allowlist and the LAN bind address', async () => {
+    it('documents that every origin is allowed and names the real transport causes', async () => {
         stubChatFetch({ conversations: () => page([]) });
         await renderDialog();
 
-        // The transport guidance must not imply that adding the origin to the
-        // allowlist fixes an unreachable listener; both server variables are
-        // named, and the allowlist limitation is explicit.
+        // There is no origin allowlist to configure. The guidance names the
+        // layers that can still fail: wrong root/port, LAN bind, mixed content
+        // (not CORS) and the browser's PNA permission.
         const hint = [...container.querySelectorAll('div')].find((element) =>
-            element.textContent?.startsWith('Serving the dashboard from a different host')
+            element.textContent?.startsWith('All browser origins are allowed')
         )!;
         expect(hint.textContent).toBe(
-            'Serving the dashboard from a different host than the chat-assistant server? ' +
-                "Add this page's exact origin to CHAT_ASSISTANT_ALLOWED_ORIGINS on the " +
-                'server. A dashboard reaching the server over the LAN also needs the ' +
-                'server to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0; ' +
-                'the allowlist alone cannot make an unreachable listener answer.'
+            'All browser origins are allowed, so a cross-origin page needs no server ' +
+                'configuration. If the dialog still cannot reach the server, check the root ' +
+                'and port above; a LAN dashboard also needs the server to bind a reachable ' +
+                'interface with CHAT_ASSISTANT_HOST=0.0.0.0; an HTTPS page cannot call a ' +
+                'plain-http listener (mixed content, not CORS); and a private-network ' +
+                "request may still need the browser's Private Network Access permission."
         );
     });
 

@@ -418,9 +418,9 @@ describe('chat-assistant root diagnostics', () => {
             )
         ).toBe(
             'This page is served over HTTPS, so the browser blocks plain-http requests to ' +
-                '192.168.50.109 (often reported as a CORS error). Use an HTTPS ' +
-                'chat-assistant root (a TLS proxy or tunnel in front of port 5182), ' +
-                'or open the dashboard over HTTP.'
+                '192.168.50.109 as mixed content — this is NOT a CORS failure and no ' +
+                'origin setting can fix it. Use an HTTPS chat-assistant root (a TLS proxy ' +
+                'or tunnel in front of port 5182), or open the dashboard over HTTP.'
         );
         // Loopback is exempt from the mixed-content rule.
         expect(
@@ -445,7 +445,7 @@ describe('chat-assistant root diagnostics', () => {
             `Failed to load chat conversations: could not reach the chat-assistant server at ` +
                 `${CHAT_ASSISTANT_LOCALHOST_ROOT}. ${chatAssistantServerHint()}`
         );
-        // The mixed-content explanation replaces the generic allowlist tail.
+        // The mixed-content explanation replaces the generic transport tail.
         expect(
             describeChatAssistantTransportError(
                 'http://192.168.50.109:5182/v1/chat-assistant',
@@ -455,24 +455,25 @@ describe('chat-assistant root diagnostics', () => {
         ).toBe(
             'Failed to load chat models: could not reach the chat-assistant server at ' +
                 'http://192.168.50.109:5182/v1/chat-assistant. This page is served over ' +
-                'HTTPS, so the browser blocks plain-http requests to 192.168.50.109 ' +
-                '(often reported as a CORS error). Use an HTTPS chat-assistant root ' +
-                '(a TLS proxy or tunnel in front of port 5182), or open the dashboard ' +
-                'over HTTP.'
+                'HTTPS, so the browser blocks plain-http requests to 192.168.50.109 as ' +
+                'mixed content — this is NOT a CORS failure and no origin setting can ' +
+                'fix it. Use an HTTPS chat-assistant root (a TLS proxy or tunnel in ' +
+                'front of port 5182), or open the dashboard over HTTP.'
         );
     });
 
-    it('names both the origin allowlist and the LAN bind in the generic transport hint', () => {
-        // The generic tail covers a fetch that looks like CORS: exact-origin
-        // authorization AND listener reachability are separate causes, and the
-        // allowlist text must not pretend it can fix an unreachable bind.
-        expect(chatAssistantServerHint()).toBe(
-            'Check that the chat-assistant server is running on port 5182 and that the root ' +
-                'ends with /v1/chat-assistant. A page served from a different origin must ' +
-                'have its exact origin listed in CHAT_ASSISTANT_ALLOWED_ORIGINS on the ' +
-                'server; a dashboard reaching the server over the LAN also requires the ' +
-                'server to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0 — ' +
-                'the allowlist alone cannot make an unreachable listener answer.'
+    it('says every origin is allowed and names the remaining transport causes', () => {
+        // No origin allowlist exists any more: the hint must say so explicitly,
+        // then name the layers that can still fail — wrong root/port, LAN bind,
+        // mixed content (not CORS), and the browser's PNA permission.
+        const hint = chatAssistantServerHint();
+        expect(hint).toBe(
+            'All browser origins are allowed by the chat-assistant server, so check that ' +
+                'it is running on port 5182 and that the root ends with /v1/chat-assistant. ' +
+                'A dashboard reaching it over the LAN needs the server to bind a reachable ' +
+                'interface with CHAT_ASSISTANT_HOST=0.0.0.0; an HTTPS page cannot call a ' +
+                'plain-http listener (mixed content, not CORS); and a private-network ' +
+                "request may still need the browser's Private Network Access permission."
         );
     });
 

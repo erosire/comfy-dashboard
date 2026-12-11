@@ -446,9 +446,6 @@ const mixedContentHost = (root: string): string => {
     }
 };
 
-/** The exact server-side allowlist variable operators must configure. */
-export const CHAT_ASSISTANT_ALLOWED_ORIGINS = 'CHAT_ASSISTANT_ALLOWED_ORIGINS';
-
 /** The exact server-side bind variable operators must configure on a LAN. */
 export const CHAT_ASSISTANT_HOST_VARIABLE = 'CHAT_ASSISTANT_HOST';
 
@@ -461,9 +458,10 @@ export const CHAT_ASSISTANT_HOST_VARIABLE = 'CHAT_ASSISTANT_HOST';
  *      standalone harness, so a chat-assistant URL there can never be the
  *      intended server; correct it to 5182.
  *   3. HTTPS page + plain-http non-loopback root: browsers block this as
- *      mixed content, which commonly surfaces as a bare CORS-looking fetch
- *      failure. Name the real cause and both fixes. This stays honest for the
- *      fixed LAN default (192.168.50.109:5182) on an HTTPS custom domain.
+ *      mixed content. It commonly surfaces as a bare CORS-looking fetch
+ *      failure, but it is NOT a CORS failure and no origin setting fixes it.
+ *      Name the real cause and both fixes. This stays honest for the fixed LAN
+ *      default (192.168.50.109:5182) on an HTTPS custom domain.
  */
 export const chatAssistantRootProblem = (
     root: string,
@@ -492,9 +490,9 @@ export const chatAssistantRootProblem = (
     if (isMixedContentBlocked(normalized, pageProtocol)) {
         return (
             `This page is served over HTTPS, so the browser blocks plain-http requests to ` +
-            `${mixedContentHost(normalized)} (often reported as a CORS error). Use an HTTPS ` +
-            `chat-assistant root (a TLS proxy or tunnel in front of port ${CHAT_ASSISTANT_PORT}), ` +
-            `or open the dashboard over HTTP.`
+            `${mixedContentHost(normalized)} as mixed content — this is NOT a CORS failure ` +
+            `and no origin setting can fix it. Use an HTTPS chat-assistant root (a TLS proxy ` +
+            `or tunnel in front of port ${CHAT_ASSISTANT_PORT}), or open the dashboard over HTTP.`
         );
     }
 
@@ -504,20 +502,29 @@ export const chatAssistantRootProblem = (
 /**
  * The generic "what to check" tail for a transport failure.
  *
- * A browser fetch failure that looks like CORS has TWO independent possible
- * causes and both must be named: the exact page origin may be missing from the
- * server allowlist (cross-origin authorization), or the listener may simply be
- * bound to an interface the dashboard cannot reach (LAN reachability). Adding
- * the origin to the allowlist never fixes an unreachable bind, so the hint
- * states both variables instead of implying the allowlist is the only check.
+ * The chat-assistant server allows EVERY browser origin, so an origin
+ * allowlist is deliberately NOT part of this hint: there is no variable to
+ * configure and telling the operator to add an origin would send them after a
+ * cause that cannot exist. A fetch that still fails is one of the remaining
+ * layers instead:
+ *   - wrong root or port (the request never reaches the assistant routes);
+ *   - listener reachability (a LAN dashboard needs the server bound to a
+ *     reachable interface, `CHAT_ASSISTANT_HOST=0.0.0.0`);
+ *   - HTTPS page → plain-http listener, which the browser blocks as MIXED
+ *     CONTENT (not CORS), covered separately by `chatAssistantRootProblem`;
+ *   - a private-network request the browser has not granted PNA permission for.
+ *
+ * An HTTP response the server DID produce keeps its real error envelope; this
+ * hint is only used when the request never produced a response at all
+ * (`describeChatAssistantTransportError`, called from the fetch catch).
  */
 export const chatAssistantServerHint = (): string =>
-    `Check that the chat-assistant server is running on port ${CHAT_ASSISTANT_PORT} ` +
-    `and that the root ends with ${CHAT_ASSISTANT_PATH}. A page served from a different ` +
-    `origin must have its exact origin listed in ${CHAT_ASSISTANT_ALLOWED_ORIGINS} on the ` +
-    `server; a dashboard reaching the server over the LAN also requires the server to bind ` +
-    `a reachable interface with ${CHAT_ASSISTANT_HOST_VARIABLE}=0.0.0.0 — the allowlist ` +
-    `alone cannot make an unreachable listener answer.`;
+    `All browser origins are allowed by the chat-assistant server, so check that it is ` +
+    `running on port ${CHAT_ASSISTANT_PORT} and that the root ends with ` +
+    `${CHAT_ASSISTANT_PATH}. A dashboard reaching it over the LAN needs the server to bind ` +
+    `a reachable interface with ${CHAT_ASSISTANT_HOST_VARIABLE}=0.0.0.0; an HTTPS page ` +
+    `cannot call a plain-http listener (mixed content, not CORS); and a private-network ` +
+    `request may still need the browser's Private Network Access permission.`;
 
 /**
  * Turn a fetch-level failure into an actionable message. Called only when the
