@@ -284,10 +284,12 @@ describe('WidgetValueEditor — STRING & fallbacks', () => {
 
         expect(container.querySelector<HTMLSelectElement>('select')).toBeNull();
         expect(container.querySelector<HTMLInputElement>('input[type=number]')).toBeNull();
-        // The only button is the textarea's copy affordance — not a widget toggle.
+        // Two buttons: the textarea's copy affordance plus the explicit model
+        // generation action — no widget toggle control.
         const buttons = container.querySelectorAll<HTMLButtonElement>('button');
-        expect(buttons).toHaveLength(1);
+        expect(buttons).toHaveLength(2);
         expect(buttons[0].getAttribute('aria-label')).toBe('Copy text');
+        expect(buttons[1].getAttribute('aria-label')).toBe('Generate text for #1');
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('anything');
     });
 
@@ -664,13 +666,20 @@ describe('WidgetValueEditor — Data URI image entry points', () => {
 
     /**
      * Flush the clipboard promise chain plus the FileReader's async load.
-     * Two macrotask ticks are needed when the FileReader starts inside a
-     * promise continuation (its timer queues after the first flush timer).
+     *
+     * jsdom's FileReader fires through THREE nested `setImmediate` tasks, and
+     * the first is queued only after the async clipboard promise chain. Two
+     * `setTimeout(0)` turns were timing-sensitive: on a loaded suite the second
+     * timer could fire between FileReader's setImmediate stages, leaving the
+     * paste uncommitted (observed as an intermittent full-suite failure once
+     * another test file changed worker scheduling). Four bounded macrotask
+     * turns guarantee the whole chain lands without any wall-clock sleeps.
      */
     async function flushAsync(): Promise<void> {
         await act(async () => {
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            for (let turn = 0; turn < 4; turn += 1) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 0));
+            }
         });
     }
 
@@ -834,5 +843,352 @@ describe('widgetLabel — Power Lora Loader (rgthree)', () => {
         const widget = { value: 'x', index: 3 } as UIWidget;
         const node = { id: '7', classType: 'TotallyUnknownNode', widgets: [widget] } as unknown as UINode;
         expect(widgetLabel(node, widget)).toBe('#4');
+    });
+});
+
+// ── Model text generation action (R1/R2/R3/R5) ──────────────────────────────
+//
+// Every eligible workflow text widget (JSON tab, PROMPT tab and recursively
+// nested subgraph cards all render through WidgetValueEditor) gets the explicit
+// "Generate text" action. It must NOT appear on controls whose value the model
+// cannot replace: numbers, booleans, fixed dropdowns, dynamic COMBO name
+// pickers, structured objects, the Data URI field and base64 payloads.
+
+describe('WidgetValueEditor — model generation eligibility', () => {
+    const renderWidget = (classType: string, value: unknown, index = 0) => {
+        const { node, widget } = makeNode(classType, value, index);
+        render(
+            <WidgetValueEditor
+                node={node}
+                widget={widget}
+                updateNodeWidget={() => undefined}
+                testId="w"
+            />
+        );
+    };
+
+    const generateAction = () =>
+        container.querySelector<HTMLButtonElement>('[aria-label^="Generate text"]');
+
+    it('adds the action to STRING widgets and unregistered free-text widgets', () => {
+        renderWidget('RemoteImageLoader', '', 0); // url: STRING
+        expect(generateAction()).not.toBeNull();
+        expect(container.querySelector('[data-testid="w-generate"]')).not.toBeNull();
+
+        renderWidget('TotallyUnknownNode', 'anything', 0);
+        expect(generateAction()).not.toBeNull();
+    });
+
+    it('keeps a registered STRING field eligible when its legacy value is not a string', () => {
+        // RemoteImageLoader widget 0 is a declared STRING ("URL"); a stale
+        // workflow may still hold a number there. The editor renders the safe
+        // displayValue conversion and the generation action stays available.
+        renderWidget('RemoteImageLoader', 30, 0);
+        const action = generateAction()!;
+        expect(action).not.toBeNull();
+        expect(action.getAttribute('aria-label')).toBe('Generate text for URL');
+        expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('30');
+
+        // A non-string value on an UNREGISTERED node still has no declared type
+        // to justify coercion, so it remains ineligible.
+        renderWidget('TotallyUnknownNode', 30, 0);
+        expect(generateAction()).toBeNull();
+    });
+
+    it('omits the action from fixed COMBO, number, boolean, object and dynamic COMBO controls', () => {
+        renderWidget('ResolutionSelector', '1:1 (Square)', 0); // fixed COMBO
+        expect(generateAction()).toBeNull();
+
+        renderWidget('RemoteImageLoader', 30, 1); // INT
+        expect(generateAction()).toBeNull();
+
+        renderWidget('KSampler', 0.5, 6); // FLOAT slider
+        expect(generateAction()).toBeNull();
+
+        renderWidget('PrimitiveBoolean', false, 0); // BOOLEAN
+        expect(generateAction()).toBeNull();
+
+        renderWidget(
+            'Power Lora Loader (rgthree)',
+            { on: true, lora: 'a.safetensors', strength: 1, strengthTwo: null },
+            2
+        ); // structured object entry
+        expect(generateAction()).toBeNull();
+
+        renderWidget('LoadImage', 'example.png', 0); // runtime-populated COMBO
+        expect(generateAction()).toBeNull();
+    });
+
+    it('omits the action from Data URI values and base64 payloads', () => {
+        renderWidget('UniversalDataToImage', 'https://example.com/cat.png', 0);
+        expect(generateAction()).toBeNull();
+
+        renderWidget('TotallyUnknownNode', 'data:image/png;base64,QUJD', 0);
+        expect(generateAction()).toBeNull();
+
+        // An unregistered widget whose INFERRED name is the Data URI payload
+        // field is still excluded even for a non-base64 URL value.
+        const inferredWidget: UIWidget = {
+            value: 'https://example.com/cat.png',
+            index: 0,
+            inferredName: 'data_uri'
+        };
+        const inferredNode = {
+            id: '8',
+            classType: 'TotallyUnknownNode',
+            widgets: [inferredWidget]
+        } as unknown as UINode;
+        render(
+            <WidgetValueEditor
+                node={inferredNode}
+                widget={inferredWidget}
+                updateNodeWidget={() => undefined}
+            />
+        );
+        expect(generateAction()).toBeNull();
+    });
+
+    it('renders the action inside recursively nested subgraph node cards and accepts into the inner widget', async () => {
+        localStorage.clear();
+        const { SubgraphNodeCard } = await import('./components');
+        const innerWidget: UIWidget = { value: 'inner prompt', index: 0 };
+        const deepWidget: UIWidget = { value: 3, index: 1 };
+        const deepNode = {
+            id: '30',
+            classType: 'RemoteImageLoader',
+            widgets: [deepWidget],
+            connections: [],
+            outputs: [],
+            properties: {},
+            mode: 0
+        } as unknown as UINode;
+        const innerNode = {
+            id: '20',
+            classType: 'TotallyUnknownNode',
+            widgets: [innerWidget],
+            connections: [],
+            outputs: [],
+            properties: {},
+            mode: 0,
+            subgraphNodes: [deepNode]
+        } as unknown as UINode;
+        const outerNode = {
+            id: '10',
+            classType: 'SubgraphNode',
+            widgets: [],
+            connections: [],
+            outputs: [],
+            properties: {},
+            mode: 0,
+            subgraphDef: {},
+            subgraphNodes: [innerNode]
+        } as unknown as UINode;
+
+        // Routed fetch mock: sessions → one conversation, threads → one live
+        // host thread, sample → the generated reply. No real network.
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input: RequestInfo | URL) => {
+                const url = String(input);
+                const json = (body: unknown) =>
+                    new Response(JSON.stringify(body), {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' }
+                    });
+                if (url.endsWith('/sample')) return json({ message: { content: 'nested reply' } });
+                if (url.includes('/threads?')) {
+                    return json({
+                        items: [{ id: 'thread-1', origin: 'host', status: 'idle', message_count: 1 }],
+                        next_cursor: null
+                    });
+                }
+                if (url.includes('/sessions?')) {
+                    return json({
+                        items: [{ id: 's1', title: 'Chat one', updated_at: 1 }],
+                        next_cursor: null
+                    });
+                }
+                throw new Error(`unexpected fetch: ${url}`);
+            })
+        );
+
+        const flushAsync = async () => {
+            await act(async () => {
+                for (let index = 0; index < 10; index += 1) await Promise.resolve();
+            });
+        };
+        const updateNodeWidget = vi.fn();
+
+        render(
+            <SubgraphNodeCard
+                node={outerNode}
+                updateNodeWidget={updateNodeWidget}
+                toggleNodeBypass={() => undefined}
+                promptFields={new Set()}
+                togglePromptField={() => undefined}
+            />
+        );
+
+        // Exactly one eligible free-text field exists in the nested tree (the
+        // deep INT field has no action).
+        const actions = container.querySelectorAll<HTMLButtonElement>(
+            '[aria-label^="Generate text"]'
+        );
+        expect(actions).toHaveLength(1);
+
+        act(() => actions[0].dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await flushAsync();
+
+        // The dialog is seeded with the INNER field's value.
+        expect(
+            container.querySelector<HTMLTextAreaElement>('[data-testid="generate-text-content-0"]')!
+                .value
+        ).toBe('inner prompt');
+
+        const search = container.querySelector<HTMLInputElement>(
+            '[data-testid="generate-text-session-search"]'
+        )!;
+        act(() => search.focus());
+        const option = container.querySelector('[role="option"]')!;
+        act(() => option.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await flushAsync();
+        act(() =>
+            container
+                .querySelector('[data-testid="generate-text-generate"]')!
+                .dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        );
+        await flushAsync();
+        act(() =>
+            container
+                .querySelector('[data-testid="generate-text-accept"]')!
+                .dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        );
+        await flushAsync();
+
+        // Accept writes exactly the response into the recursively nested node
+        // and widget that opened the dialog.
+        expect(updateNodeWidget).toHaveBeenCalledWith('20', 0, 'nested reply');
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+        vi.unstubAllGlobals();
+        localStorage.clear();
+    });
+});
+
+describe('WidgetValueEditor — model generation accept/cancel', () => {
+    const jsonResponse = (body: unknown): Response =>
+        new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+        });
+
+    const page = (items: unknown[]): Response =>
+        jsonResponse({ items, limit: 100, next_cursor: null, observed_at: 1, revision: 1 });
+
+    // Routed fetch mock: no real network, deterministic replies.
+    const stubChatFetch = () =>
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input: RequestInfo | URL) => {
+                const url = String(input);
+                if (url.endsWith('/sample')) {
+                    return jsonResponse({ message: { content: 'generated reply' } });
+                }
+                if (url.includes('/threads?')) {
+                    return page([
+                        {
+                            id: 'thread-1',
+                            origin: 'host',
+                            status: 'idle',
+                            label: 'IT1',
+                            message_count: 2
+                        }
+                    ]);
+                }
+                if (url.includes('/sessions?')) {
+                    return page([{ id: 's1', title: 'Chat one', updated_at: 1 }]);
+                }
+                throw new Error(`unexpected fetch: ${url}`);
+            })
+        );
+
+    const flushAsync = async () => {
+        await act(async () => {
+            for (let index = 0; index < 10; index += 1) await Promise.resolve();
+        });
+    };
+
+    const click = (element: Element | null) => {
+        expect(element).not.toBeNull();
+        act(() => element!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    };
+
+    it('seeds the dialog, accepts the generated content into the same node/widget, and closes', async () => {
+        localStorage.clear();
+        stubChatFetch();
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="seed text"
+                spy={spy}
+            />
+        );
+
+        click(container.querySelector('[aria-label^="Generate text"]'));
+        await flushAsync();
+
+        // Dialog seeded with the field's current value.
+        expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+        expect(
+            container.querySelector<HTMLTextAreaElement>('[data-testid="generate-text-content-0"]')!
+                .value
+        ).toBe('seed text');
+
+        // Choose the conversation, then generate.
+        const search = container.querySelector<HTMLInputElement>(
+            '[data-testid="generate-text-session-search"]'
+        )!;
+        act(() => search.focus());
+        click(container.querySelector('[role="option"]'));
+        await flushAsync();
+        click(container.querySelector('[data-testid="generate-text-generate"]'));
+        await flushAsync();
+        expect(
+            container.querySelector('[data-testid="generate-text-response"]')!.textContent
+        ).toBe('generated reply');
+
+        // Accept writes exactly the response into the SAME node + widget and
+        // closes the dialog (no workflow save is triggered here).
+        click(container.querySelector('[data-testid="generate-text-accept"]'));
+        await flushAsync();
+
+        expect(spy).toHaveBeenLastCalledWith('7', 0, 'generated reply');
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
+            'generated reply'
+        );
+
+        // Cancel never writes, even after local dialog edits.
+        click(container.querySelector('[aria-label^="Generate text"]'));
+        await flushAsync();
+        const message = container.querySelector<HTMLTextAreaElement>(
+            '[data-testid="generate-text-content-0"]'
+        )!;
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(message, 'edited but not accepted');
+        act(() => message.dispatchEvent(new Event('input', { bubbles: true })));
+        click(container.querySelector('[data-testid="generate-text-cancel"]'));
+        await flushAsync();
+
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
+            'generated reply'
+        );
+
+        vi.unstubAllGlobals();
+        localStorage.clear();
     });
 });

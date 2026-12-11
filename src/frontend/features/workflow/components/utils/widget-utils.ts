@@ -114,6 +114,16 @@ export function parseInputValue(raw: string, original: unknown, def?: WidgetDef)
     // current value's JS type, so an INT field can never store a fractional
     // (or non-numeric) value and a BOOLEAN field always stores a real
     // boolean — regardless of what was loaded from the workflow.
+    //
+    // STRING is checked FIRST because the legacy-value branches below infer a
+    // type from the CURRENT value. A declared STRING may hold a stale number,
+    // boolean, object or null (V4: legacy `30` in RemoteImageLoader's declared
+    // STRING URL field); without this branch Accept would parse generated prose
+    // through the number branch and coerce it back to 30, silently dropping the
+    // generated text. The declared string type always stores the raw text.
+    if (def?.widgetType === 'STRING') {
+        return raw;
+    }
     if (def?.widgetType === 'INT') {
         const n = Number(raw);
         return isNaN(n) ? original : Math.round(n);

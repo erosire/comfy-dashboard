@@ -130,6 +130,19 @@ describe('PromptFieldsPane interactions', () => {
         expect(textarea!.getAttribute('rows')).toBe('4');
     });
 
+    it('offers the explicit model-generation action for a free-text PROMPT field', () => {
+        renderPane();
+
+        // The PROMPT tab renders through the shared WidgetValueEditor, so the
+        // eligible STRING field carries the per-field action beside its copy
+        // control (opening the dialog is covered by the shared widget tests).
+        const action = container.querySelector<HTMLButtonElement>(
+            `[data-testid="prompt-widget-${key}-generate"]`
+        );
+        expect(action).not.toBeNull();
+        expect(action!.getAttribute('aria-label')).toBe('Generate text for prompt');
+    });
+
     it('places a Data URI preview trigger before the field and opens the image dialog', () => {
         const dataWidget: UIWidget = {
             index: 0,

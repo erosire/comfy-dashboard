@@ -28,6 +28,7 @@ import {
 import type { UINode, UIWidget } from '@presource/comfy';
 import { CopyableTextarea } from './CopyableTextarea';
 import { DataUriImagePreview } from './DataUriPreview';
+import { GenerateTextDialog } from './GenerateTextDialog';
 import { Badge } from './ui';
 import {
     blobToDataUri,
@@ -167,6 +168,45 @@ const DataUriAction = styled('button')({
         color: theme.text,
         borderColor: theme.textFaint
     }
+});
+
+// WidgetGenerateButton — the explicit per-field model-generation action. It
+// sits immediately right of the free-text field (and therefore beside the
+// field's floating copy control) and opens GenerateTextDialog. Kept compact and
+// neutral so it never competes with normal editing; the visible label is short
+// while the accessible name stays "Generate text for <field>".
+const WidgetGenerateButton = styled('button')({
+    flex: '0 0 auto',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    height: 22,
+    padding: '0 7px',
+    fontSize: theme.fontSize.xs,
+    fontFamily: theme.fontMono,
+    fontWeight: 600,
+    lineHeight: 1,
+    color: theme.accent,
+    backgroundColor: theme.accentSoft,
+    border: `1px solid ${theme.accent}55`,
+    borderRadius: theme.radiusSm,
+    cursor: 'pointer',
+    transition: `background-color ${theme.transition}, color ${theme.transition}, border-color ${theme.transition}`,
+    '&:hover': {
+        color: theme.accentHover,
+        borderColor: theme.accent
+    }
+});
+
+// WidgetFreeTextFieldRow — the free-text branch keeps the textarea and the
+// generation action on one flex line. The textarea shell supplies flex:1, so
+// the action never squeezes the editable area below a usable width.
+const WidgetFreeTextFieldRow = styled('div')({
+    flex: '1 1 auto',
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 6,
+    minWidth: 0
 });
 
 /**
@@ -769,6 +809,44 @@ export const WidgetValueEditor: React.FC<{
     const def = comfyNodeRegistry[node.classType]?.widgets[widget.index];
     const title = widgetControlTitle(def);
 
+    // One dialog state per rendered free-text widget. The dialog is local to
+    // this field, so Accept always targets the same node/widget pair that
+    // opened it (JSON tab, PROMPT tab and nested subgraph cards all render
+    // through this component).
+    const [generateOpen, setGenerateOpen] = React.useState(false);
+
+    // The same safe text conversion the free-text editor uses. Reading it here
+    // keeps eligibility typed by the DECLARED widget type instead of trusting
+    // the current value's JS type (a legacy workflow may hold 30 or false in a
+    // STRING field; the editor still renders "30"/"false").
+    const text = displayValue(widget.value);
+    // Parse ONCE: the base64 branch below reuses this result instead of
+    // rescanning a potentially multi-megabyte payload for eligibility.
+    const parsedDataUri = parseBase64DataUri(text);
+
+    // Eligibility is deliberately narrow:
+    //   - a registered STRING widget is eligible even when its current value is
+    //     malformed/legacy (converted through displayValue above);
+    //   - an UNREGISTERED node stays eligible only for a genuine string (it has
+    //     no declared type to justify coercing anything else);
+    //   - fixed COMBO/INT/FLOAT/BOOLEAN fields, structured objects, the Data
+    //     URI payload field and base64 payloads are excluded — the model cannot
+    //     produce a valid replacement for those controls.
+    // The object/COMBO/number/boolean render branches below also return before
+    // the free-text row, so this flag only decides the action on the text row.
+    const canGenerateText =
+        ((def !== undefined && def.widgetType === 'STRING') ||
+            (def === undefined && typeof widget.value === 'string')) &&
+        def?.name !== 'data_uri' &&
+        widget.inferredName !== 'data_uri' &&
+        parsedDataUri === null;
+
+    // Distinguish per-field actions for assistive tech while keeping the
+    // "Generate text" verb: the field's registry label, inferred name, or #N.
+    const generateFieldName =
+        def?.label?.trim() || widget.inferredName?.trim() || `#${widget.index + 1}`;
+    const generateLabel = `Generate text for ${generateFieldName}`;
+
     // COMBO with a fixed option list → dropdown. A current value that isn't
     // in the list (stale workflow, renamed file) is kept as an extra option
     // so the select displays it instead of snapping to the first entry.
@@ -856,7 +934,6 @@ export const WidgetValueEditor: React.FC<{
 
     // STRING, IMAGEUPLOAD, dynamic COMBO (empty options) and anything
     // without a registry definition → free-text field (multi-line capable).
-    const text = displayValue(widget.value);
 
     // The PROMPT tab shows a preview trigger before the Data URI field's
     // editor (compact summary or textarea) so a URL or base64 payload can be
@@ -870,7 +947,7 @@ export const WidgetValueEditor: React.FC<{
     // summary instead of the raw payload in the textarea — multi-megabyte
     // single-line values stall the browser's layout and carry no usable
     // information at a glance.
-    if (parseBase64DataUri(text)) {
+    if (parsedDataUri !== null) {
         return (
             <>
                 {dataUriPreview}
@@ -890,23 +967,51 @@ export const WidgetValueEditor: React.FC<{
     // The Data URI widget is the one STRING field whose value IS an image
     // payload. Desktop paste still runs through AutoGrowTextarea; the two
     // explicit actions give touch devices a route (see DataUriImageActions).
+    // Eligible free-text values also get the explicit generation action beside
+    // the copy control; the dialog is seeded with this field's current text.
     return (
         <>
             {dataUriPreview}
-            <CopyableTextarea
-                value={text}
-                onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
-                readOnly={false}
-                placeholder={def?.placeholder}
-                minRows={minRows}
-                title={title}
-                data-testid={testId}
-                copyTestId={testId ? `${testId}-copy` : undefined}
-            />
+            <WidgetFreeTextFieldRow>
+                <CopyableTextarea
+                    value={text}
+                    onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
+                    readOnly={false}
+                    placeholder={def?.placeholder}
+                    minRows={minRows}
+                    title={title}
+                    data-testid={testId}
+                    copyTestId={testId ? `${testId}-copy` : undefined}
+                />
+                {canGenerateText && (
+                    <WidgetGenerateButton
+                        type="button"
+                        onClick={() => setGenerateOpen(true)}
+                        aria-label={generateLabel}
+                        title="Generate text with a chat model — opens a dialog without changing this field"
+                        data-testid={testId ? `${testId}-generate` : undefined}
+                    >
+                        generate
+                    </WidgetGenerateButton>
+                )}
+            </WidgetFreeTextFieldRow>
             {def?.name === 'data_uri' && (
                 <DataUriImageActions
                     onDataUri={(dataUri) => updateNodeWidget(node.id, widget.index, dataUri)}
                     testId={testId}
+                />
+            )}
+            {generateOpen && canGenerateText && (
+                <GenerateTextDialog
+                    initialValue={text}
+                    onAccept={(content) => {
+                        // Accept is the only write path: exactly the returned
+                        // response content, then close. Existing Save semantics
+                        // are unchanged — the workflow itself is not saved here.
+                        updateNodeWidget(node.id, widget.index, content);
+                        setGenerateOpen(false);
+                    }}
+                    onClose={() => setGenerateOpen(false)}
                 />
             )}
         </>
