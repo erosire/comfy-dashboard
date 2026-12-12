@@ -27,6 +27,13 @@
 //   POST  {root}/conversations/{id}/sample
 //         body {messages:[{role:'user'|'assistant',content:string}],model?:string}
 //         → {conversation_id,message:{content,reasoning?,model?,usage?}}
+//   POST  {root}/conversations/{id}/sample/stream
+//         SAME body + `Accept: text/event-stream`; replies with SSE frames
+//         `data: {"type":"delta","delta":"…"}` / `{"type":"reset"}` /
+//         `{"type":"done",conversation_id,message}` / `{"type":"error",error}`
+//         (comment lines like `: connected` are keepalives). Pre-stream
+//         failures keep the JSON error envelope; a client abort is a neutral
+//         partial result, not an error.
 //   GET/PATCH {root}/conversations/{id} are supported by the server, but this
 //         client does not call them: the list supplies the summary, and a
 //         sample-time model override is ONE-SHOT (never silently PATCHed).
@@ -375,6 +382,63 @@ export const clearStoredChatAssistantModel = (): void => {
     persistChatAssistantModel('');
 };
 
+// ── Conversation selection persistence ──────────────────────────────────────
+//
+// The selected conversation is remembered GLOBALLY (one id, like the model
+// override) so closing and reopening the dialog continues the same chat even
+// though the dialog itself unmounts. The dialog restores it once per roster
+// load and clears the key whenever the remembered id is not in that roster or
+// the API root changes. A separate key (not the root/model keys) keeps the
+// three preferences independently clearable.
+
+/** localStorage key for the remembered conversation selection (global). */
+export const CHAT_ASSISTANT_CONVERSATION_STORAGE_KEY =
+    'comfyDashboard:chatAssistantConversation:v1';
+
+/**
+ * The remembered conversation id, or '' when none is set. An empty stored value
+ * is treated as absent — a conversation id is never blank.
+ */
+export const readStoredChatAssistantConversation = (): string => {
+    const storage = chatStorage();
+    if (storage === null) return '';
+    let raw: string | null;
+    try {
+        raw = storage.getItem(CHAT_ASSISTANT_CONVERSATION_STORAGE_KEY);
+    } catch {
+        return '';
+    }
+    if (raw === null) return '';
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : '';
+};
+
+/**
+ * Persist the selected conversation id. A blank id REMOVES the key, so
+ * "nothing selected" can never linger as a remembered choice.
+ */
+export const persistChatAssistantConversation = (conversationId: string): string => {
+    const trimmed = conversationId.trim();
+    const storage = chatStorage();
+    if (storage === null) return trimmed;
+    try {
+        if (trimmed.length === 0) {
+            storage.removeItem(CHAT_ASSISTANT_CONVERSATION_STORAGE_KEY);
+        } else {
+            storage.setItem(CHAT_ASSISTANT_CONVERSATION_STORAGE_KEY, trimmed);
+        }
+    } catch {
+        // Denied/quota storage: the in-dialog selection still applies; the next
+        // dialog simply starts with no conversation, like the model override.
+    }
+    return trimmed;
+};
+
+/** Forget the remembered conversation (root change / roster miss). */
+export const clearStoredChatAssistantConversation = (): void => {
+    persistChatAssistantConversation('');
+};
+
 // ── Root problem diagnostics ─────────────────────────────────────────────────
 
 /** Show the same-origin root as '/' rather than an empty string. */
@@ -548,6 +612,14 @@ export const chatModelsUrl = (apiRoot: string): string => `${chatApiBase(apiRoot
 /** `POST {root}/conversations/{id}/sample`. */
 export const chatSampleUrl = (apiRoot: string, conversationId: string): string =>
     `${chatApiBase(apiRoot)}/conversations/${encodeURIComponent(conversationId)}/sample`;
+
+/**
+ * `POST {root}/conversations/{id}/sample/stream`: the SSE variant of the sample
+ * route. Same id encoding and root rules as `chatSampleUrl`; the caller reads
+ * the body incrementally (see `streamChatSample`).
+ */
+export const chatSampleStreamUrl = (apiRoot: string, conversationId: string): string =>
+    `${chatApiBase(apiRoot)}/conversations/${encodeURIComponent(conversationId)}/sample/stream`;
 
 // ── Wire parsing ─────────────────────────────────────────────────────────────
 
@@ -947,8 +1019,259 @@ export const sampleChatResponse = async (
             body: JSON.stringify(body)
         },
         options,
-        'Failed to generate a chat response'
+        CHAT_SAMPLE_ACTION
     );
 
     return parseChatSampleResponse(decoded, conversationId);
+};
+
+// ── Streaming generation ────────────────────────────────────────────────────
+//
+// The streaming sample route is a POST + SSE body, so it cannot use the JSON
+// request helper (which parses the whole body once). The client reads
+// `response.body` incrementally and is modelled 1:1 on the chat package's
+// regenerate client (`packages/loadscript/chat/src/api/regenerate.ts`):
+//   - deltas report the ACCUMULATED text (the UI repaints the whole answer),
+//   - `reset` clears the accumulation (a provider re-answer),
+//   - `done` carries the authoritative final content,
+//   - `error` is a stream-time failure that still arrives under HTTP 200,
+//   - a user abort is a neutral RESULT with the partial text, never an error,
+//   - a clean 200 close without `done` is a truncated stream and throws.
+// EventSource is deliberately NOT used: the route needs a POST body and client
+// headers, which EventSource cannot express, so fetch + getReader is the only
+// browser API that can honor the contract.
+
+/** One frame of the `POST …/sample/stream` SSE body. */
+export type ChatSampleStreamFrame =
+    | { type: 'delta'; delta: string }
+    | { type: 'reset' }
+    | {
+          type: 'done';
+          conversation_id?: string;
+          message?: {
+              content?: string;
+              reasoning?: string;
+              model?: string;
+              usage?: Record<string, unknown>;
+          };
+      }
+    | { type: 'error'; error?: { message?: string; code?: string } };
+
+/**
+ * What one streaming generation produced. `content` is the authoritative `done`
+ * text, or the accumulated text so far when `aborted` is true.
+ */
+export type ChatSampleStreamResult = {
+    content: string;
+    aborted: boolean;
+    conversationId: string;
+    reasoning?: string;
+    model?: string;
+    usage?: Record<string, unknown>;
+};
+
+/** Streaming callbacks + the same injectable fetch/signal as every request. */
+export type ChatSampleStreamOptions = ChatRequestOptions & {
+    /** Called with the FULL accumulated text after every delta. */
+    onDelta?: (accumulated: string) => void;
+    /** Called when the server discards the accumulated text. */
+    onReset?: () => void;
+};
+
+/** The action label used by both the JSON and streaming sample failure copy. */
+const CHAT_SAMPLE_ACTION = 'Failed to generate a chat response';
+
+/**
+ * One `data:` payload -> one frame. A blank payload is a keepalive no-op; any
+ * other non-JSON payload (or a frame without a string `type`) is a protocol
+ * violation reported with a bounded excerpt instead of a parser error.
+ */
+const chatStreamFrameOfData = (data: string): ChatSampleStreamFrame | null => {
+    const text = data.trim();
+    if (text.length === 0) return null;
+
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        throw new Error(`The chat stream sent a malformed frame: ${text.slice(0, 160)}`);
+    }
+    if (!isObject(parsed) || typeof (parsed as Record<string, unknown>).type !== 'string') {
+        throw new Error(`The chat stream sent a frame without a type: ${text.slice(0, 160)}`);
+    }
+    return parsed as ChatSampleStreamFrame;
+};
+
+/**
+ * Ask the chat-assistant server for the next reply and stream it as it is
+ * generated. The request body is exactly the JSON sample body (the whole
+ * client-owned message array + one-shot model), so the append/regenerate payload
+ * rules stay in the caller: this transport only carries bytes.
+ *
+ * ABORT: a user abort (signal, between reads, or a fetch rejection named
+ * `AbortError`) settles with `{content: accumulatedSoFar, aborted: true}` — the
+ * caller keeps whatever the field already shows. A real failure throws.
+ */
+export const streamChatSample = async (
+    apiRoot: string,
+    conversationId: string,
+    messages: ChatMessageInput[],
+    model?: string,
+    options?: ChatSampleStreamOptions
+): Promise<ChatSampleStreamResult> => {
+    // Same body construction as the JSON sample route: only contract fields are
+    // copied and a blank model is omitted so the server applies its default.
+    const body: { messages: ChatMessageInput[]; model?: string } = {
+        messages: messages.map((message) => ({ role: message.role, content: message.content }))
+    };
+    const trimmedModel = model?.trim() ?? '';
+    if (trimmedModel.length > 0) body.model = trimmedModel;
+
+    const fetchImpl = options?.fetchImpl ?? fetch;
+    const signal = options?.signal;
+    let response: Response;
+    try {
+        response = await fetchImpl(chatSampleStreamUrl(apiRoot, conversationId), {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                // The SSE contract: `Accept` selects the streaming variant and
+                // proves the request is a stream consumer, not a JSON caller.
+                Accept: 'text/event-stream'
+            },
+            body: JSON.stringify(body),
+            signal
+        });
+    } catch (error) {
+        // Abort before headers is a cancelled generation, not an unreachable
+        // server: report the (empty) partial as a neutral result.
+        if (signal?.aborted === true || isAbortError(error)) {
+            return { content: '', aborted: true, conversationId };
+        }
+        throw new Error(describeChatAssistantTransportError(apiRoot, CHAT_SAMPLE_ACTION));
+    }
+
+    // Pre-stream failures use the normal JSON error envelope.
+    if (!response.ok) throw await chatResponseError(response, apiRoot, CHAT_SAMPLE_ACTION);
+
+    const reader = response.body?.getReader();
+    if (reader === undefined || reader === null) {
+        throw new Error(`${CHAT_SAMPLE_ACTION}: the stream response carried no readable body.`);
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let accumulated = '';
+
+    // The result an abort settles with: accumulated text only, no done applied.
+    const abortedResult = (): ChatSampleStreamResult => ({
+        content: accumulated,
+        aborted: true,
+        conversationId
+    });
+
+    // One frame -> maybe a settled result. Unknown frame types are ignored so a
+    // server may add heartbeats without breaking an older bundle.
+    const applyFrame = (frame: ChatSampleStreamFrame): ChatSampleStreamResult | null => {
+        if (frame.type === 'delta') {
+            if (typeof frame.delta === 'string') {
+                accumulated += frame.delta;
+                options?.onDelta?.(accumulated);
+            }
+            return null;
+        }
+
+        if (frame.type === 'reset') {
+            accumulated = '';
+            options?.onReset?.();
+            return null;
+        }
+
+        if (frame.type === 'error') {
+            const message =
+                typeof frame.error?.message === 'string' && frame.error.message.length > 0
+                    ? frame.error.message
+                    : 'The chat stream reported an error.';
+            throw new Error(message);
+        }
+
+        if (frame.type === 'done') {
+            // `done` content is authoritative; the accumulated text is only the
+            // fallback for a frame that omitted it. A valid conversation id may
+            // echo a different id than requested (the server resolved a new
+            // conversation), so its echo wins over the requested id.
+            const message = frame.message ?? {};
+            const result: ChatSampleStreamResult = {
+                content: typeof message.content === 'string' ? message.content : accumulated,
+                aborted: false,
+                conversationId:
+                    typeof frame.conversation_id === 'string' &&
+                    frame.conversation_id.length > 0
+                        ? frame.conversation_id
+                        : conversationId
+            };
+            if (typeof message.reasoning === 'string') result.reasoning = message.reasoning;
+            if (typeof message.model === 'string') result.model = message.model;
+            if (isObject(message.usage)) result.usage = message.usage;
+            return result;
+        }
+
+        return null;
+    };
+
+    // One SSE line -> maybe a settled result. Blank lines separate events and
+    // `:` lines are comments/keepalives; the contract puts one JSON object on
+    // each `data:` line, so `event:`/`id:`/`retry:` are ignored.
+    const applyLine = (rawLine: string): ChatSampleStreamResult | null => {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+        if (line.length === 0 || line.startsWith(':')) return null;
+        if (!line.startsWith('data:')) return null;
+
+        const data = line.slice('data:'.length).trim();
+        const frame = chatStreamFrameOfData(data);
+        return frame === null ? null : applyFrame(frame);
+    };
+
+    try {
+        for (;;) {
+            // A signal aborted between reads (or a stream that never rejects)
+            // still settles as a cancellation.
+            if (signal?.aborted === true) return abortedResult();
+
+            const read = await reader.read();
+            if (read.done) break;
+
+            buffer += decoder.decode(read.value, { stream: true });
+
+            for (;;) {
+                const newline = buffer.indexOf('\n');
+                if (newline < 0) break;
+                const line = buffer.slice(0, newline);
+                buffer = buffer.slice(newline + 1);
+                const settled = applyLine(line);
+                if (settled !== null) return settled;
+            }
+        }
+
+        // Flush the decoder and a final line that arrived without a trailing
+        // newline (a stream that closes immediately after its last frame).
+        buffer += decoder.decode();
+        if (buffer.length > 0) {
+            const settled = applyLine(buffer);
+            if (settled !== null) return settled;
+        }
+    } catch (error) {
+        if (signal?.aborted === true || isAbortError(error)) return abortedResult();
+        throw error;
+    } finally {
+        // A done/error/abort leaves the rest of the body unread; cancel it so
+        // the connection is not kept open. Cancelling a drained stream is a
+        // no-op and a rejection here has no caller to inform.
+        void reader.cancel().catch(() => undefined);
+    }
+
+    // HTTP 200 + a clean close without `done`/`error` is a truncated stream:
+    // the partial text is not a completed answer and must not be presented as
+    // one.
+    throw new Error('The chat stream ended before it reported done.');
 };

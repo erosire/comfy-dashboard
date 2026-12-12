@@ -19,10 +19,53 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react-dom/test-utils';
-import { WidgetValueEditor } from './components';
+import { FIELD_STREAM_WRITE_INTERVAL_MS, WidgetValueEditor } from './components';
 import type { UINode, UIWidget } from '@presource/comfy';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+// ── SSE helpers (streaming sample route) ────────────────────────────────────
+// The field-directed Generate streams `data: <json>\n\n` frames. `sseResponse`
+// is a complete reply; `openSseStream` lets a test feed one delta at a time and
+// assert the controlled field value between frames.
+
+const sseFrame = (value: unknown): string => `data: ${JSON.stringify(value)}\n\n`;
+
+const sseResponse = (...frames: unknown[]): Response => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+            for (const frame of frames) controller.enqueue(encoder.encode(sseFrame(frame)));
+            controller.close();
+        }
+    });
+    return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' }
+    });
+};
+
+const openSseStream = () => {
+    const encoder = new TextEncoder();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const response = new Response(
+        new ReadableStream<Uint8Array>({
+            start(controller) {
+                streamController = controller;
+            }
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+    );
+    return {
+        response,
+        send(value: unknown) {
+            streamController!.enqueue(encoder.encode(sseFrame(value)));
+        },
+        error(reason: unknown) {
+            streamController!.error(reason);
+        }
+    };
+};
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -45,6 +88,7 @@ beforeEach(() => {
 afterEach(() => {
     act(() => root.unmount());
     container.remove();
+    vi.useRealTimers();
 });
 
 function render(ui: React.ReactElement): void {
@@ -1004,7 +1048,9 @@ describe('WidgetValueEditor — model generation eligibility', () => {
                         status: 200,
                         headers: { 'Content-Type': 'application/json' }
                     });
-                if (url.endsWith('/sample')) return json({ message: { content: 'nested reply' } });
+                if (url.endsWith('/sample/stream')) {
+                    return sseResponse({ type: 'done', message: { content: 'nested reply' } });
+                }
                 if (url.endsWith('/health')) {
                     return json({
                         ok: true,
@@ -1075,25 +1121,10 @@ describe('WidgetValueEditor — model generation eligibility', () => {
         );
         await flushAsync();
 
-        // Chat-style generation appends the reply as a new assistant block
-        // (after the two seeded blocks).
-        expect(
-            container.querySelector<HTMLTextAreaElement>(
-                '[data-testid="generate-text-content-2"]'
-            )!.value
-        ).toBe('nested reply');
-
-        act(() =>
-            container
-                .querySelector('[data-testid="generate-text-choose-2"]')!
-                .dispatchEvent(new MouseEvent('click', { bubbles: true }))
-        );
-        await flushAsync();
-
-        // The per-block arrow writes exactly that block into the recursively
-        // nested node and widget that opened the dialog.
-        expect(updateNodeWidget).toHaveBeenCalledWith('20', 0, 'nested reply');
+        // Generate now closes the dialog and streams into the field owned by
+        // the recursively nested node/widget.
         expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(updateNodeWidget).toHaveBeenCalledWith('20', 0, 'nested reply');
 
         vi.unstubAllGlobals();
         localStorage.clear();
@@ -1331,7 +1362,7 @@ describe('WidgetValueEditor — model generation choose/history', () => {
             ...container.querySelectorAll<HTMLTextAreaElement>('[data-testid^="generate-text-content-"]')
         ].map((element) => element.value);
 
-    it('chooses a generated block, persists the chatbox history and restores it on reopen', async () => {
+    it('chooses a block, persists the chatbox history and restores it on reopen', async () => {
         localStorage.clear();
         savedHistory = [];
         stubChatFetch();
@@ -1354,33 +1385,27 @@ describe('WidgetValueEditor — model generation choose/history', () => {
         expect(container.querySelector('[role="dialog"]')).not.toBeNull();
         expect(dialogContents()).toEqual(['seed text', '']);
 
-        // Choose the conversation, then generate.
-        const search = container.querySelector<HTMLInputElement>(
-            '[data-testid="generate-text-session-search"]'
+        // Type the block that will be chosen. Choosing is independent of the
+        // Generate handoff: the dialog's queue is persisted either way.
+        const message = container.querySelector<HTMLTextAreaElement>(
+            '[data-testid="generate-text-content-1"]'
         )!;
-        act(() => search.focus());
-        click(container.querySelector('[role="option"]'));
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(message, 'chosen block');
+        act(() => message.dispatchEvent(new Event('input', { bubbles: true })));
+        click(container.querySelector('[data-testid="generate-text-choose-1"]'));
         await flushAsync();
-        click(container.querySelector('[data-testid="generate-text-generate"]'));
-        await flushAsync();
-
-        // Chat-style generation appends the reply as a new assistant block.
-        expect(dialogContents()).toEqual(['seed text', '', 'generated reply']);
 
         // The per-block "→" writes exactly that block into the SAME node +
         // widget and closes the dialog (no workflow save is triggered here).
-        click(container.querySelector('[data-testid="generate-text-choose-2"]'));
-        await flushAsync();
-
-        expect(spy).toHaveBeenLastCalledWith('7', 0, 'generated reply');
+        expect(spy).toHaveBeenLastCalledWith('7', 0, 'chosen block');
         expect(container.querySelector('[role="dialog"]')).toBeNull();
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
-            'generated reply'
+            'chosen block'
         );
         expect(savedHistory).toEqual([
             { role: 'assistant', content: 'seed text' },
-            { role: 'assistant', content: '' },
-            { role: 'assistant', content: 'generated reply' }
+            { role: 'assistant', content: 'chosen block' }
         ]);
 
         // Closing (choose or plain close) also refetches the front field's
@@ -1396,30 +1421,29 @@ describe('WidgetValueEditor — model generation choose/history', () => {
         // queue to the current widget value.
         click(container.querySelector('[aria-label^="Generate text"]'));
         await flushAsync();
-        expect(dialogContents()).toEqual(['seed text', '', 'generated reply']);
+        expect(dialogContents()).toEqual(['seed text', 'chosen block']);
 
         // Close never writes the widget, even after local dialog edits; it DOES
         // flush the history save.
-        const message = container.querySelector<HTMLTextAreaElement>(
+        const reopened = container.querySelector<HTMLTextAreaElement>(
             '[data-testid="generate-text-content-0"]'
         )!;
-        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-        setter.call(message, 'edited but not accepted');
-        act(() => message.dispatchEvent(new Event('input', { bubbles: true })));
+        setter.call(reopened, 'edited but not accepted');
+        act(() => reopened.dispatchEvent(new Event('input', { bubbles: true })));
         click(container.querySelector('[aria-label="Close text generation dialog"]'));
         await flushAsync();
 
         expect(container.querySelector('[role="dialog"]')).toBeNull();
         expect(spy).toHaveBeenCalledTimes(1);
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
-            'generated reply'
+            'chosen block'
         );
         expect(savedHistory[0]).toEqual({ role: 'assistant', content: 'edited but not accepted' });
 
         // The third open proves the close-flushed edit survived too.
         click(container.querySelector('[aria-label^="Generate text"]'));
         await flushAsync();
-        expect(dialogContents()).toEqual(['edited but not accepted', '', 'generated reply']);
+        expect(dialogContents()).toEqual(['edited but not accepted', 'chosen block']);
 
         vi.unstubAllGlobals();
         localStorage.clear();
@@ -1451,18 +1475,15 @@ describe('WidgetValueEditor — model generation choose/history', () => {
         await flushAsync();
         expect(container.querySelector('select')).toBeNull();
 
-        // Generate a reply, then CLOSE without choosing any block.
+        // Type a revision, then CLOSE without choosing any block.
         click(container.querySelector('[aria-label^="Generate text"]'));
         await flushAsync();
-        const search = container.querySelector<HTMLInputElement>(
-            '[data-testid="generate-text-session-search"]'
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        const message = container.querySelector<HTMLTextAreaElement>(
+            '[data-testid="generate-text-content-1"]'
         )!;
-        act(() => search.focus());
-        click(container.querySelector('[role="option"]'));
-        await flushAsync();
-        click(container.querySelector('[data-testid="generate-text-generate"]'));
-        await flushAsync();
-        expect(dialogContents()).toEqual(['seed text', '', 'generated reply']);
+        setter.call(message, 'typed revision');
+        act(() => message.dispatchEvent(new Event('input', { bubbles: true })));
 
         click(container.querySelector('[aria-label="Close text generation dialog"]'));
         await flushAsync();
@@ -1592,5 +1613,267 @@ describe('WidgetValueEditor — model generation choose/history', () => {
 
         vi.unstubAllGlobals();
         localStorage.clear();
+    });
+});
+
+describe('WidgetValueEditor — Generate into the field (R10)', () => {
+    const jsonResponse = (body: unknown, status = 200): Response =>
+        new Response(JSON.stringify(body), {
+            status,
+            headers: { 'Content-Type': 'application/json' }
+        });
+
+    const page = (items: unknown[]): Response =>
+        jsonResponse({ items, limit: 100, next_cursor: null, observed_at: 1, revision: 1 });
+
+    // The per-chatbox history the mock server stores between requests.
+    let savedHistory: Array<{ role: 'assistant' | 'user'; content: string }> = [];
+
+    // Route every dialog/stream request: the streaming sample route answers
+    // with the supplied SSE response, the history route mirrors GET/PUT.
+    const stubFieldFetch = (stream: Response) =>
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+                const url = String(input);
+                const request = init ?? {};
+                if (url.includes('/chat/')) {
+                    if (request.method === 'PUT') {
+                        savedHistory = (
+                            JSON.parse(String(request.body)) as {
+                                messages: Array<{ role: 'assistant' | 'user'; content: string }>;
+                            }
+                        ).messages;
+                        return jsonResponse({
+                            chatboxKey: '7:0',
+                            messages: savedHistory,
+                            updatedDate: 'saved'
+                        });
+                    }
+                    return jsonResponse({
+                        chatboxKey: '7:0',
+                        messages: savedHistory,
+                        updatedDate: savedHistory.length > 0 ? 'saved' : null
+                    });
+                }
+                if (url.endsWith('/sample/stream')) return stream;
+                if (url.endsWith('/health')) {
+                    return jsonResponse({
+                        ok: true,
+                        service: 'noobscript-chat-assistant',
+                        api_version: 'v1',
+                        api_root: '/v1/chat-assistant',
+                        port: 5182,
+                        epoch: 'field-stream-epoch'
+                    });
+                }
+                if (url.endsWith('/models')) return jsonResponse({ models: [], observed_at: 1 });
+                if (url.includes('/conversations?')) {
+                    return page([{ id: 's1', title: 'Chat one', updated_at: 1 }]);
+                }
+                throw new Error(`unexpected fetch: ${url}`);
+            })
+        );
+
+    const flushAsync = async () => {
+        await act(async () => {
+            for (let index = 0; index < 12; index += 1) await Promise.resolve();
+        });
+    };
+
+    const click = (element: Element | null) => {
+        expect(element).not.toBeNull();
+        act(() => element!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    };
+
+    const fieldText = () =>
+        container.querySelector<HTMLTextAreaElement>('textarea')!.value;
+
+    /** Open the dialog, select the only conversation, and start Generate. */
+    const startHandoff = async () => {
+        click(container.querySelector('[aria-label^="Generate text"]'));
+        await flushAsync();
+        const search = container.querySelector<HTMLInputElement>(
+            '[data-testid="generate-text-session-search"]'
+        )!;
+        act(() => search.focus());
+        click(container.querySelector('[role="option"]'));
+        await flushAsync();
+        click(container.querySelector('[data-testid="generate-text-generate"]'));
+        await flushAsync();
+    };
+
+    it('closes the dialog and streams throttled deltas into the controlled field, then persists the final answer', async () => {
+        vi.useFakeTimers();
+        localStorage.clear();
+        savedHistory = [];
+        const live = openSseStream();
+        stubFieldFetch(live.response);
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="seed text"
+                spy={spy}
+                workflowId="wf-1"
+            />
+        );
+
+        await startHandoff();
+
+        // Generate is a HANDOFF: the dialog is gone before any token arrives and
+        // the wand has become the stop control.
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(container.querySelector('[aria-label="Stop generating text"]')).not.toBeNull();
+        expect(fieldText()).toBe('seed text');
+
+        // One delta schedules a throttled write; two rapid deltas coalesce into
+        // the ACCUMULATED snapshot without a write per chunk.
+        live.send({ type: 'delta', delta: 'Stream' });
+        await flushAsync();
+        expect(fieldText()).toBe('seed text');
+        act(() => vi.advanceTimersByTime(FIELD_STREAM_WRITE_INTERVAL_MS));
+        await flushAsync();
+        expect(fieldText()).toBe('Stream');
+
+        live.send({ type: 'delta', delta: 'ed answer' });
+        await flushAsync();
+        act(() => vi.advanceTimersByTime(FIELD_STREAM_WRITE_INTERVAL_MS));
+        await flushAsync();
+        expect(fieldText()).toBe('Streamed answer');
+
+        // `done` content is authoritative and is written outside the throttle.
+        live.send({ type: 'done', message: { content: 'Streamed answer.' } });
+        await flushAsync();
+        expect(fieldText()).toBe('Streamed answer.');
+
+        // The reply was appended to the handed history and persisted, then the
+        // field refetched its revisions (the dialog is unmounted by now).
+        expect(savedHistory).toEqual([
+            { role: 'assistant', content: 'seed text' },
+            { role: 'assistant', content: '' },
+            { role: 'assistant', content: 'Streamed answer.' }
+        ]);
+        expect(
+            [...container.querySelectorAll<HTMLOptionElement>('select option')].map(
+                (option) => option.textContent
+            )
+        ).toEqual(['Revisions', 'Revision 1', 'Revision 2']);
+
+        // The wand is idle again after the stream settles.
+        expect(container.querySelector('[aria-label="Stop generating text"]')).toBeNull();
+        expect(container.querySelector('[aria-label^="Generate text"]')).not.toBeNull();
+        expect(spy).toHaveBeenLastCalledWith('7', 0, 'Streamed answer.');
+    });
+
+    it('the stop control aborts and keeps (and persists) the streamed partial', async () => {
+        vi.useFakeTimers();
+        localStorage.clear();
+        savedHistory = [];
+        const live = openSseStream();
+        stubFieldFetch(live.response);
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="seed text"
+                spy={spy}
+                workflowId="wf-1"
+            />
+        );
+
+        await startHandoff();
+        live.send({ type: 'delta', delta: 'Partial answer' });
+        await flushAsync();
+        act(() => vi.advanceTimersByTime(FIELD_STREAM_WRITE_INTERVAL_MS));
+        await flushAsync();
+        expect(fieldText()).toBe('Partial answer');
+
+        click(container.querySelector('[aria-label="Stop generating text"]'));
+        // A real fetch aborts its body stream; mirror that so the pending read
+        // rejects like the browser would.
+        act(() => live.error(new DOMException('Aborted', 'AbortError')));
+        await flushAsync();
+
+        // The partial text stays visible and is recorded as a revision (the
+        // visible field and the selector agree), with no error surface.
+        expect(fieldText()).toBe('Partial answer');
+        expect(spy).toHaveBeenLastCalledWith('7', 0, 'Partial answer');
+        expect(savedHistory).toEqual([
+            { role: 'assistant', content: 'seed text' },
+            { role: 'assistant', content: '' },
+            { role: 'assistant', content: 'Partial answer' }
+        ]);
+        expect(container.querySelector('[role="alert"]')).toBeNull();
+        expect(container.querySelector('[aria-label="Stop generating text"]')).toBeNull();
+    });
+
+    it('a failure before the first token leaves the field unchanged and reports inline', async () => {
+        vi.useFakeTimers();
+        localStorage.clear();
+        savedHistory = [];
+        stubFieldFetch(jsonResponse({ error: { message: 'generation refused' } }, 500));
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="keep me"
+                spy={vi.fn()}
+                workflowId="wf-1"
+            />
+        );
+
+        await startHandoff();
+
+        // No delta ever arrived: the existing field text must not be replaced by
+        // an empty partial, and no revision is appended.
+        expect(fieldText()).toBe('keep me');
+        expect(savedHistory).toEqual([]);
+        const status = container.querySelector('[role="alert"]');
+        expect(status).not.toBeNull();
+        expect(status!.textContent).toBe('generation refused');
+        expect(container.querySelector('[aria-label="Stop generating text"]')).toBeNull();
+    });
+
+    it('a stream error keeps the partial text and reports it inline without reopening a dialog', async () => {
+        vi.useFakeTimers();
+        localStorage.clear();
+        savedHistory = [];
+        const live = openSseStream();
+        stubFieldFetch(live.response);
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="seed text"
+                spy={vi.fn()}
+                workflowId="wf-1"
+            />
+        );
+
+        await startHandoff();
+        live.send({ type: 'delta', delta: 'Half an answer' });
+        await flushAsync();
+        act(() => vi.advanceTimersByTime(FIELD_STREAM_WRITE_INTERVAL_MS));
+        await flushAsync();
+        expect(fieldText()).toBe('Half an answer');
+
+        live.send({ type: 'error', error: { message: 'provider exploded' } });
+        await flushAsync();
+
+        // The partial is never erased; the failure lives in the small field-level
+        // status (no dialog).
+        expect(fieldText()).toBe('Half an answer');
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        const status = container.querySelector('[role="alert"]');
+        expect(status).not.toBeNull();
+        expect(status!.textContent).toBe('provider exploded');
+        expect(status!.getAttribute('title')).toBe('provider exploded');
+        expect(savedHistory[savedHistory.length - 1]).toEqual({
+            role: 'assistant',
+            content: 'Half an answer'
+        });
     });
 });

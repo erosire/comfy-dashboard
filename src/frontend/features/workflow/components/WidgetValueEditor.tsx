@@ -27,10 +27,10 @@ import {
     type PowerLoraEntry
 } from '@presource/comfy';
 import type { UINode, UIWidget } from '@presource/comfy';
-import { fetchChatHistory, type ChatHistoryMessage } from '../../../api';
+import { fetchChatHistory, saveChatHistory, streamChatSample, type ChatHistoryMessage } from '../../../api';
 import { CopyableTextarea } from './CopyableTextarea';
 import { DataUriImagePreview } from './DataUriPreview';
-import { GenerateTextDialog } from './GenerateTextDialog';
+import { GenerateTextDialog, type GenerateToFieldRequest } from './GenerateTextDialog';
 import { Badge } from './ui';
 import {
     blobToDataUri,
@@ -207,6 +207,32 @@ const RevisionSelect = styled('select')({
         backgroundColor: '#131a26',
         color: theme.text
     }
+});
+
+// Small transient FIELD-LEVEL stream status. A field-directed Generate cannot
+// report failures through the dialog (it is closed), so the smallest affordance
+// is one ellipsized line anchored above the revision selector — no dialog, and
+// it never covers the textarea's text for long (auto-clears after
+// FIELD_STREAM_STATUS_TTL_MS). The full message stays readable via `title`.
+const FieldStreamStatus = styled('div')({
+    position: 'absolute',
+    left: 8,
+    bottom: 24,
+    zIndex: 1,
+    maxWidth: 'calc(100% - 80px)',
+    padding: '1px 5px',
+    boxSizing: 'border-box' as const,
+    fontSize: theme.fontSize.xs,
+    fontFamily: theme.fontMono,
+    lineHeight: 1.4,
+    color: theme.danger,
+    backgroundColor: theme.surface2,
+    border: `1px solid ${theme.danger}`,
+    borderRadius: theme.radiusSm,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap' as const,
+    pointerEvents: 'none' as const
 });
 
 /**
@@ -789,6 +815,252 @@ export const NumberWidgetEditor: React.FC<{
     );
 };
 
+// ── Field-directed streaming generation ─────────────────────────────────────
+//
+// The footer Generate button hands off to THIS component (the dialog closes and
+// unmounts, so it cannot own the stream). The field then streams the answer
+// directly into the controlled widget value, which is exactly the requested
+// "Generate into the text field" behavior.
+//
+// THROTTLING: every delta writes through `updateNodeWidget`, and the real
+// dashboard updates an immutable node tree per write (a full tree render), so a
+// per-chunk write would re-render the whole workflow dozens of times a second.
+// Writes are coalesced to at most one per FIELD_STREAM_WRITE_INTERVAL_MS, with
+// the ACCUMULATED text (deltas are not appended locally). The final content is
+// always written explicitly, outside the throttle, so the field can never settle
+// on a stale partial.
+
+/** At-most-once-per-interval throttle for streaming delta writes into the field. */
+export const FIELD_STREAM_WRITE_INTERVAL_MS = 50;
+
+/** How long a field-level stream failure stays visible before auto-clearing. */
+export const FIELD_STREAM_STATUS_TTL_MS = 8000;
+
+/** First line of an error for the single-line field status. */
+const fieldStreamErrorText = (error: unknown): string => {
+    const text = error instanceof Error ? error.message : String(error);
+    const newline = text.indexOf('\n');
+    return newline === -1 ? text : text.slice(0, newline);
+};
+
+/**
+ * Owns one field-directed generation stream: throttled live writes, the final
+ * write, the assistant history append + refetch and the stop control's abort.
+ * A controller identity is the attempt token, so a superseded stream can never
+ * paint, persist or clear newer state (and an aborted stream still wins the
+ * token check so its partial text is flushed and recorded).
+ */
+const useFieldGeneration = (options: {
+    nodeId: string;
+    widgetIndex: number;
+    updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
+    /** Forced revision refetch after a reply was persisted. */
+    loadHistory: (force: boolean) => Promise<void>;
+}) => {
+    const { nodeId, widgetIndex, updateNodeWidget, loadHistory } = options;
+    const [streaming, setStreaming] = React.useState(false);
+    const [status, setStatus] = React.useState('');
+
+    // The newest attempt; identity is the attempt token.
+    const controllerRef = React.useRef<AbortController | null>(null);
+    // Latest text the server accumulated (deltas carry the full snapshot). It is
+    // the partial to keep if the stream fails or is aborted without a result.
+    const accumulatedRef = React.useRef('');
+    // True once the server produced ANY text event (delta or reset). A failure
+    // before the first event must leave the field's existing value untouched
+    // instead of writing an empty partial over it.
+    const touchedRef = React.useRef(false);
+    // One pending throttled write (the newest accumulated text).
+    const pendingTextRef = React.useRef<string | null>(null);
+    const writeTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+    const statusTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+    const mountedRef = React.useRef(true);
+
+    const clearWriteTimer = React.useCallback(() => {
+        if (writeTimerRef.current !== null) {
+            clearTimeout(writeTimerRef.current);
+            writeTimerRef.current = null;
+        }
+    }, []);
+
+    // Cancel the pending throttled write and return its text (null when none).
+    const takePendingText = React.useCallback((): string | null => {
+        clearWriteTimer();
+        const pending = pendingTextRef.current;
+        pendingTextRef.current = null;
+        return pending;
+    }, [clearWriteTimer]);
+
+    // Coalescing write: the FIRST delta in an idle window schedules a write; the
+    // following deltas only replace the pending snapshot. This caps tree updates
+    // at ~20/s regardless of provider chunk rate.
+    const scheduleWrite = React.useCallback(
+        (content: string) => {
+            pendingTextRef.current = content;
+            if (writeTimerRef.current !== null) return;
+            writeTimerRef.current = setTimeout(() => {
+                writeTimerRef.current = null;
+                const pending = pendingTextRef.current;
+                pendingTextRef.current = null;
+                if (pending !== null) updateNodeWidget(nodeId, widgetIndex, pending);
+            }, FIELD_STREAM_WRITE_INTERVAL_MS);
+        },
+        [nodeId, updateNodeWidget, widgetIndex]
+    );
+
+    const showStatus = React.useCallback((message: string) => {
+        if (statusTimerRef.current !== null) {
+            clearTimeout(statusTimerRef.current);
+            statusTimerRef.current = null;
+        }
+        if (!mountedRef.current) return;
+        setStatus(message);
+        if (message.length === 0) return;
+        statusTimerRef.current = setTimeout(() => {
+            statusTimerRef.current = null;
+            if (mountedRef.current) setStatus('');
+        }, FIELD_STREAM_STATUS_TTL_MS);
+    }, []);
+
+    // Unmount/replay guard: abort the stream and drop every timer. A late
+    // continuation then fails both the mounted and the token check.
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            controllerRef.current?.abort();
+            controllerRef.current = null;
+            clearWriteTimer();
+            pendingTextRef.current = null;
+            if (statusTimerRef.current !== null) {
+                clearTimeout(statusTimerRef.current);
+                statusTimerRef.current = null;
+            }
+        };
+    }, [clearWriteTimer]);
+
+    /**
+     * Start one stream for a handoff request. The dialog has already flushed its
+     * history and closed; this owns everything after that point.
+     */
+    const start = React.useCallback(
+        (request: GenerateToFieldRequest) => {
+            // A new handoff supersedes any older stream outright.
+            controllerRef.current?.abort();
+            const controller = new AbortController();
+            controllerRef.current = controller;
+            accumulatedRef.current = '';
+            touchedRef.current = false;
+            takePendingText();
+            showStatus('');
+            setStreaming(true);
+
+            // Flush the partial (or final) text OUTSIDE the throttle so the
+            // field always settles on exactly what this attempt produced.
+            const writeFinal = (content: string) => {
+                takePendingText();
+                updateNodeWidget(nodeId, widgetIndex, content);
+            };
+
+            // Persist + refetch, guarded by the attempt token. A done reply is
+            // always recorded; an aborted/failed PARTIAL is recorded only when it
+            // is nonblank (the visible field must match the revisions list).
+            const settleHistory = async (content: string) => {
+                const history = request.history;
+                if (history === null) return;
+                const messages = [...request.messages, { role: 'assistant' as const, content }];
+                try {
+                    await saveChatHistory(
+                        history.baseUrl,
+                        history.workflowId,
+                        history.chatboxKey,
+                        messages
+                    );
+                } catch {
+                    // Best-effort: the field keeps the generated text regardless.
+                }
+                if (!mountedRef.current || controllerRef.current !== controller) return;
+                await loadHistory(true);
+            };
+
+            const run = async () => {
+                try {
+                    const result = await streamChatSample(
+                        request.root,
+                        request.conversationId,
+                        request.messages,
+                        request.model,
+                        {
+                            signal: controller.signal,
+                            onDelta: (accumulated) => {
+                                if (controllerRef.current !== controller) return;
+                                touchedRef.current = true;
+                                accumulatedRef.current = accumulated;
+                                scheduleWrite(accumulated);
+                            },
+                            onReset: () => {
+                                if (controllerRef.current !== controller) return;
+                                touchedRef.current = true;
+                                accumulatedRef.current = '';
+                                scheduleWrite('');
+                            }
+                        }
+                    );
+                    if (!mountedRef.current || controllerRef.current !== controller) return;
+
+                    if (result.aborted) {
+                        // A user stop: keep exactly the partial text and record it
+                        // if it carries content (a blank partial adds nothing). An
+                        // abort before the first event leaves the field untouched.
+                        accumulatedRef.current = result.content;
+                        if (touchedRef.current) writeFinal(result.content);
+                        if (result.content.trim().length > 0) await settleHistory(result.content);
+                        return;
+                    }
+
+                    // `done` content is authoritative (the server may normalize
+                    // the final answer) and always becomes the field value.
+                    accumulatedRef.current = result.content;
+                    writeFinal(result.content);
+                    await settleHistory(result.content);
+                } catch (error) {
+                    if (!mountedRef.current || controllerRef.current !== controller) return;
+                    // A stream-time failure keeps the partial text already shown
+                    // (flushed now so the newest delta is visible) and surfaces the
+                    // message in the field-level status, never a dialog. A failure
+                    // before any text event must not blank the existing field.
+                    const partial = accumulatedRef.current;
+                    if (touchedRef.current) writeFinal(partial);
+                    if (partial.trim().length > 0) await settleHistory(partial);
+                    if (!mountedRef.current || controllerRef.current !== controller) return;
+                    showStatus(fieldStreamErrorText(error));
+                } finally {
+                    // Only the current attempt clears the in-flight state; a newer
+                    // handoff owns the controls from its own start.
+                    if (controllerRef.current === controller) {
+                        controllerRef.current = null;
+                        if (mountedRef.current) setStreaming(false);
+                    }
+                }
+            };
+
+            void run();
+        },
+        [loadHistory, nodeId, scheduleWrite, showStatus, takePendingText, updateNodeWidget, widgetIndex]
+    );
+
+    /**
+     * The stop control's action. The controller ref is deliberately NOT cleared:
+     * the stream must still win its attempt-token check so it can flush and
+     * persist the partial text, then clear the streaming state itself.
+     */
+    const stop = React.useCallback(() => {
+        controllerRef.current?.abort();
+    }, []);
+
+    return { streaming, status, start, stop };
+};
+
 /**
  * Picks the widget control that matches the node's registry definition.
  * Unregistered nodes and registry widgets without constraints fall back to
@@ -899,6 +1171,17 @@ export const WidgetValueEditor: React.FC<{
         },
         [chatboxKey, historyBaseUrl, historyEnabled, workflowId]
     );
+
+    // Field-directed generation ownership: the dialog hands the request over and
+    // closes, and this hook streams into the controlled field until done/abort/
+    // error. It also records the reply in the chatbox history and refetches the
+    // revision selector (the dialog is unmounted by then).
+    const fieldGeneration = useFieldGeneration({
+        nodeId: node.id,
+        widgetIndex: widget.index,
+        updateNodeWidget,
+        loadHistory
+    });
 
     // Selecting a revision writes its content into the widget through the SAME
     // path the dialog's block arrow uses. The select snaps back to its
@@ -1078,6 +1361,16 @@ export const WidgetValueEditor: React.FC<{
         );
     }
 
+    // The wand is the dialog trigger while idle and the STOP control while a
+    // field-directed generation streams; both actions keep the same corner.
+    const handleGenerateAction = () => {
+        if (fieldGeneration.streaming) {
+            fieldGeneration.stop();
+            return;
+        }
+        setGenerateOpen(true);
+    };
+
     // The Data URI widget is the one STRING field whose value IS an image
     // payload. Desktop paste still runs through AutoGrowTextarea; the two
     // explicit actions give touch devices a route (see DataUriImageActions).
@@ -1101,9 +1394,16 @@ export const WidgetValueEditor: React.FC<{
                     title={title}
                     data-testid={testId}
                     copyTestId={testId ? `${testId}-copy` : undefined}
-                    onGenerate={canGenerateText ? () => setGenerateOpen(true) : undefined}
-                    generateLabel={generateLabel}
-                    generateTitle="Generate text with a chat model — opens a dialog without changing this field"
+                    onGenerate={canGenerateText ? handleGenerateAction : undefined}
+                    generateStreaming={canGenerateText && fieldGeneration.streaming}
+                    generateLabel={
+                        fieldGeneration.streaming ? 'Stop generating text' : generateLabel
+                    }
+                    generateTitle={
+                        fieldGeneration.streaming
+                            ? 'Stop generating — keeps the text streamed into this field so far'
+                            : 'Generate text with a chat model — opens a dialog without changing this field'
+                    }
                     generateTestId={testId ? `${testId}-generate` : undefined}
                 />
                 {/* Assistant revisions, oldest → newest. Only rendered once a
@@ -1126,6 +1426,18 @@ export const WidgetValueEditor: React.FC<{
                         ))}
                     </RevisionSelect>
                 )}
+                {/* Field-level failure line for a field-directed stream: the
+                    dialog is gone by then, so the message lives next to the wand
+                    and revision row instead of reopening anything. */}
+                {fieldGeneration.status && (
+                    <FieldStreamStatus
+                        role="alert"
+                        title={fieldGeneration.status}
+                        data-testid={testId ? `${testId}-stream-status` : undefined}
+                    >
+                        {fieldGeneration.status}
+                    </FieldStreamStatus>
+                )}
             </PromptTextareaShell>
             {def?.name === 'data_uri' && (
                 <DataUriImageActions
@@ -1140,14 +1452,22 @@ export const WidgetValueEditor: React.FC<{
                     chatboxKey={chatboxKey}
                     historyBaseUrl={historyBaseUrl}
                     onAccept={(content) => {
-                        // Choosing a block is the only write path: exactly that
-                        // block's content, then close. The refetch inside
-                        // finishGeneration makes the just-saved history
+                        // Choosing a block is the only in-dialog write path:
+                        // exactly that block's content, then close. The refetch
+                        // inside finishGeneration makes the just-saved history
                         // selectable from the field.
                         updateNodeWidget(node.id, widget.index, content);
                         finishGeneration();
                     }}
                     onClose={finishGeneration}
+                    onGenerateToField={(request) => {
+                        // Generate is a HANDOFF: close this dialog (NOT through
+                        // onAccept/finishGeneration — the reply is not here yet)
+                        // and let this field own the stream. The dialog already
+                        // flushed and awaited its history save before calling.
+                        setGenerateOpen(false);
+                        fieldGeneration.start(request);
+                    }}
                 />
             )}
         </>

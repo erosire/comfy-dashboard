@@ -80,6 +80,25 @@ const WandGlyph: React.FC = () => (
     </svg>
 );
 
+// Stop glyph for the SAME corner control while a field-directed generation is
+// streaming: the wand becomes the stop control so a click aborts and keeps the
+// text streamed so far. A filled square is the conventional "stop" silhouette
+// and needs no text alongside the icon.
+const StopGlyph: React.FC = () => (
+    <svg
+        data-icon="stop"
+        width={12}
+        height={12}
+        viewBox="0 0 24 24"
+        fill="currentColor"
+        stroke="none"
+        aria-hidden="true"
+        focusable="false"
+    >
+        <rect x="6" y="6" width="12" height="12" rx="2" ry="2" />
+    </svg>
+);
+
 /** How long a successful copy keeps its check glyph before the icon returns. */
 export const COPY_FEEDBACK_MS = 1000;
 
@@ -221,6 +240,12 @@ export type CopyableTextareaProps = AutoGrowTextareaProps & {
     generateTitle?: string;
     /** Test id for the wand button. */
     generateTestId?: string;
+    /**
+     * A field-directed generation is streaming: the corner control keeps its
+     * position but shows the stop glyph, and the caller makes `onGenerate` abort
+     * instead of opening the dialog.
+     */
+    generateStreaming?: boolean;
 };
 
 export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
@@ -229,6 +254,7 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
     generateLabel,
     generateTitle,
     generateTestId,
+    generateStreaming = false,
     style,
     value,
     onChange,
@@ -398,7 +424,9 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
                     {pasteMode ? <PasteGlyph /> : copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                 </CornerButton>
             </CornerTopRight>
-            {/* The wand generation action owns the BOTTOM-right corner. */}
+            {/* The wand generation action owns the BOTTOM-right corner. While a
+                field-directed generation streams it becomes the stop control
+                (same position, stop glyph); the caller's onGenerate aborts. */}
             {onGenerate && (
                 <CornerBottomRight data-testid={generateTestId ? `${generateTestId}-corner` : undefined}>
                     <CornerButton
@@ -406,9 +434,10 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
                         onClick={onGenerate}
                         aria-label={generateLabel ?? 'Generate text'}
                         title={generateTitle ?? 'Generate text with a chat model'}
+                        data-generating={generateStreaming ? 'true' : 'false'}
                         data-testid={generateTestId}
                     >
-                        <WandGlyph />
+                        {generateStreaming ? <StopGlyph /> : <WandGlyph />}
                     </CornerButton>
                 </CornerBottomRight>
             )}

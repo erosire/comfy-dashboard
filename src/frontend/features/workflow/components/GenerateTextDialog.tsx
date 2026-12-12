@@ -4,12 +4,20 @@
 // WHAT IT DOES: the dialog is seeded with TWO assistant blocks — the widget's
 // CURRENT value first, an empty block second for whatever the user wants to
 // type. It lets the user search the available conversations, edit the outgoing
-// message array (Assistant/User toggle, add/remove), send the queue and append
-// the model's reply as a NEW assistant block (chat-style), regenerate any
-// single assistant block in place, and CHOOSE any block with its per-block "→"
-// button — which writes exactly that block's content into the widget and
-// closes. The footer only carries Generate; there is no global Accept button.
-// Close, backdrop and Escape never touch the field.
+// message array (Assistant/User toggle, add/remove), regenerate any single
+// assistant block IN PLACE with live SSE streaming, and CHOOSE any block with its
+// per-block "→" button — which writes exactly that block's content into the
+// widget and closes. The footer's Generate is a HANDOFF: the dialog flushes its
+// history, closes, and the PARENT streams the reply directly into the front
+// field (the dialog unmounts, so it cannot own that stream). There is no global
+// Accept button, and close/backdrop/Escape never touch the field.
+//
+// REMEMBERED CONVERSATION: the chosen conversation id is persisted GLOBALLY
+// (`comfyDashboard:chatAssistantConversation:v1`, like the model override) so a
+// reopened dialog continues the same chat. It is restored once per successful
+// roster load, never overwrites a selection made while the roster was loading,
+// is forgotten when the remembered id is not in the loaded roster, and is
+// forgotten on an API-root change (a selection belongs to the old roster).
 //
 // PERSISTED HISTORY: the full message array is stored per chatbox on the Comfy
 // service (`/v1/comfy/workflows/:id/chat/:chatboxKey`) and restored verbatim
@@ -18,9 +26,9 @@
 // history failure is non-blocking (generation still works, a small status line
 // explains) and disables saving so a failed read can never clobber the stored
 // array. After the load settles, edits are PUT with a ~500ms debounce; choosing
-// a block or closing flushes AND AWAITS the pending save before invoking the
-// parent (which then refetches revisions). The very first seed is never PUT —
-// only a real edit saves.
+// a block, closing or handing off to the field flushes AND AWAITS the pending
+// save before invoking the parent (which then refetches revisions). The very
+// first seed is never PUT — only a real edit saves.
 //
 // IMMEDIATE EFFECTS: there is no Apply or "Use conversation model" button. The
 // API root commits on blur/Enter, the model picker commits the moment a model is
@@ -42,11 +50,11 @@
 // WHY THE ARRAY IS CLIENT-OWNED: the server route appends the client-supplied
 // `messages` to the selected conversation, so the dialog owns the whole array
 // and sends nothing outside it. The initial copy of the field value is
-// therefore the first entry, not a separate `prompt` field. Every Generate sends
-// the current queue and APPENDS one assistant block; regenerating a block sends
-// only the blocks BEFORE it and replaces that block in place (the same
-// prefix-only rule as `packages/loadscript/chat/src/dashboard/plugins/source.ts`
-// `regenerate`, whose offline branch uses `transcript.slice(0, index)`).
+// therefore the first entry, not a separate `prompt` field. Generate hands the
+// current queue to the field owner; regenerating a block sends only the blocks
+// BEFORE it and replaces that block in place (the same prefix-only rule as
+// `packages/loadscript/chat/src/dashboard/plugins/source.ts` `regenerate`, whose
+// offline branch uses `transcript.slice(0, index)`).
 //
 // MODEL SELECTION: the explicit dashboard override (persisted under
 // `comfyDashboard:chatAssistantModel:v1`) is separate from the displayed
@@ -62,10 +70,12 @@
 // override (the conversation is never PATCHed).
 //
 // Cross-references:
-//   - api/chat.ts                    — root/model storage, paging, catalog, sample
+//   - api/chat.ts                    — root/model/conversation storage, paging,
+//                                      catalog, JSON sample + SSE stream
 //   - api/chatHistory.ts             — per-chatbox GET/PUT (workflow id + key)
-//   - WidgetValueEditor.tsx          — the wand action, chatbox key and revisions
-//   - CopyableTextarea.tsx           — the copy/wand corner controls
+//   - WidgetValueEditor.tsx          — the wand action, chatbox key, revisions and
+//                                      the field-owned stream Generate hands off to
+//   - CopyableTextarea.tsx           — the copy/wand (and streaming stop) controls
 //   - PreferencesDialog.tsx          — dialog layout/button conventions mirrored here
 //   - packages/loadscript/chat/      — chat UI + the prefix-only regenerate rule
 //   - packages/typecrate/comfy/      — the server side of the chat-history routes
@@ -79,6 +89,7 @@ import {
     CHAT_ASSISTANT_PORT,
     chatAssistantRootProblem,
     chatConversationLabel,
+    clearStoredChatAssistantConversation,
     displayChatAssistantRoot,
     fetchChatAssistantHealth,
     fetchChatConversations,
@@ -87,17 +98,18 @@ import {
     isGenericHarnessChatRoot,
     isReservedGenericHarnessPortRoot,
     normalizeChatAssistantRoot,
+    persistChatAssistantConversation,
     persistChatAssistantModel,
     persistChatAssistantRoot,
+    readStoredChatAssistantConversation,
     readStoredChatAssistantModel,
     resolveChatAssistantRoot,
-    sampleChatResponse,
     saveChatHistory,
+    streamChatSample,
     type ChatConversationSummary,
     type ChatHistoryMessage,
     type ChatMessageInput,
-    type ChatModelCatalog,
-    type ChatSampleResponse
+    type ChatModelCatalog
 } from '../../../api';
 import { resolveBaseUrl } from '../../../config';
 import { theme } from '../../../styles';
@@ -583,6 +595,13 @@ export type GenerateTextDialogProps = {
     /** Close, backdrop or Escape: the caller changes nothing. */
     onClose: () => void;
     /**
+     * Footer Generate handoff: the caller closes the dialog and streams the
+     * reply into the FRONT FIELD itself (the dialog unmounts, so it cannot own
+     * the stream). `history` names the per-chatbox routes for persisting the
+     * reply, or is null when this chatbox has no saved history identity.
+     */
+    onGenerateToField: (request: GenerateToFieldRequest) => void;
+    /**
      * Saved workflow id owning this chatbox's persisted history. Absent for an
      * unsaved draft (or a standalone dialog render): no GET/PUT is attempted and
      * the dialog behaves like the old in-memory one.
@@ -594,10 +613,24 @@ export type GenerateTextDialogProps = {
     historyBaseUrl?: string;
 };
 
+/**
+ * One Generate handoff. `root` is the applied chat-assistant root (not the
+ * history root), `messages` is the current full client-owned queue and `model`
+ * is the effective one-shot model override (absent when none resolves).
+ */
+export type GenerateToFieldRequest = {
+    root: string;
+    conversationId: string;
+    messages: ChatMessageInput[];
+    model?: string;
+    history: { baseUrl: string; workflowId: string; chatboxKey: string } | null;
+};
+
 export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     initialValue,
     onAccept,
     onClose,
+    onGenerateToField,
     workflowId,
     chatboxKey,
     historyBaseUrl
@@ -642,6 +675,11 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const [listOpen, setListOpen] = React.useState(false);
     const [activeIndex, setActiveIndex] = React.useState(0);
     const [selectedConversation, setSelectedConversation] = React.useState<ChatConversationSummary | null>(null);
+    // Synchronous mirror of the selection so the roster-load continuation (a
+    // callback with no state deps) can tell "nothing selected yet" from "the
+    // user already picked" without re-running on every selection change.
+    const selectedConversationRef = React.useRef<ChatConversationSummary | null>(null);
+    selectedConversationRef.current = selectedConversation;
 
     // Model catalog for the applied root. Loading/error never blocks
     // generation: an override or conversation model is already effective.
@@ -967,6 +1005,25 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                     ? 'No chat conversations found on this API root.'
                     : `${loaded.length} conversation${loaded.length === 1 ? '' : 's'} loaded.`
             );
+
+            // R8 — restore the GLOBAL remembered conversation once the roster
+            // for this root is known. Never overwrite a selection the user made
+            // before the roster answered (`selectedConversationRef`), and never
+            // restore against a failed load (this branch only runs on success).
+            // A remembered id missing from THIS roster is a stale preference:
+            // forget it and leave nothing selected (the default).
+            if (selectedConversationRef.current === null) {
+                const remembered = readStoredChatAssistantConversation();
+                if (remembered.length > 0) {
+                    const restored = loaded.find((conversation) => conversation.id === remembered);
+                    if (restored !== undefined) {
+                        selectedConversationRef.current = restored;
+                        setSelectedConversation(restored);
+                    } else {
+                        clearStoredChatAssistantConversation();
+                    }
+                }
+            }
         } catch (error) {
             if (!mountedRef.current || requestId !== conversationsRequestId.current) return;
             if (controller.signal.aborted) return;
@@ -1262,6 +1319,9 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         modelsAbort.current?.abort();
         modelsAbort.current = null;
         setSelectedConversation(null);
+        // A selection belongs to the old root's roster; forgetting the global
+        // remembered id keeps a reopen on the new root from targeting it too.
+        clearStoredChatAssistantConversation();
         setQuery('');
         setListOpen(false);
         setGenerationError('');
@@ -1282,10 +1342,13 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     // Select one conversation. A reply generated for the previously selected
     // conversation is no longer acceptable for this one, so selection cancels
     // and clears it. The conversation's `.model` becomes effective immediately
-    // when no explicit dashboard override is set.
+    // when no explicit dashboard override is set. The choice is remembered
+    // GLOBALLY so closing/reopening the dialog restores it once the roster loads.
     const chooseConversation = React.useCallback(
         (conversation: ChatConversationSummary) => {
             cancelGeneration();
+            persistChatAssistantConversation(conversation.id);
+            selectedConversationRef.current = conversation;
             setSelectedConversation(conversation);
             setQuery('');
             setListOpen(false);
@@ -1531,21 +1594,19 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         setMessages((current) => current.filter((_, messageIndex) => messageIndex !== index));
     };
 
-    // One request path for both chat actions:
-    //   - append: send the WHOLE queue, then push the reply as a new block;
-    //   - regenerate: send only the blocks BEFORE the target and replace that
-    //     block in place (the chat package's `transcript.slice(0, index)` rule),
-    //     leaving later blocks untouched.
-    const requestGeneration = async (kind: 'append' | 'regenerate', index = -1) => {
+    // Regenerating one assistant block is the ONLY in-dialog generation path:
+    // the footer Generate hands off to the front field (below). The reply STREAMS
+    // into the block (live typing) and the request sends only the blocks BEFORE
+    // the target — the chat package's `transcript.slice(0, index)` rule — leaving
+    // later blocks untouched. A cancelled attempt keeps whatever streamed in.
+    const regenerateMessage = async (index: number) => {
         if (generatingRef.current) return;
         if (selectedConversation === null) {
             setGenerationError('Choose a chat conversation first.');
             return;
         }
-        if (kind === 'regenerate') {
-            const target = messages[index];
-            if (target === undefined || target.role !== 'assistant') return;
-        }
+        const target = messages[index];
+        if (target === undefined || target.role !== 'assistant') return;
 
         // A nonblank override is committed here as well; a blank one must not
         // resurrect a previous global override.
@@ -1556,47 +1617,67 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         generateAbort.current = controller;
         generatingRef.current = true;
         setGenerating(true);
-        setRegeneratingIndex(kind === 'regenerate' ? index : null);
+        setRegeneratingIndex(index);
         setGenerationError('');
         setGenerationNotice('');
 
-        const payload = kind === 'append' ? messages : messages.slice(0, index);
+        const payload = messages.slice(0, index);
+
+        // Live paint: every delta REPLACES the block with the ACCUMULATED text
+        // (the pane repaints the whole answer), and a reset clears it. The
+        // controller identity IS the attempt token: a cancelled superseded
+        // attempt must not paint even one more chunk.
+        const paint = (content: string) => {
+            if (!mountedRef.current || generateAbort.current !== controller) return;
+            setMessages((current) =>
+                current.map((message, messageIndex) =>
+                    messageIndex === index ? { ...message, content } : message
+                )
+            );
+        };
 
         try {
-            const generated: ChatSampleResponse = await sampleChatResponse(
+            const result = await streamChatSample(
                 appliedRoot,
                 selectedConversation.id,
                 payload,
                 effectiveModel,
-                { signal: controller.signal }
+                {
+                    signal: controller.signal,
+                    onDelta: paint,
+                    onReset: () => paint('')
+                }
             );
-            // The controller identity IS the attempt token: cancellation clears
-            // the ref before aborting, so a late answer from an abort-ignoring
-            // fetch is discarded instead of becoming part of the transcript.
             if (!mountedRef.current || generateAbort.current !== controller) return;
-            if (kind === 'append') {
-                setMessages((current) => [...current, { role: 'assistant', content: generated.content }]);
-            } else {
-                setMessages((current) =>
-                    current.map((message, messageIndex) =>
-                        messageIndex === index ? { ...message, content: generated.content } : message
-                    )
-                );
-            }
-        } catch (error) {
-            if (!mountedRef.current || generateAbort.current !== controller) return;
-            if (controller.signal.aborted) {
-                // Cancellation is a neutral outcome, not a provider failure.
+            if (result.aborted) {
+                // Cancellation is a neutral outcome: the partial text painted so
+                // far stays in the block (it is what the user saw and may choose).
                 setGenerationNotice('Generation cancelled.');
                 return;
             }
+            // `done` content is authoritative and replaces the accumulated text
+            // (the server may normalize the final answer).
+            setMessages((current) =>
+                current.map((message, messageIndex) =>
+                    messageIndex === index ? { ...message, content: result.content } : message
+                )
+            );
+        } catch (error) {
+            if (!mountedRef.current || generateAbort.current !== controller) return;
+            if (controller.signal.aborted) {
+                setGenerationNotice('Generation cancelled.');
+                return;
+            }
+            // A stream-time failure keeps the partial text already in the block
+            // and reports the provider/server message through the existing error
+            // surface (never blanking what the user can still choose).
             setGenerationError(errorText(error));
         } finally {
             // Only the CURRENT attempt may clear the in-flight state. When an
             // older attempt (A) ignores its abort and settles after an input
             // change invalidated it and attempt B started, A's finally must not
-            // clear B's generatingRef/Generate controls — B is still pending and
-            // only B may finish it.
+            // clear B's generatingRef/controls — B is still pending and only B
+            // may finish it.
             if (generateAbort.current === controller) {
                 generateAbort.current = null;
                 generatingRef.current = false;
@@ -1608,8 +1689,45 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         }
     };
 
-    const generate = () => requestGeneration('append');
-    const regenerate = (index: number) => requestGeneration('regenerate', index);
+    const regenerate = (index: number) => regenerateMessage(index);
+
+    // Footer Generate is a HANDOFF, not an append into this dialog: the parent
+    // closes the dialog and streams the reply directly into the front field, so
+    // this dialog (which unmounts) must not own the stream. Any pending history
+    // save is FLUSHED AND AWAITED first, exactly like close/choose, so the parent
+    // writes the reply onto the array the server already has.
+    const handoffToField = () => {
+        if (finishingRef.current || generatingRef.current) return;
+        if (selectedConversation === null) {
+            setGenerationError('Choose a chat conversation first.');
+            return;
+        }
+        if (explicitModel.length > 0) persistChatAssistantModel(explicitModel);
+
+        // Snapshot the FULL current queue (the same whole-array rule the sample
+        // route always had) and the effective one-shot model. `history` is null
+        // for an unsaved draft: the parent then streams without persisting.
+        const request: GenerateToFieldRequest = {
+            root: appliedRoot,
+            conversationId: selectedConversation.id,
+            messages: messagesRef.current.map((message) => ({
+                role: message.role,
+                content: message.content
+            })),
+            ...(effectiveModel.length > 0 ? { model: effectiveModel } : {}),
+            history:
+                // Only a SUCCESSFUL history read enables persistence (the same
+                // rule as saveHistoryNow): after a failed read the server may
+                // still hold an unknown array, so the reply must not PUT over it.
+                persistenceEnabled &&
+                historyLoadedRef.current &&
+                workflowId !== undefined &&
+                chatboxKey !== undefined
+                    ? { baseUrl: historyRoot, workflowId, chatboxKey }
+                    : null
+        };
+        finishWithHistoryFlush(() => onGenerateToField(request));
+    };
 
     // Choosing a block is the ONLY write path: exactly that block's content,
     // then close (the caller writes the widget). Any pending history save is
@@ -2108,18 +2226,22 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 </GenerateScroll>
 
                 <GenerateActions>
+                    {/* Generate leaves the dialog: the parent closes it and
+                        streams the reply into the front field (the controlled
+                        text box), so the answer types directly into the field
+                        instead of appearing as an in-dialog assistant block. */}
                     <Btn
                         type="button"
-                        onClick={() => void generate()}
+                        onClick={handoffToField}
                         disabled={generating || !canGenerate}
                         title={
                             canGenerate
-                                ? 'Send the message queue and append an assistant reply'
+                                ? 'Generate into the field — closes this dialog and streams the reply into the text box'
                                 : 'Choose a chat conversation first'
                         }
                         data-testid="generate-text-generate"
                     >
-                        {generating ? 'Generating…' : 'Generate'}
+                        Generate
                     </Btn>
                 </GenerateActions>
             </GeneratePanel>

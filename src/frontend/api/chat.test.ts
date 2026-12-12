@@ -19,6 +19,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+    CHAT_ASSISTANT_CONVERSATION_STORAGE_KEY,
     CHAT_ASSISTANT_HEALTH_API_VERSION,
     CHAT_ASSISTANT_HEALTH_IDENTITY_ERROR,
     CHAT_ASSISTANT_HEALTH_SERVICE,
@@ -36,7 +37,9 @@ import {
     chatConversationLabel,
     chatHealthUrl,
     chatModelsUrl,
+    chatSampleStreamUrl,
     chatSampleUrl,
+    clearStoredChatAssistantConversation,
     clearStoredChatAssistantModel,
     defaultChatAssistantRoot,
     describeChatAssistantTransportError,
@@ -48,14 +51,17 @@ import {
     normalizeChatAssistantRoot,
     parseChatAssistantHealth,
     parseChatModelCatalog,
+    persistChatAssistantConversation,
     persistChatAssistantModel,
     persistChatAssistantRoot,
+    readStoredChatAssistantConversation,
     readStoredChatAssistantModel,
     readStoredChatAssistantRoot,
     resolveChatAssistantRoot,
     resolveChatAssistantRootOverride,
     sampleChatResponse,
-    sortChatConversations
+    sortChatConversations,
+    streamChatSample
 } from './chat';
 
 // One JSON response helper so every mocked reply uses the same headers.
@@ -348,6 +354,9 @@ describe('chat-assistant URL builders', () => {
         expect(chatModelsUrl('/v1/chat-assistant')).toBe('/v1/chat-assistant/models');
         expect(chatSampleUrl('http://h/v1/chat-assistant', 's/1')).toBe(
             'http://h/v1/chat-assistant/conversations/s%2F1/sample'
+        );
+        expect(chatSampleStreamUrl('http://h/v1/chat-assistant', 's/1')).toBe(
+            'http://h/v1/chat-assistant/conversations/s%2F1/sample/stream'
         );
         expect(() => chatConversationsUrl('ftp://nope')).toThrow(
             'The chat-assistant root is not a valid http(s) URL or same-origin path.'
@@ -964,5 +973,272 @@ describe('chat sampling', () => {
         await expect(
             sampleChatResponse('/v1/chat-assistant', 's1', [])
         ).rejects.toThrow('sample refused');
+    });
+});
+
+// ── Conversation selection storage (R8) ─────────────────────────────────────
+
+describe('chat-assistant conversation selection storage', () => {
+    it('round-trips one global conversation id and clears on blank', () => {
+        // Nothing remembered initially.
+        expect(readStoredChatAssistantConversation()).toBe('');
+
+        expect(persistChatAssistantConversation('  srv-conversation  ')).toBe('srv-conversation');
+        expect(localStorage.getItem(CHAT_ASSISTANT_CONVERSATION_STORAGE_KEY)).toBe(
+            'srv-conversation'
+        );
+        expect(readStoredChatAssistantConversation()).toBe('srv-conversation');
+
+        // A blank selection removes the key (never lingers as a remembered id).
+        expect(persistChatAssistantConversation('   ')).toBe('');
+        expect(localStorage.getItem(CHAT_ASSISTANT_CONVERSATION_STORAGE_KEY)).toBeNull();
+        expect(readStoredChatAssistantConversation()).toBe('');
+
+        persistChatAssistantConversation('another');
+        clearStoredChatAssistantConversation();
+        expect(readStoredChatAssistantConversation()).toBe('');
+    });
+});
+
+// ── Streaming generation (R9/R10 transport) ────────────────────────────────
+
+/** One SSE `data:` frame line (comments are passed through verbatim). */
+const sseFrame = (value: unknown): string =>
+    typeof value === 'string' ? value : `data: ${JSON.stringify(value)}\n\n`;
+
+/** A complete SSE response whose body ends after the given chunks. */
+const sseResponse = (...chunks: string[]): Response => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+            for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+            controller.close();
+        }
+    });
+    return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' }
+    });
+};
+
+/** A live SSE response the test feeds frame by frame. */
+const openSseStream = () => {
+    const encoder = new TextEncoder();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const response = new Response(
+        new ReadableStream<Uint8Array>({
+            start(controller) {
+                streamController = controller;
+            }
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+    );
+    return {
+        response,
+        send(value: unknown) {
+            streamController!.enqueue(encoder.encode(sseFrame(value)));
+        },
+        sendRaw(chunk: string) {
+            streamController!.enqueue(encoder.encode(chunk));
+        },
+        close() {
+            streamController!.close();
+        },
+        error(reason: unknown) {
+            streamController!.error(reason);
+        }
+    };
+};
+
+/** Flush the fetch/stream microtask chain without timers. */
+const flushStream = async () => {
+    for (let index = 0; index < 12; index += 1) await Promise.resolve();
+};
+
+describe('chat streaming sampling', () => {
+    it('POSTs the sample body with Accept: text/event-stream and decodes delta/done frames', async () => {
+        const deltas: string[] = [];
+        const fetchMock = vi.fn(async () =>
+            sseResponse(
+                // A comment line is a keepalive and must be ignored.
+                ': connected\n\n',
+                sseFrame({ type: 'delta', delta: 'Hel' }),
+                sseFrame({ type: 'delta', delta: 'lo' }),
+                sseFrame({
+                    type: 'done',
+                    conversation_id: 'srv-conversation',
+                    message: {
+                        // Authoritative final content differs from the accumulated
+                        // deltas so the test pins the `done` precedence.
+                        content: 'Hello (normalized)',
+                        reasoning: 'because',
+                        model: 'test-model',
+                        usage: { prompt_tokens: 4 }
+                    }
+                })
+            )
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await streamChatSample(
+            'http://h/v1/chat-assistant',
+            's 1',
+            [
+                { role: 'user', content: 'field text' },
+                { role: 'assistant', content: 'previous reply' }
+            ],
+            '  test-model  ',
+            { onDelta: (accumulated) => deltas.push(accumulated) }
+        );
+
+        expect(fetchMock.mock.calls[0]).toEqual([
+            'http://h/v1/chat-assistant/conversations/s%201/sample/stream',
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'text/event-stream'
+                },
+                body:
+                    '{"messages":[' +
+                    '{"role":"user","content":"field text"},' +
+                    '{"role":"assistant","content":"previous reply"}],' +
+                    '"model":"test-model"}',
+                signal: undefined
+            }
+        ]);
+        // Deltas carry the ACCUMULATED text, not the chunk.
+        expect(deltas).toEqual(['Hel', 'Hello']);
+        expect(result).toEqual({
+            content: 'Hello (normalized)',
+            aborted: false,
+            conversationId: 'srv-conversation',
+            reasoning: 'because',
+            model: 'test-model',
+            usage: { prompt_tokens: 4 }
+        });
+    });
+
+    it('reset clears the accumulation and reports the reset callback', async () => {
+        const deltas: string[] = [];
+        let resets = 0;
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () =>
+                sseResponse(
+                    sseFrame({ type: 'delta', delta: 'discarded' }),
+                    sseFrame({ type: 'reset' }),
+                    sseFrame({ type: 'delta', delta: 'kept' }),
+                    sseFrame({ type: 'done', message: { content: 'kept' } })
+                )
+            )
+        );
+
+        const result = await streamChatSample('/v1/chat-assistant', 's1', [], undefined, {
+            onDelta: (accumulated) => deltas.push(accumulated),
+            onReset: () => {
+                resets += 1;
+            }
+        });
+
+        expect(resets).toBe(1);
+        // The pre-reset delta was painted, then cleared, then rebuilt.
+        expect(deltas).toEqual(['discarded', 'kept']);
+        expect(result).toEqual({
+            content: 'kept',
+            aborted: false,
+            conversationId: 's1'
+        });
+    });
+
+    it('a done frame without content falls back to the accumulated text', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () =>
+                sseResponse(
+                    sseFrame({ type: 'delta', delta: 'accumulated reply' }),
+                    sseFrame({ type: 'done' })
+                )
+            )
+        );
+
+        await expect(streamChatSample('/v1/chat-assistant', 's1', [])).resolves.toEqual({
+            content: 'accumulated reply',
+            aborted: false,
+            conversationId: 's1'
+        });
+    });
+
+    it('a stream-time error frame rejects with the server message', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () =>
+                sseResponse(
+                    sseFrame({ type: 'delta', delta: 'partial' }),
+                    sseFrame({ type: 'error', error: { message: 'provider refused' } })
+                )
+            )
+        );
+
+        await expect(streamChatSample('/v1/chat-assistant', 's1', [])).rejects.toThrow(
+            'provider refused'
+        );
+    });
+
+    it('rejects a non-2xx JSON failure envelope with its message', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => jsonResponse({ error: { message: 'sample refused' } }, 409))
+        );
+
+        await expect(streamChatSample('/v1/chat-assistant', 's1', [])).rejects.toThrow(
+            'sample refused'
+        );
+    });
+
+    it('settles a client abort as a neutral result holding the partial text', async () => {
+        const live = openSseStream();
+        vi.stubGlobal('fetch', vi.fn(async () => live.response));
+        const controller = new AbortController();
+        let firstDeltaResolved: (() => void) | null = null;
+        const firstDelta = new Promise<void>((resolve) => {
+            firstDeltaResolved = resolve;
+        });
+
+        const resultPromise = streamChatSample('/v1/chat-assistant', 's1', [], undefined, {
+            signal: controller.signal,
+            onDelta: () => firstDeltaResolved?.()
+        });
+        await flushStream();
+
+        live.send({ type: 'delta', delta: 'partial ' });
+        live.send({ type: 'delta', delta: 'reply' });
+        await firstDelta;
+        await flushStream();
+
+        controller.abort();
+        // A real fetch aborts its body stream; mirror that here so the pending
+        // read rejects like the browser would.
+        live.error(new DOMException('Aborted', 'AbortError'));
+
+        await expect(resultPromise).resolves.toEqual({
+            content: 'partial reply',
+            aborted: true,
+            conversationId: 's1'
+        });
+    });
+
+    it('a clean 200 close without done is a truncated stream, not a success', async () => {
+        const live = openSseStream();
+        vi.stubGlobal('fetch', vi.fn(async () => live.response));
+
+        const resultPromise = streamChatSample('/v1/chat-assistant', 's1', []);
+        await flushStream();
+        live.send({ type: 'delta', delta: 'only partial' });
+        live.close();
+
+        await expect(resultPromise).rejects.toThrow(
+            'The chat stream ended before it reported done.'
+        );
     });
 });
