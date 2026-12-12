@@ -48,8 +48,6 @@
 import React from 'react';
 import { styledComponent } from '@presource/react';
 import {
-    CHAT_ASSISTANT_LAN_ROOT,
-    CHAT_ASSISTANT_LOCALHOST_ROOT,
     CHAT_ASSISTANT_PORT,
     chatAssistantRootProblem,
     chatConversationLabel,
@@ -314,19 +312,6 @@ const GenerateOptionMeta = styledComponent('span', {
     fontFamily: theme.fontMono,
     color: theme.textFaint,
     flex: '0 0 auto'
-});
-
-// The selected conversation summary; the search input itself stays a pure
-// search field so reopening it lists every conversation again.
-const GenerateChip = styledComponent('div', {
-    display: 'flex',
-    flexDirection: 'row',
-    flexWrap: 'wrap' as const,
-    alignItems: 'center',
-    gap: 6,
-    fontSize: theme.fontSize.xs,
-    fontFamily: theme.fontMono,
-    color: theme.textMuted
 });
 
 const GenerateMessageRow = styledComponent('div', {
@@ -847,6 +832,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         const next = event.relatedTarget;
         if (next instanceof Node && event.currentTarget.contains(next)) return;
         setListOpen(false);
+        setQuery('');
     };
 
     // Cancel an in-flight generation without surfacing an error. Used when the
@@ -990,10 +976,37 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             ? Math.min(activeIndex, filteredConversations.length - 1)
             : -1;
 
+    // The closed select shows the chosen conversation in its own box. Opening
+    // it swaps in the editable search text (blank until the reader types), so
+    // the pick updates this box instead of a separate summary outside it.
+    const selectedConversationLabel =
+        selectedConversation === null
+            ? ''
+            : `${chatConversationLabel(selectedConversation)} (${selectedConversation.id})`;
+    const sessionSearchValue = listOpen ? query : selectedConversationLabel;
+
+    const openConversationList = () => {
+        if (listOpen) return;
+        setQuery('');
+        setListOpen(true);
+    };
+
     // Keyboard contract: ArrowDown/ArrowUp move the visible active option,
     // Enter selects it, Escape closes the suggestions first and only a second
     // Escape (list already closed) dismisses the dialog.
     const handleComboboxKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+        // Typing while the closed box shows the selection starts a new search
+        // from an empty field instead of appending to the selected label.
+        if (
+            !listOpen &&
+            event.key.length === 1 &&
+            !event.ctrlKey &&
+            !event.metaKey &&
+            !event.altKey
+        ) {
+            setQuery('');
+            setListOpen(true);
+        }
         if (event.key === 'ArrowDown') {
             event.preventDefault();
             setListOpen(true);
@@ -1227,6 +1240,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                     event.stopPropagation();
                     if (listOpen) {
                         setListOpen(false);
+                        setQuery('');
                         return;
                     }
                     onClose();
@@ -1279,28 +1293,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                 Apply
                             </Btn>
                         </GenerateRow>
-                        <GenerateHint>
-                            Preset: loopback dashboards use {CHAT_ASSISTANT_LOCALHOST_ROOT}; every
-                            other page (LAN, public DNS, custom domain or GitHub Pages) uses the
-                            fixed LAN server {CHAT_ASSISTANT_LAN_ROOT}. The page hostname is never
-                            used as the API host. Absolute http(s) roots and same-origin paths are
-                            accepted; custom non-5181 ports are allowed, while 5181 is reserved for
-                            the generic harness.
-                        </GenerateHint>
-                        <GenerateHint>
-                            The dashboard verifies GET /health identifies the NoobScript
-                            chat assistant (service noobscript-chat-assistant, api_root
-                            /v1/chat-assistant) before listing conversations or models; a custom
-                            root on the wrong server fails here first.
-                        </GenerateHint>
-                        <GenerateHint>
-                            All browser origins are allowed, so a cross-origin page needs no
-                            server configuration. If the dialog still cannot reach the server,
-                            check the root and port above; a LAN dashboard also needs the server
-                            to bind a reachable interface with CHAT_ASSISTANT_HOST=0.0.0.0; and a
-                            private-network request may still need the browser's Private Network
-                            Access permission.
-                        </GenerateHint>
                         {healthLoading && (
                             <GenerateStatus
                                 tone="muted"
@@ -1373,13 +1365,13 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                     activeOption >= 0 ? optionId(activeOption) : undefined
                                 }
                                 placeholder="Search chat conversations by title or id"
-                                value={query}
+                                value={sessionSearchValue}
                                 onChange={(event) => {
                                     setQuery(event.target.value);
                                     setListOpen(true);
                                 }}
-                                onFocus={() => setListOpen(true)}
-                                onClick={() => setListOpen(true)}
+                                onFocus={openConversationList}
+                                onClick={openConversationList}
                                 onKeyDown={handleComboboxKeyDown}
                                 data-testid="generate-text-session-search"
                             />
@@ -1459,12 +1451,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                             >
                                 {conversationsMessage}
                             </GenerateStatus>
-                        )}
-
-                        {selectedConversation && (
-                            <GenerateChip data-testid="generate-text-selected-session">
-                                {`Selected: ${chatConversationLabel(selectedConversation)} (${selectedConversation.id})`}
-                            </GenerateChip>
                         )}
                     </GenerateSection>
 

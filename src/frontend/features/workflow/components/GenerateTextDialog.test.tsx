@@ -392,55 +392,6 @@ describe('GenerateTextDialog initial state', () => {
         );
     });
 
-    it('documents that every origin is allowed and names the real transport causes', async () => {
-        stubChatFetch({ conversations: () => page([]) });
-        await renderDialog();
-
-        // There is no origin allowlist to configure. The guidance names the
-        // layers that can still fail: wrong root/port, LAN bind and the
-        // browser's PNA permission.
-        const hint = [...container.querySelectorAll('div')].find((element) =>
-            element.textContent?.startsWith('All browser origins are allowed')
-        )!;
-        expect(hint.textContent).toBe(
-            'All browser origins are allowed, so a cross-origin page needs no server ' +
-                'configuration. If the dialog still cannot reach the server, check the root ' +
-                'and port above; a LAN dashboard also needs the server to bind a reachable ' +
-                'interface with CHAT_ASSISTANT_HOST=0.0.0.0; and a private-network ' +
-                "request may still need the browser's Private Network Access permission."
-        );
-    });
-
-    it('documents the fixed 5182 presets and the health identity probe', async () => {
-        stubChatFetch({ conversations: () => page([]) });
-        await renderDialog();
-
-        // The preset hint names BOTH fixed roots and never the old page-host
-        // inference. The LAN root is the only non-loopback target.
-        const presetHint = [...container.querySelectorAll('div')].find((element) =>
-            element.textContent?.startsWith('Preset: loopback dashboards use')
-        )!;
-        expect(presetHint.textContent).toBe(
-            `Preset: loopback dashboards use ${CHAT_ASSISTANT_LOCALHOST_ROOT}; every other ` +
-                `page (LAN, public DNS, custom domain or GitHub Pages) uses the fixed LAN ` +
-                `server ${CHAT_ASSISTANT_LAN_ROOT}. The page hostname is never used as the ` +
-                'API host. Absolute http(s) roots and same-origin paths are accepted; ' +
-                'custom non-5181 ports are allowed, while 5181 is reserved for the generic ' +
-                'harness.'
-        );
-        expect(presetHint.textContent).not.toContain("this page's hostname on port");
-
-        // The health hint explains the identity gate before either list.
-        const healthHint = [...container.querySelectorAll('div')].find((element) =>
-            element.textContent?.startsWith('The dashboard verifies GET /health')
-        )!;
-        expect(healthHint.textContent).toBe(
-            'The dashboard verifies GET /health identifies the NoobScript chat assistant ' +
-                '(service noobscript-chat-assistant, api_root /v1/chat-assistant) before ' +
-                'listing conversations or models; a custom root on the wrong server fails ' +
-                'here first.'
-        );
-    });
 });
 
 describe('GenerateTextDialog lifecycle', () => {
@@ -760,9 +711,9 @@ describe('GenerateTextDialog API root apply', () => {
 
         // Select an old-root conversation first.
         await selectConversation();
-        expect(byTestId('generate-text-selected-session')!.textContent).toBe(
-            'Selected: Old chat (s-old)'
-        );
+        expect(
+            byTestId<HTMLInputElement>('generate-text-session-search')!.value
+        ).toBe('Old chat (s-old)');
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
 
         setInput(
@@ -774,7 +725,7 @@ describe('GenerateTextDialog API root apply', () => {
         // The old roster/selection are gone IMMEDIATELY, even while the new
         // roster request is still pending — a stale old-root row can never be
         // selected/sampled against the new root.
-        expect(byTestId('generate-text-selected-session')).toBeNull();
+        expect(byTestId<HTMLInputElement>('generate-text-session-search')!.value).toBe('');
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
         // Open the list while the new roster is still pending: the old root's
         // rows must already be gone (not merely hidden behind a closed list).
@@ -813,9 +764,9 @@ describe('GenerateTextDialog API root apply', () => {
 
         click(byTestId('generate-text-session-option-0'));
         await flush();
-        expect(byTestId('generate-text-selected-session')!.textContent).toBe(
-            'Selected: New chat (s-new)'
-        );
+        expect(
+            byTestId<HTMLInputElement>('generate-text-session-search')!.value
+        ).toBe('New chat (s-new)');
         expect(
             fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/sample'))
         ).toBe(false);
@@ -1136,9 +1087,7 @@ describe('GenerateTextDialog conversation search', () => {
         await flush();
 
         expect(search.getAttribute('aria-expanded')).toBe('false');
-        expect(byTestId('generate-text-selected-session')!.textContent).toBe(
-            'Selected: Beta chat (s-beta)'
-        );
+        expect(search.value).toBe('Beta chat (s-beta)');
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
         expect(urls(fetchMock)).toEqual([
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
@@ -1173,9 +1122,9 @@ describe('GenerateTextDialog conversation search', () => {
         );
 
         await selectConversation(0);
-        expect(byTestId('generate-text-selected-session')!.textContent).toBe(
-            `Selected: New conversation (${id})`
-        );
+        expect(
+            byTestId<HTMLInputElement>('generate-text-session-search')!.value
+        ).toBe(`New conversation (${id})`);
     });
 
     it('Escape with the list already closed dismisses through the dialog close path', async () => {
@@ -1200,9 +1149,9 @@ describe('GenerateTextDialog conversation search', () => {
 
         await selectConversation(1);
 
-        expect(byTestId('generate-text-selected-session')!.textContent).toBe(
-            'Selected: Beta chat (s-beta)'
-        );
+        expect(
+            byTestId<HTMLInputElement>('generate-text-session-search')!.value
+        ).toBe('Beta chat (s-beta)');
         expect(urls(fetchMock)).toEqual([
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
@@ -2156,9 +2105,9 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         click(byTestId('generate-text-session-search'));
         click(byTestId('generate-text-session-option-1'));
         await flush();
-        expect(byTestId('generate-text-selected-session')!.textContent).toBe(
-            'Selected: Second chat (s2)'
-        );
+        expect(
+            byTestId<HTMLInputElement>('generate-text-session-search')!.value
+        ).toBe('Second chat (s2)');
         expect(byTestId('generate-text-response')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
 
