@@ -1068,6 +1068,14 @@ describe('WidgetValueEditor — model generation eligibility', () => {
                 .dispatchEvent(new MouseEvent('click', { bubbles: true }))
         );
         await flushAsync();
+
+        // Chat-style generation appends the reply as a new assistant block.
+        expect(
+            container.querySelector<HTMLTextAreaElement>(
+                '[data-testid="generate-text-content-1"]'
+            )!.value
+        ).toBe('nested reply');
+
         act(() =>
             container
                 .querySelector('[data-testid="generate-text-accept"]')!
@@ -1075,8 +1083,8 @@ describe('WidgetValueEditor — model generation eligibility', () => {
         );
         await flushAsync();
 
-        // Accept writes exactly the response into the recursively nested node
-        // and widget that opened the dialog.
+        // Accept writes exactly the latest assistant block into the recursively
+        // nested node and widget that opened the dialog.
         expect(updateNodeWidget).toHaveBeenCalledWith('20', 0, 'nested reply');
         expect(container.querySelector('[role="dialog"]')).toBeNull();
 
@@ -1167,12 +1175,16 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
         await flushAsync();
         click(container.querySelector('[data-testid="generate-text-generate"]'));
         await flushAsync();
+
+        // Chat-style generation appends the reply as a new assistant block.
         expect(
-            container.querySelector('[data-testid="generate-text-response"]')!.textContent
+            container.querySelector<HTMLTextAreaElement>(
+                '[data-testid="generate-text-content-1"]'
+            )!.value
         ).toBe('generated reply');
 
-        // Accept writes exactly the response into the SAME node + widget and
-        // closes the dialog (no workflow save is triggered here).
+        // Accept writes exactly the latest assistant block into the SAME node +
+        // widget and closes the dialog (no workflow save is triggered here).
         click(container.querySelector('[data-testid="generate-text-accept"]'));
         await flushAsync();
 

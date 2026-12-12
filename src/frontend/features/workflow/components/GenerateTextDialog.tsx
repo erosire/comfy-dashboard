@@ -1,13 +1,20 @@
-// GenerateTextDialog — model-assisted text generation for one workflow widget
-// value.
+// GenerateTextDialog — chat-style model-assisted text generation for one
+// workflow widget value.
 //
-// WHAT IT DOES: the dialog is seeded with the widget's CURRENT value as the
-// first of two assistant messages; the second starts empty and is freely
-// editable. It lets the user configure the chat-assistant API root, search
-// the available conversations, choose an effective model, edit the outgoing
-// message array (user/assistant toggle, add/remove), generate the next reply,
-// preview it, and Accept it into the original widget value. Close, backdrop
-// and Escape never touch the field.
+// WHAT IT DOES: the dialog is seeded with the widget's CURRENT value as the first
+// assistant block of a client-owned message queue. It lets the user search the
+// available conversations, edit the outgoing message array (user/assistant
+// toggle, add/remove), send the queue and append the model's reply as a NEW
+// assistant block (chat-style), regenerate any single assistant block in place,
+// and Accept the latest assistant block back into the original widget value.
+// Close, backdrop and Escape never touch the field.
+//
+// IMMEDIATE EFFECTS: there is no Apply or "Use conversation model" button. The
+// API root commits on blur/Enter, the model picker commits the moment a model is
+// typed or selected, and the conversation picker takes effect on selection. The
+// rarely changed controls (API root + model) live in a collapsed "Server & model"
+// panel; the effective model is surfaced in the conversation heading as
+// `Conversations (#model)`.
 //
 // CHAT-ASSISTANT ONLY: every request goes to `/v1/chat-assistant` on port 5182
 // (loopback 127.0.0.1 preset for a loopback page, fixed LAN 192.168.50.109 for
@@ -22,29 +29,31 @@
 // WHY THE ARRAY IS CLIENT-OWNED: the server route appends the client-supplied
 // `messages` to the selected conversation, so the dialog owns the whole array
 // and sends nothing outside it. The initial copy of the field value is
-// therefore the first entry, not a separate `prompt` field.
+// therefore the first entry, not a separate `prompt` field. Every Generate sends
+// the current queue and APPENDS one assistant block; regenerating a block sends
+// only the blocks BEFORE it and replaces that block in place (the same
+// prefix-only rule as `packages/loadscript/chat/src/dashboard/plugins/source.ts`
+// `regenerate`, whose offline branch uses `transcript.slice(0, index)`).
 //
 // MODEL SELECTION: the explicit dashboard override (persisted under
 // `comfyDashboard:chatAssistantModel:v1`) is separate from the displayed
 // effective model. Precedence:
-//   1. nonblank dashboard override (persisted when committed or generated),
+//   1. nonblank dashboard override (persisted when picked/typed and on blur),
 //   2. the selected conversation's `.model` (last-used),
 //   3. the catalog's `default_model`,
 //   4. the first catalog id,
 //   5. blank → omit `model` and let the server default.
 // Conversation/catalog values are DERIVED, never written as global overrides;
-// "Use conversation model" removes the explicit override. The effective model
-// is sent as a one-shot sample override (the conversation is never PATCHed).
-// Because that string is a generation input, ANY actual change to it —
-// including an asynchronous catalog default/first resolution after an error or
-// pending load — cancels the current attempt and clears the preview so Accept
-// can never write an answer generated with a different model.
+// the model list's first "Conversation model"/"Server default" entry clears the
+// override immediately. The effective model is sent as a one-shot sample
+// override (the conversation is never PATCHed).
 //
 // Cross-references:
 //   - api/chat.ts                    — root/model storage, paging, catalog, sample
 //   - WidgetValueEditor.tsx          — the wand action that opens this dialog
 //   - CopyableTextarea.tsx           — the copy/wand corner cluster
 //   - PreferencesDialog.tsx          — dialog layout/button conventions mirrored here
+//   - packages/loadscript/chat/      — chat UI + the prefix-only regenerate rule
 
 import React from 'react';
 import { styledComponent } from '@presource/react';
@@ -52,7 +61,6 @@ import {
     CHAT_ASSISTANT_PORT,
     chatAssistantRootProblem,
     chatConversationLabel,
-    clearStoredChatAssistantModel,
     displayChatAssistantRoot,
     fetchChatAssistantHealth,
     fetchChatConversations,
@@ -103,6 +111,7 @@ const GeneratePanel = styledComponent('div', {
     minHeight: 0,
     boxSizing: 'border-box' as const,
     overflow: 'hidden',
+    outline: 'none',
     backgroundColor: theme.bg,
     border: `1px solid ${theme.border}`,
     borderRadius: theme.radiusLg,
@@ -180,6 +189,7 @@ const GenerateSectionTitle = styledComponent('div', {
     fontWeight: 700,
     letterSpacing: 0.4,
     textTransform: 'uppercase' as const,
+    overflowWrap: 'anywhere' as const,
     color: theme.textDim
 });
 
@@ -191,6 +201,63 @@ const GenerateRow = styledComponent('div', {
     minWidth: 0
 });
 
+// Collapsed "Server & model" container. The summary is a real button (not a
+// <details> element) so the body is only in the DOM while open and the toggle
+// carries aria-expanded/aria-controls explicitly. Deliberately NOT
+// overflow:hidden: the model combobox's listbox is absolutely positioned below
+// its input and must be able to paint over the Conversation section.
+const GenerateAdvanced = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    border: `1px solid ${theme.border}`,
+    borderRadius: theme.radiusMd,
+    backgroundColor: theme.surface1
+});
+
+const GenerateAdvancedToggle = styledComponent('button', {
+    display: 'flex',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    width: '100%',
+    padding: '8px 10px',
+    boxSizing: 'border-box' as const,
+    fontSize: theme.fontSize.xs,
+    fontFamily: theme.fontMono,
+    fontWeight: 700,
+    letterSpacing: 0.4,
+    textTransform: 'uppercase' as const,
+    color: theme.textDim,
+    backgroundColor: theme.surface2,
+    border: 'none',
+    borderTopLeftRadius: theme.radiusMd,
+    borderTopRightRadius: theme.radiusMd,
+    cursor: 'pointer',
+    outline: 'none',
+    ...focusVisible
+}) as unknown as React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>>;
+
+const GenerateAdvancedChevron = styledComponent<{ open: boolean }>('span', {
+    fontSize: theme.fontSize.md,
+    lineHeight: 1,
+    color: theme.textFaint,
+    transform: ({ open }) => (open ? 'rotate(90deg)' : 'rotate(0deg)'),
+    transition: `transform ${theme.transition}`
+});
+
+const GenerateAdvancedBody = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 14,
+    padding: 12,
+    borderTop: `1px solid ${theme.border}`
+});
+
+// Root and model fields share the same boxed input look; the model input is
+// additionally a searchable combobox with a fully controlled listbox (the
+// native datalist this replaced is invisible/unusable on mobile).
 const GenerateRootInput = styledComponent('input', {
     flex: '1 1 auto',
     minWidth: 0,
@@ -208,23 +275,6 @@ const GenerateRootInput = styledComponent('input', {
     React.InputHTMLAttributes<HTMLInputElement> & React.RefAttributes<HTMLInputElement>
 >;
 
-// The Model field reuses the same boxed input look as the root field; the
-// native datalist supplies catalog suggestions while manual ids stay legal.
-const GenerateModelInput = styledComponent('input', {
-    flex: '1 1 auto',
-    minWidth: 0,
-    padding: '6px 9px',
-    boxSizing: 'border-box' as const,
-    fontSize: theme.fontSize.sm,
-    fontFamily: theme.fontMono,
-    color: theme.text,
-    backgroundColor: theme.surface3,
-    border: `1px solid ${theme.border}`,
-    borderRadius: theme.radiusSm,
-    outline: 'none',
-    ...focusVisible
-}) as unknown as React.FC<React.InputHTMLAttributes<HTMLInputElement>>;
-
 const GenerateHint = styledComponent('div', {
     fontSize: theme.fontSize.xs,
     color: theme.textFaint,
@@ -240,6 +290,7 @@ const GenerateStatus = styledComponent<{ tone: 'muted' | 'error' }>('div', {
 });
 
 // The combobox wrapper anchors the absolute listbox under the search input.
+// Both the conversation picker and the model picker use it.
 const GenerateCombo = styledComponent('div', {
     position: 'relative',
     display: 'flex',
@@ -315,9 +366,26 @@ const GenerateMessageRow = styledComponent('div', {
     gap: 6
 });
 
-const GenerateRoleToggle = styledComponent('button', {
+// The left rail stacks the role toggle over the per-message actions, so the
+// remove (×) and regenerate (↻) controls sit UNDER "User"/"Assistant" instead
+// of taking a column from the writing area.
+const GenerateMessageSide = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    width: 84,
     flex: '0 0 auto',
-    minWidth: 76,
+    minWidth: 0
+});
+
+const GenerateMessageActions = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'row',
+    gap: 4
+});
+
+const GenerateRoleToggle = styledComponent('button', {
+    width: '100%',
     padding: '4px 6px',
     boxSizing: 'border-box' as const,
     fontSize: theme.fontSize.xs,
@@ -332,14 +400,12 @@ const GenerateRoleToggle = styledComponent('button', {
 }) as unknown as React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>>;
 
 // The message field reuses AutoGrowTextarea so long prompts stay readable;
-// maxRows keeps one message from owning the whole dialog.
+// minRows/maxRows reserve three lines and cap one message at six.
 const GenerateMessageTextarea = styledComponent(AutoGrowTextarea, {
     display: 'block',
     flex: '1 1 auto',
     width: 'auto',
     minWidth: 0,
-    minHeight: 0,
-    maxHeight: 'calc(6 * 1.4em + 6px)',
     padding: '3px 6px',
     boxSizing: 'border-box' as const,
     overflowY: 'auto' as const,
@@ -355,7 +421,7 @@ const GenerateMessageTextarea = styledComponent(AutoGrowTextarea, {
     ...focusVisible
 }) as unknown as React.FC<AutoGrowTextareaProps>;
 
-const GenerateRemove = styledComponent('button', {
+const GenerateMessageAction = styledComponent('button', {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -369,7 +435,9 @@ const GenerateRemove = styledComponent('button', {
     backgroundColor: 'transparent',
     border: `1px solid ${theme.border}`,
     borderRadius: theme.radiusSm,
-    cursor: 'pointer'
+    cursor: 'pointer',
+    outline: 'none',
+    ...focusVisible
 }) as unknown as React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>>;
 
 // The add control sits below the message rows, aligned to their right edge.
@@ -377,36 +445,6 @@ const GenerateAddRow = styledComponent('div', {
     display: 'flex',
     flexDirection: 'row',
     justifyContent: 'flex-end'
-});
-
-const GenerateResponse = styledComponent('div', {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 6,
-    padding: 10,
-    backgroundColor: theme.surface1,
-    border: `1px solid ${theme.accent}40`,
-    borderRadius: theme.radiusMd
-}) as unknown as React.ForwardRefExoticComponent<
-    React.HTMLAttributes<HTMLDivElement> & React.RefAttributes<HTMLDivElement>
->;
-
-const GenerateResponseMeta = styledComponent('div', {
-    fontSize: theme.fontSize.xs,
-    fontFamily: theme.fontMono,
-    color: theme.textDim
-});
-
-// pre-wrap preserves the model's line breaks without rendering markdown; the
-// block is read-only output (Accept is the only write path).
-const GenerateResponseText = styledComponent('div', {
-    fontSize: theme.fontSize.sm,
-    lineHeight: 1.5,
-    color: theme.text,
-    whiteSpace: 'pre-wrap' as const,
-    overflowWrap: 'anywhere' as const,
-    maxHeight: 240,
-    overflowY: 'auto' as const
 });
 
 const GenerateActions = styledComponent('div', {
@@ -421,27 +459,16 @@ const GenerateActions = styledComponent('div', {
     borderTop: `1px solid ${theme.border}`
 });
 
-const GenerateResponseActions = styledComponent('div', {
-    display: 'flex',
-    flexDirection: 'row',
-    justifyContent: 'flex-end'
-});
-
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 /** Human message for any thrown value (fetch failures are plain Errors). */
-const errorText = (error: unknown): string =>
-    error instanceof Error ? error.message : String(error);
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** Two assistant blocks: the field value first, then one empty free-edit block. */
-const initialChatMessages = (value: string): ChatMessageInput[] => [
-    { role: 'assistant', content: value },
-    { role: 'assistant', content: '' }
-];
+/** One assistant block: the field value is the starting point of the chat. */
+const initialChatMessages = (value: string): ChatMessageInput[] => [{ role: 'assistant', content: value }];
 
 /** Capitalized display label for the two-state role toggle. */
-const roleLabel = (role: ChatMessageInput['role']): string =>
-    role === 'assistant' ? 'Assistant' : 'User';
+const roleLabel = (role: ChatMessageInput['role']): string => (role === 'assistant' ? 'Assistant' : 'User');
 
 /** The role a toggle click switches to. */
 const nextRole = (role: ChatMessageInput['role']): ChatMessageInput['role'] =>
@@ -460,21 +487,28 @@ const modelStatusText = (source: ModelSource, model: string): string => {
 };
 
 /** Placeholder states the next-best model while the override input is blank. */
-const modelPlaceholderText = (
-    conversationModel: string,
-    defaultModel: string,
-    firstModel: string
-): string => {
+const modelPlaceholderText = (conversationModel: string, defaultModel: string, firstModel: string): string => {
     if (conversationModel.length > 0) return `Conversation model: ${conversationModel}`;
     if (defaultModel.length > 0) return `Server default: ${defaultModel}`;
     if (firstModel.length > 0) return `Catalog model: ${firstModel}`;
     return 'Manual model id';
 };
 
+/** The dropdown's first entry: clear the override and follow the fallback. */
+const fallbackModelLabel = (conversationModel: string, defaultModel: string, firstModel: string): string => {
+    if (conversationModel.length > 0) return `Conversation model: ${conversationModel}`;
+    if (defaultModel.length > 0) return `Server default: ${defaultModel}`;
+    if (firstModel.length > 0) return `Catalog model: ${firstModel}`;
+    return '';
+};
+
+/** One selectable model row: `value: ''` means "no explicit override". */
+type ModelOption = { value: string; label: string };
+
 // ── Dialog ───────────────────────────────────────────────────────────────────
 
 export type GenerateTextDialogProps = {
-    /** The widget's current value, copied into the initial user message. */
+    /** The widget's current value, copied into the initial assistant block. */
     initialValue: string;
     /** Accept: the caller writes exactly this content into the widget. */
     onAccept: (content: string) => void;
@@ -482,21 +516,20 @@ export type GenerateTextDialogProps = {
     onClose: () => void;
 };
 
-export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
-    initialValue,
-    onAccept,
-    onClose
-}) => {
-    // Unique DOM id prefix for the combobox/listbox/datalist relationships.
-    // Colons are stripped because useId's raw form is awkward in CSS selectors.
+export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialValue, onAccept, onClose }) => {
+    // Unique DOM id prefix for the combobox/listbox relationships. Colons are
+    // stripped because useId's raw form is awkward in CSS selectors.
     const baseId = React.useId().replace(/:/g, '');
+
+    // The rare configuration (API root + model) starts collapsed. Errors that
+    // need attention auto-expand it (root/health), while a configured-root
+    // warning below the toggle is always visible.
+    const [advancedOpen, setAdvancedOpen] = React.useState(false);
 
     // Root: the input is seeded from the same resolution the applied root uses
     // (override → remembered → fixed preset), so the first open already
     // targets the expected chat-assistant server.
-    const [apiRootInput, setApiRootInput] = React.useState(() =>
-        displayChatAssistantRoot(resolveChatAssistantRoot())
-    );
+    const [apiRootInput, setApiRootInput] = React.useState(() => displayChatAssistantRoot(resolveChatAssistantRoot()));
     const [appliedRoot, setAppliedRoot] = React.useState(() => resolveChatAssistantRoot());
     const [rootError, setRootError] = React.useState('');
     const [rootMessage, setRootMessage] = React.useState('');
@@ -518,8 +551,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const [query, setQuery] = React.useState('');
     const [listOpen, setListOpen] = React.useState(false);
     const [activeIndex, setActiveIndex] = React.useState(0);
-    const [selectedConversation, setSelectedConversation] =
-        React.useState<ChatConversationSummary | null>(null);
+    const [selectedConversation, setSelectedConversation] = React.useState<ChatConversationSummary | null>(null);
 
     // Model catalog for the applied root. Loading/error never blocks
     // generation: an override or conversation model is already effective.
@@ -527,18 +559,22 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const [modelsLoading, setModelsLoading] = React.useState(false);
     const [modelsError, setModelsError] = React.useState('');
 
-    // The model input is the EXPLICIT dashboard override editor, seeded from
+    // The model picker is the EXPLICIT dashboard override editor, seeded from
     // the comfy-only storage key. It stays separate from the derived effective
-    // model: conversation/catalog defaults are display values only.
+    // model: conversation/catalog defaults are display values only. While the
+    // list is open the input shows fresh search text (`modelQuery`), exactly
+    // like the conversation combobox; a typed value is also an immediate
+    // override, and choosing the first entry clears it.
     const [modelInput, setModelInput] = React.useState(() => readStoredChatAssistantModel());
+    const [modelQuery, setModelQuery] = React.useState('');
+    const [modelListOpen, setModelListOpen] = React.useState(false);
+    const [modelActiveIndex, setModelActiveIndex] = React.useState(0);
 
-    // The client-owned outgoing array. Started with the field value in one user
-    // message; every later edit is local until Accept.
-    const [messages, setMessages] = React.useState<ChatMessageInput[]>(() =>
-        initialChatMessages(initialValue)
-    );
+    // The client-owned outgoing array. Started with the field value in one
+    // assistant block; every later edit is local until Accept.
+    const [messages, setMessages] = React.useState<ChatMessageInput[]>(() => initialChatMessages(initialValue));
     const [generating, setGenerating] = React.useState(false);
-    const [response, setResponse] = React.useState<ChatSampleResponse | null>(null);
+    const [regeneratingIndex, setRegeneratingIndex] = React.useState<number | null>(null);
     // Errors are provider failures (red); notices are neutral outcomes such as
     // a user cancellation, which is not an error the server produced.
     const [generationError, setGenerationError] = React.useState('');
@@ -549,7 +585,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     // the ref blocks a double click before React re-renders the disabled
     // Generate button. For generation the controller identity is ALSO the
     // attempt token: cancellation clears the ref before aborting, so an
-    // abort-ignoring fetch that resolves later can never install its answer.
+    // abort-ignoring fetch that resolves later can never append its answer.
     const conversationsRequestId = React.useRef(0);
     const modelsRequestId = React.useRef(0);
     const conversationsAbort = React.useRef<AbortController | null>(null);
@@ -573,16 +609,15 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     //   - remember the trigger before the panel grabs initial focus, and
     //     restore it on unmount (Close/Accept/backdrop/Escape all unmount);
     //   - the panel contains Tab/Shift+Tab;
-    //   - the root input is the deliberate initial target.
+    //   - the panel itself is the deliberate initial target: the previous root
+    //     input is now collapsed, so focusing it would be invisible.
     const panelRef = React.useRef<HTMLDivElement | null>(null);
-    const rootInputRef = React.useRef<HTMLInputElement | null>(null);
-    const responseRef = React.useRef<HTMLDivElement | null>(null);
     const previousFocusRef = React.useRef<HTMLElement | null>(null);
 
     // mountedRef starts true, but the effect must set it true on EVERY setup:
     // React StrictMode runs setup → cleanup → setup, so a cleanup-only effect
     // would leave the replayed mount permanently "unmounted" and every fetched
-    // result (conversations/models/response) would be discarded.
+    // result (conversations/models/generation) would be discarded.
     React.useEffect(() => {
         mountedRef.current = true;
         return () => {
@@ -600,18 +635,23 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     }, []);
 
     // Capture the trigger once (a StrictMode replay must not overwrite it with
-    // the dialog's own focused input on the second setup).
+    // the dialog's own focused panel on the second setup).
     React.useEffect(() => {
         if (previousFocusRef.current === null && typeof document !== 'undefined') {
-            previousFocusRef.current =
-                document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         }
-        rootInputRef.current?.focus();
+        panelRef.current?.focus();
         return () => {
             const previous = previousFocusRef.current;
             if (previous !== null && previous.isConnected) previous.focus();
         };
     }, []);
+
+    // A root/health problem is actionable configuration: never hide it behind a
+    // collapsed panel.
+    React.useEffect(() => {
+        if (rootError !== '' || healthError !== '') setAdvancedOpen(true);
+    }, [rootError, healthError]);
 
     // Tab/Shift+Tab containment: the modal never lets keyboard focus escape to
     // the dashboard behind it. The visible focus ring comes from :focus-visible.
@@ -814,28 +854,45 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         setActiveIndex(0);
     }, [query, conversations]);
 
+    React.useEffect(() => {
+        setModelActiveIndex(0);
+    }, [modelQuery, modelCatalog]);
+
     // Keep the keyboard-active option inside the bounded listbox. jsdom has no
     // scrollIntoView, so guard the call (tests can also spy on it).
     React.useEffect(() => {
         if (!listOpen || activeIndex < 0) return;
         const element =
-            typeof document === 'undefined'
-                ? null
-                : document.getElementById(`${baseId}-conversation-${activeIndex}`);
+            typeof document === 'undefined' ? null : document.getElementById(`${baseId}-conversation-${activeIndex}`);
         if (element !== null && typeof element.scrollIntoView === 'function') {
             element.scrollIntoView({ block: 'nearest' });
         }
     }, [activeIndex, baseId, listOpen]);
 
-    // The generated preview is a polite live region; also bring it into view so
-    // a long message array cannot leave the reply below the fold.
     React.useEffect(() => {
-        if (response === null) return;
-        const element = responseRef.current;
+        if (!modelListOpen || modelActiveIndex < 0) return;
+        const element =
+            typeof document === 'undefined' ? null : document.getElementById(`${baseId}-model-${modelActiveIndex}`);
         if (element !== null && typeof element.scrollIntoView === 'function') {
             element.scrollIntoView({ block: 'nearest' });
         }
-    }, [response]);
+    }, [baseId, modelActiveIndex, modelListOpen]);
+
+    // Keep the newest appended reply visible: a long queue must not hide the
+    // assistant block that generation just added. Only a LENGTH increase
+    // scrolls (typing/editing and regeneration must not move the viewport).
+    const observedMessageCount = React.useRef(messages.length);
+    React.useEffect(() => {
+        const grew = messages.length > observedMessageCount.current;
+        observedMessageCount.current = messages.length;
+        if (!grew) return;
+        const element = panelRef.current?.querySelector<HTMLElement>(
+            `[data-testid="generate-text-message-${messages.length - 1}"]`
+        );
+        if (element !== null && element !== undefined && typeof element.scrollIntoView === 'function') {
+            element.scrollIntoView({ block: 'nearest' });
+        }
+    }, [messages.length]);
 
     // Close the suggestion list when focus leaves the combobox. Mouse option
     // selection prevents the input blur (onMouseDown), so this cannot race a
@@ -848,19 +905,24 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     };
 
     // Cancel an in-flight generation without surfacing an error. Used when the
-    // root, the selected conversation or the effective model changes: a reply
-    // produced for the old target must never appear acceptable for the new one.
+    // root, the selected conversation, the effective model or the outgoing
+    // queue changes: a reply produced for the old target/input must never be
+    // appended for the new one.
     const cancelGeneration = React.useCallback(() => {
         const controller = generateAbort.current;
         if (controller === null) return;
         generateAbort.current = null;
         controller.abort();
         generatingRef.current = false;
-        if (mountedRef.current) setGenerating(false);
+        if (mountedRef.current) {
+            setGenerating(false);
+            setRegeneratingIndex(null);
+        }
     }, []);
 
-    // Apply the edited root: validate, persist, clear selections, and either
-    // trigger the applied-root effect or reload the same root explicitly.
+    // Apply the edited root. There is no Apply button: blur and Enter both
+    // commit, and only a real root change reloads anything (a blur without an
+    // edit must not re-list the roster).
     const applyApiRoot = () => {
         const normalized = normalizeChatAssistantRoot(apiRootInput);
         if (normalized === null) {
@@ -895,6 +957,15 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             return;
         }
 
+        // Unchanged root: normalize the display (trailing slash, etc.) and keep
+        // the verified roster/catalog/preview state untouched.
+        if (normalized === appliedRoot) {
+            setApiRootInput(displayChatAssistantRoot(normalized));
+            setRootError('');
+            setRootMessage('');
+            return;
+        }
+
         // Never claim a save the browser refused. `appliedRoot`/`load*` are
         // React state inside THIS dialog instance — reopening resolves the
         // root afresh (override → remembered → preset), so a refused write does
@@ -908,8 +979,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 ? 'Chat-assistant API root saved.'
                 : 'Chat-assistant API root applied for this dialog, but could not be saved.'
         );
-
-        const rootChanged = normalized !== appliedRoot;
 
         // A root change invalidates everything fetched from the old one,
         // including an in-flight generation, health probe and any stale
@@ -931,25 +1000,19 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         setSelectedConversation(null);
         setQuery('');
         setListOpen(false);
-        setResponse(null);
         setGenerationError('');
         setGenerationNotice('');
 
-        if (rootChanged) {
-            // Promptly hide the old root's roster/catalog; a stale option must
-            // never be selectable against the new root even for one render.
-            setConversations([]);
-            setConversationsError('');
-            setConversationsMessage('');
-            setConversationsLoading(false);
-            setModelCatalog(null);
-            setModelsError('');
-            setModelsLoading(false);
-            setAppliedRoot(normalized);
-            return;
-        }
-
-        void runRootLoad(normalized);
+        // Promptly hide the old root's roster/catalog; a stale option must
+        // never be selectable against the new root even for one render.
+        setConversations([]);
+        setConversationsError('');
+        setConversationsMessage('');
+        setConversationsLoading(false);
+        setModelCatalog(null);
+        setModelsError('');
+        setModelsLoading(false);
+        setAppliedRoot(normalized);
     };
 
     // Select one conversation. A reply generated for the previously selected
@@ -962,7 +1025,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             setSelectedConversation(conversation);
             setQuery('');
             setListOpen(false);
-            setResponse(null);
             setGenerationError('');
             setGenerationNotice('');
         },
@@ -984,16 +1046,13 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const optionId = (index: number) => `${baseId}-conversation-${index}`;
     const listboxId = `${baseId}-conversation-list`;
     const activeOption =
-        listOpen && filteredConversations.length > 0
-            ? Math.min(activeIndex, filteredConversations.length - 1)
-            : -1;
+        listOpen && filteredConversations.length > 0 ? Math.min(activeIndex, filteredConversations.length - 1) : -1;
 
     // The closed select shows the chosen conversation by title in its own box.
     // Opening it swaps in the editable search text (blank until the reader
     // types), so the pick updates this box instead of a separate summary
     // outside it.
-    const selectedConversationLabel =
-        selectedConversation === null ? '' : chatConversationLabel(selectedConversation);
+    const selectedConversationLabel = selectedConversation === null ? '' : chatConversationLabel(selectedConversation);
     const sessionSearchValue = listOpen ? query : selectedConversationLabel;
 
     const openConversationList = () => {
@@ -1008,13 +1067,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const handleComboboxKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
         // Typing while the closed box shows the selection starts a new search
         // from an empty field instead of appending to the selected label.
-        if (
-            !listOpen &&
-            event.key.length === 1 &&
-            !event.ctrlKey &&
-            !event.metaKey &&
-            !event.altKey
-        ) {
+        if (!listOpen && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
             setQuery('');
             setListOpen(true);
         }
@@ -1022,18 +1075,14 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             event.preventDefault();
             setListOpen(true);
             if (filteredConversations.length === 0) return;
-            setActiveIndex((current) =>
-                listOpen ? Math.min(filteredConversations.length - 1, current + 1) : 0
-            );
+            setActiveIndex((current) => (listOpen ? Math.min(filteredConversations.length - 1, current + 1) : 0));
             return;
         }
         if (event.key === 'ArrowUp') {
             event.preventDefault();
             setListOpen(true);
             if (filteredConversations.length === 0) return;
-            setActiveIndex((current) =>
-                listOpen ? Math.max(0, current - 1) : filteredConversations.length - 1
-            );
+            setActiveIndex((current) => (listOpen ? Math.max(0, current - 1) : filteredConversations.length - 1));
             return;
         }
         if (event.key === 'Enter') {
@@ -1052,53 +1101,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         }
     };
 
-    // Message-array editing. Removing every message is legal (the server
-    // accepts an empty array); the UI never blocks it.
-    //
-    // Any edit invalidates the preview those inputs produced: Accept must never
-    // write an answer generated from a different array. A request still in
-    // flight for the old array is cancelled silently, so its late answer can
-    // never become acceptable either. Unrelated UI-only state (search text, the
-    // unapplied root draft, list open/close) deliberately keeps the preview.
-    const invalidateResponseForMessageEdit = React.useCallback(() => {
-        cancelGeneration();
-        setResponse(null);
-    }, [cancelGeneration]);
-
-    const updateMessage = (index: number, patch: Partial<ChatMessageInput>) => {
-        invalidateResponseForMessageEdit();
-        setMessages((current) =>
-            current.map((message, messageIndex) =>
-                messageIndex === index ? { ...message, ...patch } : message
-            )
-        );
-    };
-
-    const addMessage = () => {
-        invalidateResponseForMessageEdit();
-        setMessages((current) => [...current, { role: 'assistant', content: '' }]);
-    };
-
-    const removeMessage = (index: number) => {
-        invalidateResponseForMessageEdit();
-        setMessages((current) => current.filter((_, messageIndex) => messageIndex !== index));
-    };
-
-    // Commit the explicit override to the comfy-only storage key. A blank value
-    // removes the key; conversation-derived values are never persisted here.
-    const commitModelOverride = () => {
-        const persisted = persistChatAssistantModel(modelInput);
-        if (persisted !== modelInput) setModelInput(persisted);
-    };
-
-    // Reset the explicit override so the selected conversation's last-used
-    // model (or catalog/server default) becomes effective again. The
-    // effective-model observer cancels/clears any preview generated with the
-    // old model.
-    const useConversationModel = () => {
-        clearStoredChatAssistantModel();
-        setModelInput('');
-    };
+    // ── Effective model / model picker ──────────────────────────────────────
 
     // Effective-model precedence. All derived tiers are display-only: they are
     // recomputed every render and never written back as a global override.
@@ -1106,8 +1109,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const conversationModel = selectedConversation?.model?.trim() ?? '';
     const catalogDefaultModel = modelCatalog?.defaultModel?.trim() ?? '';
     const catalogFirstModel = modelCatalog?.models[0]?.trim() ?? '';
-    const effectiveModel =
-        explicitModel || conversationModel || catalogDefaultModel || catalogFirstModel;
+    const effectiveModel = explicitModel || conversationModel || catalogDefaultModel || catalogFirstModel;
     const modelSource: ModelSource =
         explicitModel.length > 0
             ? 'override'
@@ -1118,47 +1120,167 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 : catalogFirstModel.length > 0
                   ? 'catalog'
                   : 'none';
-    const modelPlaceholder = modelPlaceholderText(
-        conversationModel,
-        catalogDefaultModel,
-        catalogFirstModel
-    );
+    const modelPlaceholder = modelPlaceholderText(conversationModel, catalogDefaultModel, catalogFirstModel);
+    const fallbackLabel = fallbackModelLabel(conversationModel, catalogDefaultModel, catalogFirstModel);
 
-    // EFFECTIVE MODEL IS A GENERATION INPUT: it is what `generate` sends as the
-    // one-shot `model` override, and it can change WITHOUT a model-input edit —
-    // the catalog resolves its default/first id asynchronously after an error
-    // or while loading. A preview produced while the effective model was X must
-    // never stay acceptable once it becomes Y, and an attempt for X must not
-    // land late as Y's answer.
-    //
-    // Observe the derived value instead of invalidating from each event handler
-    // so every path (typed override, conversation switch, catalog resolution,
-    // retry) is covered by construction. The ref records the value seen by the
-    // previous committed render:
-    //   - null on the first commit means "baseline only" (nothing has been
-    //     generated yet), which also keeps StrictMode's setup replay inert;
-    //   - an unchanged value on unrelated renders (search text, list open,
-    //     unapplied root draft, message typing handled elsewhere) is a no-op,
-    //     so those still keep the preview;
-    //   - a real change cancels the in-flight attempt and clears the response.
-    // useLayoutEffect (not useEffect) runs before paint, so the stale Accept
-    // button is never presented for a frame after the model changed.
+    // The first row clears the override and follows the conversation/server
+    // default immediately; the rest are the catalog's ids. The effective model
+    // is surfaced in the conversation section title, so the collapsed picker
+    // still tells the user what will be sent.
+    const modelOptions = React.useMemo<ModelOption[]>(() => {
+        const options: ModelOption[] = [];
+        const fallback = conversationModel || catalogDefaultModel || catalogFirstModel;
+        if (fallback.length > 0) options.push({ value: '', label: fallbackLabel });
+        for (const model of modelCatalog?.models ?? []) {
+            options.push({ value: model, label: model });
+        }
+        return options;
+    }, [catalogDefaultModel, catalogFirstModel, conversationModel, fallbackLabel, modelCatalog]);
+
+    const filteredModelOptions = React.useMemo(() => {
+        const needle = modelQuery.trim().toLowerCase();
+        if (needle.length === 0) return modelOptions;
+        return modelOptions.filter(
+            (option) => option.label.toLowerCase().includes(needle) || option.value.toLowerCase().includes(needle)
+        );
+    }, [modelOptions, modelQuery]);
+
+    const modelOptionId = (index: number) => `${baseId}-model-${index}`;
+    const modelListboxId = `${baseId}-model-list`;
+    const activeModelOption =
+        modelListOpen && filteredModelOptions.length > 0
+            ? Math.min(modelActiveIndex, filteredModelOptions.length - 1)
+            : -1;
+    const modelInputValue = modelListOpen ? modelQuery : modelInput;
+
+    // The no-override entry's label is stateful (conversation → default →
+    // first catalog id); the closed input only shows the explicit override, so
+    // a blank box plus its placeholder names the derived fallback.
+    const openModelList = () => {
+        if (modelListOpen) return;
+        setModelQuery('');
+        setModelListOpen(true);
+    };
+
+    // Persist the explicit override (blank removes the key). Called on blur,
+    // Enter and every option pick; typing alone already takes effect through
+    // `modelInput`.
+    const commitModelOverride = () => {
+        const persisted = persistChatAssistantModel(modelInput);
+        setModelQuery('');
+        setModelListOpen(false);
+        if (persisted !== modelInput) setModelInput(persisted);
+    };
+
+    const chooseModel = (value: string) => {
+        const persisted = persistChatAssistantModel(value);
+        setModelInput(persisted);
+        setModelQuery('');
+        setModelListOpen(false);
+    };
+
+    const handleModelBlur = (event: React.FocusEvent<HTMLDivElement>) => {
+        const next = event.relatedTarget;
+        if (next instanceof Node && event.currentTarget.contains(next)) return;
+        setModelListOpen(false);
+        setModelQuery('');
+        commitModelOverride();
+    };
+
+    const handleModelKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+        // Typing while the closed box shows the override starts a fresh search
+        // (the first keypress is applied through onChange right after this).
+        if (!modelListOpen && event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            setModelQuery('');
+            setModelListOpen(true);
+        }
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            setModelListOpen(true);
+            if (filteredModelOptions.length === 0) return;
+            setModelActiveIndex((current) =>
+                modelListOpen ? Math.min(filteredModelOptions.length - 1, current + 1) : 0
+            );
+            return;
+        }
+        if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            setModelListOpen(true);
+            if (filteredModelOptions.length === 0) return;
+            setModelActiveIndex((current) =>
+                modelListOpen ? Math.max(0, current - 1) : filteredModelOptions.length - 1
+            );
+            return;
+        }
+        if (event.key === 'Enter') {
+            if (modelListOpen && filteredModelOptions.length > 0) {
+                event.preventDefault();
+                const option = filteredModelOptions[Math.max(0, activeModelOption)];
+                if (option) chooseModel(option.value);
+                return;
+            }
+            commitModelOverride();
+            return;
+        }
+        if (event.key === 'Escape' && modelListOpen) {
+            event.preventDefault();
+            event.stopPropagation();
+            setModelListOpen(false);
+            setModelQuery('');
+        }
+    };
+
+    // EFFECTIVE MODEL IS A GENERATION INPUT: it is what Generate/Regenerate
+    // sends as the one-shot `model` override, and it can change WITHOUT a
+    // model-input edit — the catalog resolves its default/first id
+    // asynchronously after an error or while loading. An attempt for model X
+    // must not land late as model Y's answer. Observe the derived value instead
+    // of invalidating from each event handler so every path (typed override,
+    // conversation switch, catalog resolution, retry) is covered by
+    // construction. The ref records the value seen by the previous committed
+    // render; null on the first commit means "baseline only".
     const observedEffectiveModel = React.useRef<string | null>(null);
     React.useLayoutEffect(() => {
         const previous = observedEffectiveModel.current;
         observedEffectiveModel.current = effectiveModel;
         if (previous === null || previous === effectiveModel) return;
         cancelGeneration();
-        setResponse(null);
     }, [effectiveModel, cancelGeneration]);
 
-    // Generation. Disabled while a submission is in flight; the ref closes the
-    // double-click window before React has painted the disabled button.
-    const generate = async () => {
+    // Message-array editing. Removing every message is legal (the server
+    // accepts an empty array); the UI never blocks it. Any edit invalidates an
+    // in-flight attempt: the reply must belong to the queue that produced it.
+    const updateMessage = (index: number, patch: Partial<ChatMessageInput>) => {
+        cancelGeneration();
+        setMessages((current) =>
+            current.map((message, messageIndex) => (messageIndex === index ? { ...message, ...patch } : message))
+        );
+    };
+
+    const addMessage = () => {
+        cancelGeneration();
+        setMessages((current) => [...current, { role: 'assistant', content: '' }]);
+    };
+
+    const removeMessage = (index: number) => {
+        cancelGeneration();
+        setMessages((current) => current.filter((_, messageIndex) => messageIndex !== index));
+    };
+
+    // One request path for both chat actions:
+    //   - append: send the WHOLE queue, then push the reply as a new block;
+    //   - regenerate: send only the blocks BEFORE the target and replace that
+    //     block in place (the chat package's `transcript.slice(0, index)` rule),
+    //     leaving later blocks untouched.
+    const requestGeneration = async (kind: 'append' | 'regenerate', index = -1) => {
         if (generatingRef.current) return;
         if (selectedConversation === null) {
             setGenerationError('Choose a chat conversation first.');
             return;
+        }
+        if (kind === 'regenerate') {
+            const target = messages[index];
+            if (target === undefined || target.role !== 'assistant') return;
         }
 
         // A nonblank override is committed here as well; a blank one must not
@@ -1170,23 +1292,33 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
         generateAbort.current = controller;
         generatingRef.current = true;
         setGenerating(true);
-        setResponse(null);
+        setRegeneratingIndex(kind === 'regenerate' ? index : null);
         setGenerationError('');
         setGenerationNotice('');
 
+        const payload = kind === 'append' ? messages : messages.slice(0, index);
+
         try {
-            const generated = await sampleChatResponse(
+            const generated: ChatSampleResponse = await sampleChatResponse(
                 appliedRoot,
                 selectedConversation.id,
-                messages,
+                payload,
                 effectiveModel,
                 { signal: controller.signal }
             );
             // The controller identity IS the attempt token: cancellation clears
             // the ref before aborting, so a late answer from an abort-ignoring
-            // fetch is discarded instead of becoming acceptable.
+            // fetch is discarded instead of becoming part of the transcript.
             if (!mountedRef.current || generateAbort.current !== controller) return;
-            setResponse(generated);
+            if (kind === 'append') {
+                setMessages((current) => [...current, { role: 'assistant', content: generated.content }]);
+            } else {
+                setMessages((current) =>
+                    current.map((message, messageIndex) =>
+                        messageIndex === index ? { ...message, content: generated.content } : message
+                    )
+                );
+            }
         } catch (error) {
             if (!mountedRef.current || generateAbort.current !== controller) return;
             if (controller.signal.aborted) {
@@ -1204,16 +1336,32 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             if (generateAbort.current === controller) {
                 generateAbort.current = null;
                 generatingRef.current = false;
-                if (mountedRef.current) setGenerating(false);
+                if (mountedRef.current) {
+                    setGenerating(false);
+                    setRegeneratingIndex(null);
+                }
             }
         }
     };
 
-    // Accept is the ONLY write path: exactly the response content, nothing
-    // else. The caller owns closing the dialog after writing the field.
+    const generate = () => requestGeneration('append');
+    const regenerate = (index: number) => requestGeneration('regenerate', index);
+
+    // Accept is the ONLY write path: exactly the latest nonblank assistant
+    // block, nothing else. The caller owns closing the dialog after writing.
+    const acceptedContent = React.useMemo(() => {
+        for (let index = messages.length - 1; index >= 0; index -= 1) {
+            const message = messages[index];
+            if (message.role === 'assistant' && message.content.trim().length > 0) {
+                return message.content;
+            }
+        }
+        return '';
+    }, [messages]);
+
     const accept = () => {
-        if (response === null) return;
-        onAccept(response.content);
+        if (acceptedContent.length === 0) return;
+        onAccept(acceptedContent);
     };
 
     // A selected conversation is the whole generation prerequisite: the server
@@ -1221,8 +1369,13 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     const canGenerate = selectedConversation !== null;
 
     // A configured root that cannot work is named immediately (legacy harness),
-    // not only after a failed fetch.
+    // not only after a failed fetch. It stays visible while the rest of the
+    // server configuration is collapsed.
     const rootWarning = chatAssistantRootProblem(appliedRoot);
+
+    // The section heading surfaces the effective model even when the picker is
+    // collapsed: `Conversations (#model)`.
+    const conversationHeading = `Conversations (#${effectiveModel.length > 0 ? effectiveModel : 'server default'})`;
 
     return (
         <GenerateOverlay
@@ -1230,14 +1383,16 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             data-testid="generate-text-dialog"
             onClick={onClose}
             onKeyDown={(event) => {
-                // Escape is scoped: while the suggestion list is open it only
-                // closes the list (the search input also stops the event), and
-                // a closed list lets the same key dismiss the dialog.
+                // Escape is scoped: while either suggestion list is open it only
+                // closes that list (the inputs also stop the event), and closed
+                // lists let the same key dismiss the dialog.
                 if (event.key === 'Escape') {
                     event.stopPropagation();
-                    if (listOpen) {
+                    if (listOpen || modelListOpen) {
                         setListOpen(false);
                         setQuery('');
+                        setModelListOpen(false);
+                        setModelQuery('');
                         return;
                     }
                     onClose();
@@ -1249,8 +1404,10 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby={`${baseId}-title`}
+                tabIndex={-1}
                 onClick={(event) => event.stopPropagation()}
                 onKeyDown={handlePanelKeyDown}
+                data-testid="generate-text-panel"
             >
                 <GenerateHeader>
                     <GenerateTitle id={`${baseId}-title`}>Generate text</GenerateTitle>
@@ -1265,83 +1422,201 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 </GenerateHeader>
 
                 <GenerateScroll className="sg-scroll">
-                    {/* ── Chat-assistant API root ───────────────────── */}
+                    {/* ── Collapsed server configuration ─────────────── */}
                     <GenerateSection>
-                        <GenerateSectionTitle>Chat-assistant API root</GenerateSectionTitle>
-                        <GenerateRow>
-                            <GenerateRootInput
-                                ref={rootInputRef}
-                                type="text"
-                                value={apiRootInput}
-                                aria-label="Chat-assistant API root"
-                                placeholder="http://127.0.0.1:5182/v1/chat-assistant"
-                                onChange={(event) => setApiRootInput(event.target.value)}
-                                onKeyDown={(event) => {
-                                    if (event.key === 'Enter') applyApiRoot();
-                                }}
-                                data-testid="generate-text-api-root"
-                            />
-                            <Btn
+                        <GenerateAdvanced data-testid="generate-text-advanced">
+                            <GenerateAdvancedToggle
                                 type="button"
-                                onClick={applyApiRoot}
-                                aria-label="Save chat-assistant API root"
-                                data-testid="generate-text-apply-root"
+                                aria-expanded={advancedOpen}
+                                aria-controls={`${baseId}-advanced`}
+                                onClick={() => setAdvancedOpen((open) => !open)}
+                                data-testid="generate-text-advanced-toggle"
                             >
-                                Apply
-                            </Btn>
-                        </GenerateRow>
-                        {healthLoading && (
-                            <GenerateStatus
-                                tone="muted"
-                                role="status"
-                                data-testid="generate-text-health-loading"
-                            >
-                                Verifying chat-assistant server…
-                            </GenerateStatus>
-                        )}
-                        {healthError && (
-                            <GenerateRow>
-                                <GenerateStatus
-                                    tone="error"
-                                    role="alert"
-                                    data-testid="generate-text-health-error"
+                                <span>Server &amp; model</span>
+                                <GenerateAdvancedChevron open={advancedOpen} aria-hidden="true">
+                                    ›
+                                </GenerateAdvancedChevron>
+                            </GenerateAdvancedToggle>
+                            {advancedOpen && (
+                                <GenerateAdvancedBody
+                                    id={`${baseId}-advanced`}
+                                    data-testid="generate-text-advanced-body"
                                 >
-                                    {healthError}
-                                </GenerateStatus>
-                                <Btn
-                                    type="button"
-                                    onClick={() => void runRootLoad(appliedRoot)}
-                                    aria-label="Retry chat-assistant health check"
-                                    data-testid="generate-text-health-retry"
-                                >
-                                    Retry
-                                </Btn>
-                            </GenerateRow>
-                        )}
-                        {rootError && (
-                            <GenerateStatus
-                                tone="error"
-                                role="alert"
-                                data-testid="generate-text-root-error"
-                            >
-                                {rootError}
-                            </GenerateStatus>
-                        )}
-                        {rootMessage && !rootError && (
-                            <GenerateStatus
-                                tone="muted"
-                                role="status"
-                                data-testid="generate-text-root-status"
-                            >
-                                {rootMessage}
-                            </GenerateStatus>
-                        )}
+                                    {/* Chat-assistant API root */}
+                                    <GenerateSection>
+                                        <GenerateSectionTitle>Chat-assistant API root</GenerateSectionTitle>
+                                        <GenerateRow>
+                                            <GenerateRootInput
+                                                type="text"
+                                                value={apiRootInput}
+                                                aria-label="Chat-assistant API root"
+                                                placeholder="http://127.0.0.1:5182/v1/chat-assistant"
+                                                onChange={(event) => setApiRootInput(event.target.value)}
+                                                onBlur={applyApiRoot}
+                                                onKeyDown={(event) => {
+                                                    if (event.key === 'Enter') applyApiRoot();
+                                                }}
+                                                data-testid="generate-text-api-root"
+                                            />
+                                        </GenerateRow>
+                                        {healthLoading && (
+                                            <GenerateStatus
+                                                tone="muted"
+                                                role="status"
+                                                data-testid="generate-text-health-loading"
+                                            >
+                                                Verifying chat-assistant server…
+                                            </GenerateStatus>
+                                        )}
+                                        {healthError && (
+                                            <GenerateRow>
+                                                <GenerateStatus
+                                                    tone="error"
+                                                    role="alert"
+                                                    data-testid="generate-text-health-error"
+                                                >
+                                                    {healthError}
+                                                </GenerateStatus>
+                                                <Btn
+                                                    type="button"
+                                                    onClick={() => void runRootLoad(appliedRoot)}
+                                                    aria-label="Retry chat-assistant health check"
+                                                    data-testid="generate-text-health-retry"
+                                                >
+                                                    Retry
+                                                </Btn>
+                                            </GenerateRow>
+                                        )}
+                                        {rootError && (
+                                            <GenerateStatus
+                                                tone="error"
+                                                role="alert"
+                                                data-testid="generate-text-root-error"
+                                            >
+                                                {rootError}
+                                            </GenerateStatus>
+                                        )}
+                                        {rootMessage && !rootError && (
+                                            <GenerateStatus
+                                                tone="muted"
+                                                role="status"
+                                                data-testid="generate-text-root-status"
+                                            >
+                                                {rootMessage}
+                                            </GenerateStatus>
+                                        )}
+                                    </GenerateSection>
+
+                                    {/* Effective model / explicit override. It
+                                        precedes Conversation and takes effect
+                                        the moment a value is typed or picked. */}
+                                    <GenerateSection>
+                                        <GenerateSectionTitle>Model</GenerateSectionTitle>
+                                        <GenerateCombo onBlur={handleModelBlur}>
+                                            <GenerateComboInput
+                                                type="text"
+                                                role="combobox"
+                                                aria-label="Model"
+                                                aria-autocomplete="list"
+                                                aria-expanded={modelListOpen}
+                                                aria-controls={modelListboxId}
+                                                aria-activedescendant={
+                                                    activeModelOption >= 0
+                                                        ? modelOptionId(activeModelOption)
+                                                        : undefined
+                                                }
+                                                placeholder={modelPlaceholder}
+                                                value={modelInputValue}
+                                                onChange={(event) => {
+                                                    // Typing is an immediate override; the
+                                                    // effective-model observer cancels an
+                                                    // in-flight attempt for the old model.
+                                                    setModelQuery(event.target.value);
+                                                    setModelInput(event.target.value);
+                                                    setModelListOpen(true);
+                                                }}
+                                                onFocus={openModelList}
+                                                onClick={openModelList}
+                                                onKeyDown={handleModelKeyDown}
+                                                data-testid="generate-text-model-input"
+                                            />
+                                            {modelListOpen && filteredModelOptions.length > 0 && (
+                                                <GenerateComboList
+                                                    id={modelListboxId}
+                                                    role="listbox"
+                                                    aria-label="Chat models"
+                                                    data-testid="generate-text-model-list"
+                                                >
+                                                    {filteredModelOptions.map((option, index) => (
+                                                        <GenerateComboOption
+                                                            key={option.value === '' ? '__fallback' : option.value}
+                                                            id={modelOptionId(index)}
+                                                            role="option"
+                                                            aria-selected={index === activeModelOption}
+                                                            active={index === activeModelOption}
+                                                            onMouseDown={(event) => {
+                                                                // Keep focus in the input so the
+                                                                // click never races a blur that
+                                                                // closes the list first.
+                                                                event.preventDefault();
+                                                            }}
+                                                            onMouseEnter={() => setModelActiveIndex(index)}
+                                                            onClick={() => chooseModel(option.value)}
+                                                            data-testid={`generate-text-model-option-${index}`}
+                                                        >
+                                                            <GenerateOptionTitle>{option.label}</GenerateOptionTitle>
+                                                        </GenerateComboOption>
+                                                    ))}
+                                                </GenerateComboList>
+                                            )}
+                                            {modelListOpen &&
+                                                !modelsLoading &&
+                                                modelOptions.length > 0 &&
+                                                filteredModelOptions.length === 0 && (
+                                                    <GenerateHint>No matching models.</GenerateHint>
+                                                )}
+                                        </GenerateCombo>
+                                        {modelsLoading && (
+                                            <GenerateStatus
+                                                tone="muted"
+                                                role="status"
+                                                data-testid="generate-text-models-loading"
+                                            >
+                                                Loading models…
+                                            </GenerateStatus>
+                                        )}
+                                        {modelsError && (
+                                            <GenerateRow>
+                                                <GenerateStatus
+                                                    tone="error"
+                                                    role="alert"
+                                                    data-testid="generate-text-models-error"
+                                                >
+                                                    {modelsError}
+                                                </GenerateStatus>
+                                                <Btn
+                                                    type="button"
+                                                    onClick={retryModels}
+                                                    aria-label="Retry loading models"
+                                                    data-testid="generate-text-models-retry"
+                                                >
+                                                    Retry
+                                                </Btn>
+                                            </GenerateRow>
+                                        )}
+                                        <GenerateStatus
+                                            tone="muted"
+                                            role="status"
+                                            data-testid="generate-text-model-status"
+                                        >
+                                            {modelStatusText(modelSource, effectiveModel)}
+                                        </GenerateStatus>
+                                    </GenerateSection>
+                                </GenerateAdvancedBody>
+                            )}
+                        </GenerateAdvanced>
                         {rootWarning && (
-                            <GenerateStatus
-                                tone="error"
-                                role="alert"
-                                data-testid="generate-text-root-warning"
-                            >
+                            <GenerateStatus tone="error" role="alert" data-testid="generate-text-root-warning">
                                 {rootWarning}
                             </GenerateStatus>
                         )}
@@ -1349,7 +1624,9 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
 
                     {/* ── Conversation search ──────────────────────── */}
                     <GenerateSection>
-                        <GenerateSectionTitle>Conversation</GenerateSectionTitle>
+                        <GenerateSectionTitle data-testid="generate-text-conversations-title">
+                            {conversationHeading}
+                        </GenerateSectionTitle>
                         <GenerateCombo onBlur={handleComboBlur}>
                             <GenerateComboInput
                                 type="text"
@@ -1358,9 +1635,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                 aria-autocomplete="list"
                                 aria-expanded={listOpen}
                                 aria-controls={listboxId}
-                                aria-activedescendant={
-                                    activeOption >= 0 ? optionId(activeOption) : undefined
-                                }
+                                aria-activedescendant={activeOption >= 0 ? optionId(activeOption) : undefined}
                                 placeholder="Search chat conversations by title or id"
                                 value={sessionSearchValue}
                                 onChange={(event) => {
@@ -1412,21 +1687,13 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                         </GenerateCombo>
 
                         {conversationsLoading && (
-                            <GenerateStatus
-                                tone="muted"
-                                role="status"
-                                data-testid="generate-text-sessions-loading"
-                            >
+                            <GenerateStatus tone="muted" role="status" data-testid="generate-text-sessions-loading">
                                 Loading conversations…
                             </GenerateStatus>
                         )}
                         {conversationsError && (
                             <GenerateRow>
-                                <GenerateStatus
-                                    tone="error"
-                                    role="alert"
-                                    data-testid="generate-text-sessions-error"
-                                >
+                                <GenerateStatus tone="error" role="alert" data-testid="generate-text-sessions-error">
                                     {conversationsError}
                                 </GenerateStatus>
                                 <Btn
@@ -1440,129 +1707,62 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                             </GenerateRow>
                         )}
                         {conversationsMessage && !conversationsError && !conversationsLoading && (
-                            <GenerateStatus
-                                tone="muted"
-                                role="status"
-                                data-testid="generate-text-sessions-status"
-                            >
+                            <GenerateStatus tone="muted" role="status" data-testid="generate-text-sessions-status">
                                 {conversationsMessage}
                             </GenerateStatus>
                         )}
                     </GenerateSection>
 
-                    {/* ── Effective model / explicit override ──────── */}
-                    <GenerateSection>
-                        <GenerateSectionTitle>Model</GenerateSectionTitle>
-                        <GenerateRow>
-                            <GenerateModelInput
-                                type="text"
-                                list={`${baseId}-model-list`}
-                                value={modelInput}
-                                aria-label="Model"
-                                placeholder={modelPlaceholder}
-                                onChange={(event) => {
-                                    // The effective-model observer below owns
-                                    // preview invalidation; a raw keystroke only
-                                    // updates the override editor.
-                                    setModelInput(event.target.value);
-                                }}
-                                onBlur={commitModelOverride}
-                                onKeyDown={(event) => {
-                                    if (event.key === 'Enter') commitModelOverride();
-                                }}
-                                data-testid="generate-text-model-input"
-                            />
-                            <Btn
-                                type="button"
-                                onClick={useConversationModel}
-                                disabled={explicitModel.length === 0}
-                                title={
-                                    explicitModel.length > 0
-                                        ? 'Remove the dashboard override and follow the selected conversation model'
-                                        : 'No dashboard model override is set'
-                                }
-                                data-testid="generate-text-model-reset"
-                            >
-                                Use conversation model
-                            </Btn>
-                        </GenerateRow>
-                        <datalist id={`${baseId}-model-list`}>
-                            {(modelCatalog?.models ?? []).map((model) => (
-                                <option key={model} value={model} />
-                            ))}
-                        </datalist>
-                        {modelsLoading && (
-                            <GenerateStatus
-                                tone="muted"
-                                role="status"
-                                data-testid="generate-text-models-loading"
-                            >
-                                Loading models…
-                            </GenerateStatus>
-                        )}
-                        {modelsError && (
-                            <GenerateRow>
-                                <GenerateStatus
-                                    tone="error"
-                                    role="alert"
-                                    data-testid="generate-text-models-error"
-                                >
-                                    {modelsError}
-                                </GenerateStatus>
-                                <Btn
-                                    type="button"
-                                    onClick={retryModels}
-                                    aria-label="Retry loading models"
-                                    data-testid="generate-text-models-retry"
-                                >
-                                    Retry
-                                </Btn>
-                            </GenerateRow>
-                        )}
-                        <GenerateStatus
-                            tone="muted"
-                            role="status"
-                            data-testid="generate-text-model-status"
-                        >
-                            {modelStatusText(modelSource, effectiveModel)}
-                        </GenerateStatus>
-                    </GenerateSection>
-
-                    {/* ── Client-owned message array ────────────────── */}
+                    {/* ── Client-owned message queue ────────────────── */}
                     <GenerateSection>
                         <GenerateSectionTitle>Messages</GenerateSectionTitle>
                         {messages.map((message, index) => (
-                            <GenerateMessageRow key={`message-${index}`}>
-                                <GenerateRoleToggle
-                                    type="button"
-                                    onClick={() => updateMessage(index, { role: nextRole(message.role) })}
-                                    aria-label={`Message ${index + 1} role: ${roleLabel(message.role)}`}
-                                    title={`Switch to ${roleLabel(nextRole(message.role))}`}
-                                    data-role={message.role}
-                                    data-testid={`generate-text-role-${index}`}
-                                >
-                                    {roleLabel(message.role)}
-                                </GenerateRoleToggle>
+                            <GenerateMessageRow key={`message-${index}`} data-testid={`generate-text-message-${index}`}>
+                                <GenerateMessageSide data-testid={`generate-text-side-${index}`}>
+                                    <GenerateRoleToggle
+                                        type="button"
+                                        onClick={() => updateMessage(index, { role: nextRole(message.role) })}
+                                        aria-label={`Message ${index + 1} role: ${roleLabel(message.role)}`}
+                                        title={`Switch to ${roleLabel(nextRole(message.role))}`}
+                                        data-role={message.role}
+                                        data-testid={`generate-text-role-${index}`}
+                                    >
+                                        {roleLabel(message.role)}
+                                    </GenerateRoleToggle>
+                                    <GenerateMessageActions>
+                                        <GenerateMessageAction
+                                            type="button"
+                                            aria-label={`Remove message ${index + 1}`}
+                                            title="Remove this message"
+                                            onClick={() => removeMessage(index)}
+                                            data-testid={`generate-text-remove-${index}`}
+                                        >
+                                            ×
+                                        </GenerateMessageAction>
+                                        {message.role === 'assistant' && (
+                                            <GenerateMessageAction
+                                                type="button"
+                                                aria-label={`Regenerate message ${index + 1}`}
+                                                title="Regenerate this message"
+                                                disabled={generating}
+                                                onClick={() => void regenerate(index)}
+                                                data-testid={`generate-text-reload-${index}`}
+                                            >
+                                                ↻
+                                            </GenerateMessageAction>
+                                        )}
+                                    </GenerateMessageActions>
+                                </GenerateMessageSide>
                                 <GenerateMessageTextarea
-                                    rows={2}
+                                    rows={3}
+                                    minRows={3}
                                     maxRows={6}
                                     value={message.content}
                                     aria-label={`Message ${index + 1} content`}
                                     placeholder="Message content"
-                                    onChange={(event) =>
-                                        updateMessage(index, { content: event.target.value })
-                                    }
+                                    onChange={(event) => updateMessage(index, { content: event.target.value })}
                                     data-testid={`generate-text-content-${index}`}
                                 />
-                                <GenerateRemove
-                                    type="button"
-                                    aria-label={`Remove message ${index + 1}`}
-                                    title="Remove this message"
-                                    onClick={() => removeMessage(index)}
-                                    data-testid={`generate-text-remove-${index}`}
-                                >
-                                    ×
-                                </GenerateRemove>
                             </GenerateMessageRow>
                         ))}
                         <GenerateAddRow>
@@ -1576,55 +1776,21 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                 +
                             </Btn>
                         </GenerateAddRow>
+                        {regeneratingIndex !== null && (
+                            <GenerateStatus tone="muted" role="status" data-testid="generate-text-regenerating">
+                                Regenerating message {regeneratingIndex + 1}…
+                            </GenerateStatus>
+                        )}
                     </GenerateSection>
 
-                    {/* ── Response preview ─────────────────────────── */}
-                    {response && (
-                        <GenerateResponse
-                            ref={responseRef}
-                            role="status"
-                            aria-live="polite"
-                            aria-atomic="true"
-                            tabIndex={-1}
-                            data-testid="generate-text-response-block"
-                        >
-                            <GenerateResponseMeta>
-                                Response
-                                {response.model ? ` · ${response.model}` : ''}
-                            </GenerateResponseMeta>
-                            <GenerateResponseText data-testid="generate-text-response">
-                                {response.content}
-                            </GenerateResponseText>
-                            <GenerateResponseActions>
-                                <BtnPrimary
-                                    type="button"
-                                    className="sg-primary"
-                                    onClick={accept}
-                                    title="Write the response into the widget value"
-                                    data-testid="generate-text-accept"
-                                >
-                                    Accept
-                                </BtnPrimary>
-                            </GenerateResponseActions>
-                        </GenerateResponse>
-                    )}
-
                     {generationNotice && (
-                        <GenerateStatus
-                            tone="muted"
-                            role="status"
-                            data-testid="generate-text-notice"
-                        >
+                        <GenerateStatus tone="muted" role="status" data-testid="generate-text-notice">
                             {generationNotice}
                         </GenerateStatus>
                     )}
 
                     {generationError && (
-                        <GenerateStatus
-                            tone="error"
-                            role="alert"
-                            data-testid="generate-text-error"
-                        >
+                        <GenerateStatus tone="error" role="alert" data-testid="generate-text-error">
                             {generationError}
                         </GenerateStatus>
                     )}
@@ -1637,13 +1803,23 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                         disabled={generating || !canGenerate}
                         title={
                             canGenerate
-                                ? 'Generate a response from the selected conversation'
+                                ? 'Send the message queue and append an assistant reply'
                                 : 'Choose a chat conversation first'
                         }
                         data-testid="generate-text-generate"
                     >
                         {generating ? 'Generating…' : 'Generate'}
                     </Btn>
+                    <BtnPrimary
+                        type="button"
+                        className="sg-primary"
+                        onClick={accept}
+                        disabled={acceptedContent.length === 0}
+                        title="Write the latest assistant block into the widget value"
+                        data-testid="generate-text-accept"
+                    >
+                        Accept
+                    </BtnPrimary>
                 </GenerateActions>
             </GeneratePanel>
         </GenerateOverlay>

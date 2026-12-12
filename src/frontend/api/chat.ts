@@ -348,9 +348,10 @@ export const readStoredChatAssistantModel = (): string => {
 };
 
 /**
- * Persist the explicit override. A blank model REMOVES the key: the dialog's
- * "Use conversation model" reset is exactly this operation, so an empty
- * override can never linger as a global default.
+ * Persist the explicit override. A blank model REMOVES the key: the model
+ * picker's "Conversation model"/"Server default" entry and an emptied input are
+ * exactly this operation, so an empty override can never linger as a global
+ * default.
  */
 export const persistChatAssistantModel = (model: string): string => {
     const trimmed = model.trim();

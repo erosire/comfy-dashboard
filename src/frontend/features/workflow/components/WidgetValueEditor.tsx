@@ -963,9 +963,10 @@ export const WidgetValueEditor: React.FC<{
                 <GenerateTextDialog
                     initialValue={text}
                     onAccept={(content) => {
-                        // Accept is the only write path: exactly the returned
-                        // response content, then close. Existing Save semantics
-                        // are unchanged — the workflow itself is not saved here.
+                        // Accept is the only write path: exactly the latest
+                        // assistant block content, then close. Existing Save
+                        // semantics are unchanged — the workflow itself is not
+                        // saved here.
                         updateNodeWidget(node.id, widget.index, content);
                         setGenerateOpen(false);
                     }}
