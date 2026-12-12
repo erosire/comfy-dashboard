@@ -26,7 +26,12 @@ export const SubgraphNodeCard: React.FC<{
     toggleNodeBypass: (nodeId: string) => void;
     promptFields: Set<string>;
     togglePromptField: (node: UINode, widgetIdx: number) => void;
-}> = React.memo(({ node, updateNodeWidget, toggleNodeBypass, promptFields, togglePromptField }) => {
+    /** Saved workflow id — enables per-chatbox chat history (absent for drafts). */
+    workflowId?: string;
+    /** Comfy API root used for chat-history requests. */
+    historyBaseUrl?: string;
+}> = React.memo(
+    ({ node, updateNodeWidget, toggleNodeBypass, promptFields, togglePromptField, workflowId, historyBaseUrl }) => {
     const isSubgraph = !!node.subgraphDef;
     const registryEntry = comfyNodeRegistry[node.classType];
     const isUnregistered = !isSubgraph && !registryEntry;
@@ -120,6 +125,8 @@ export const SubgraphNodeCard: React.FC<{
                                 node={node}
                                 widget={widget}
                                 updateNodeWidget={updateNodeWidget}
+                                workflowId={workflowId}
+                                historyBaseUrl={historyBaseUrl}
                             />
                         </InputRow>
                     );
@@ -219,6 +226,8 @@ export const SubgraphNodeCard: React.FC<{
                                     toggleNodeBypass={toggleNodeBypass}
                                     promptFields={promptFields}
                                     togglePromptField={togglePromptField}
+                                    workflowId={workflowId}
+                                    historyBaseUrl={historyBaseUrl}
                                 />
                             ))}
                         </div>

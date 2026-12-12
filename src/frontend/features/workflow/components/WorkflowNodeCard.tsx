@@ -31,10 +31,14 @@ export type WorkflowNodeCardProps = {
     updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
     toggleNodeBypass: (nodeId: string) => void;
     togglePromptField: (node: UINode, widgetIdx: number) => void;
+    /** Saved workflow id — enables per-chatbox chat history (absent for drafts). */
+    workflowId?: string;
+    /** Comfy API root used for chat-history requests. */
+    historyBaseUrl?: string;
 };
 
 export const WorkflowNodeCard: React.FC<WorkflowNodeCardProps> = React.memo(
-    ({ node, promptFields, updateNodeWidget, toggleNodeBypass, togglePromptField }) => {
+    ({ node, promptFields, updateNodeWidget, toggleNodeBypass, togglePromptField, workflowId, historyBaseUrl }) => {
         const isSubgraph = !!node.subgraphDef;
         const registryEntry = comfyNodeRegistry[node.classType];
         const isUnregistered = !isSubgraph && !registryEntry;
@@ -197,6 +201,8 @@ export const WorkflowNodeCard: React.FC<WorkflowNodeCardProps> = React.memo(
                                     widget={widget}
                                     updateNodeWidget={updateNodeWidget}
                                     testId={`cloud-widget-${node.id}-${widget.index}`}
+                                    workflowId={workflowId}
+                                    historyBaseUrl={historyBaseUrl}
                                 />
                             </InputRow>
                         );
@@ -345,6 +351,8 @@ export const WorkflowNodeCard: React.FC<WorkflowNodeCardProps> = React.memo(
                                         toggleNodeBypass={toggleNodeBypass}
                                         promptFields={promptFields}
                                         togglePromptField={togglePromptField}
+                                        workflowId={workflowId}
+                                        historyBaseUrl={historyBaseUrl}
                                     />
                                 ))}
                             </div>

@@ -16,6 +16,7 @@ import styled from '@emotion/styled';
 // and JSON-editor done/invalid (▾ / ✕) controls
 import { ChevronDownIcon, CloseIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
+import { resolveBaseUrl } from '../../../config';
 import type { WidgetDef } from '@presource/comfy';
 import {
     comfyNodeRegistry,
@@ -26,6 +27,7 @@ import {
     type PowerLoraEntry
 } from '@presource/comfy';
 import type { UINode, UIWidget } from '@presource/comfy';
+import { fetchChatHistory, type ChatHistoryMessage } from '../../../api';
 import { CopyableTextarea } from './CopyableTextarea';
 import { DataUriImagePreview } from './DataUriPreview';
 import { GenerateTextDialog } from './GenerateTextDialog';
@@ -171,9 +173,41 @@ const DataUriAction = styled('button')({
 });
 
 // The free-text branch passes the generation action into CopyableTextarea so
-// the wand lives in the SAME top-right corner cluster as the copy button. There
-// is no free-text sibling button/wrapper anymore: the textarea shell supplies
-// flex:1, so the field keeps the full row width.
+// the wand lives in the BOTTOM-right corner (copy keeps top-right). The shell
+// below adds the positioned ancestor for the optional revision selector at the
+// bottom-left; without history it is a bare flex child, identical to before.
+const PromptTextareaShell = styled('div')({
+    position: 'relative',
+    display: 'flex',
+    flex: '1 1 auto',
+    minWidth: 0
+});
+
+// The front field's revision selector: a compact dark <select> overlaid at the
+// bottom-LEFT corner (copy owns top-right, the wand owns bottom-right). It only
+// exists after a successful history read that contains assistant messages.
+const RevisionSelect = styled('select')({
+    position: 'absolute',
+    left: 8,
+    bottom: 6,
+    zIndex: 1,
+    maxWidth: '55%',
+    padding: '1px 4px',
+    boxSizing: 'border-box' as const,
+    fontSize: theme.fontSize.xs,
+    fontFamily: theme.fontMono,
+    color: theme.textDim,
+    backgroundColor: theme.surface2,
+    border: `1px solid ${theme.border}`,
+    borderRadius: theme.radiusSm,
+    outline: 'none',
+    cursor: 'pointer',
+    // Keep the native dropdown list readable on the dark theme.
+    '& option': {
+        backgroundColor: '#131a26',
+        color: theme.text
+    }
+});
 
 /**
  * Explicit image entry points for the Data URI field.
@@ -771,15 +805,115 @@ export const WidgetValueEditor: React.FC<{
     /** Show the Data URI image preview trigger — the PROMPT tab enables it. */
     previewDataUri?: boolean;
     testId?: string;
-}> = ({ node, widget, updateNodeWidget, minRows, previewDataUri, testId }) => {
+    /**
+     * Saved workflow id owning this widget's chat history. Absent for unsaved
+     * drafts (and standalone renders): no history GET, no revision selector.
+     */
+    workflowId?: string;
+    /** Comfy API root for the chat-history routes; defaults to resolveBaseUrl(). */
+    historyBaseUrl?: string;
+}> = ({ node, widget, updateNodeWidget, minRows, previewDataUri, testId, workflowId, historyBaseUrl }) => {
     const def = comfyNodeRegistry[node.classType]?.widgets[widget.index];
     const title = widgetControlTitle(def);
 
     // One dialog state per rendered free-text widget. The dialog is local to
-    // this field, so Accept always targets the same node/widget pair that
-    // opened it (JSON tab, PROMPT tab and nested subgraph cards all render
+    // this field, so choosing a block always targets the same node/widget pair
+    // that opened it (JSON tab, PROMPT tab and nested subgraph cards all render
     // through this component).
     const [generateOpen, setGenerateOpen] = React.useState(false);
+
+    // Chat-history identity for this widget box: the server keys a history by
+    // "<nodeId>:<widgetIndex>". Persistence is only possible once the workflow
+    // has been saved (a workflow id exists).
+    const chatboxKey = `${node.id}:${widget.index}`;
+    const historyEnabled = workflowId !== undefined && workflowId.length > 0;
+
+    // Assistant revisions loaded lazily from the chat history. The selector is
+    // only rendered when at least one nonblank assistant block exists.
+    const [revisions, setRevisions] = React.useState<ChatHistoryMessage[]>([]);
+    const [revisionChoice, setRevisionChoice] = React.useState('');
+    const historyRequested = React.useRef(false);
+    const historyGeneration = React.useRef(0);
+    const historyAbort = React.useRef<AbortController | null>(null);
+    const historyMounted = React.useRef(true);
+
+    // Unmount/replay guard: a late history answer must never paint, and a
+    // superseded request is aborted.
+    React.useEffect(() => {
+        historyMounted.current = true;
+        return () => {
+            historyMounted.current = false;
+            historyGeneration.current += 1;
+            historyAbort.current?.abort();
+            historyAbort.current = null;
+        };
+    }, []);
+
+    // A different workflow (or a different box via a recycled card) starts a
+    // fresh history identity; stale revisions must not leak across.
+    React.useEffect(() => {
+        historyRequested.current = false;
+        historyGeneration.current += 1;
+        historyAbort.current?.abort();
+        historyAbort.current = null;
+        setRevisions([]);
+        setRevisionChoice('');
+    }, [chatboxKey, workflowId]);
+
+    /**
+     * Lazy history read, triggered by the first interaction with the field.
+     * `force` refetches when the dialog closes (choose or plain close) so its
+     * just-saved revisions appear immediately. Failure is silent here: the
+     * field itself must keep working without history, and the dialog already
+     * surfaces its own error line when opened.
+     */
+    const loadHistory = React.useCallback(
+        async (force: boolean) => {
+            if (!historyEnabled) return;
+            if (!force && historyRequested.current) return;
+            historyRequested.current = true;
+            const generation = ++historyGeneration.current;
+            historyAbort.current?.abort();
+            const controller = new AbortController();
+            historyAbort.current = controller;
+            try {
+                const history = await fetchChatHistory(
+                    historyBaseUrl ?? resolveBaseUrl(),
+                    workflowId!,
+                    chatboxKey,
+                    { signal: controller.signal }
+                );
+                if (!historyMounted.current || generation !== historyGeneration.current) return;
+                setRevisions(
+                    history.messages.filter(
+                        (message) => message.role === 'assistant' && message.content.trim().length > 0
+                    )
+                );
+            } catch {
+                if (!historyMounted.current || generation !== historyGeneration.current) return;
+                if (controller.signal.aborted) return;
+                setRevisions([]);
+            } finally {
+                if (historyAbort.current === controller) historyAbort.current = null;
+            }
+        },
+        [chatboxKey, historyBaseUrl, historyEnabled, workflowId]
+    );
+
+    // Selecting a revision writes its content into the widget through the SAME
+    // path the dialog's block arrow uses. The select snaps back to its
+    // placeholder so choosing the same revision again still fires onChange. The
+    // empty placeholder MUST be ignored: `Number('')` is 0, which would
+    // otherwise silently write revision 1 on selecting the placeholder.
+    const chooseRevision = (value: string) => {
+        setRevisionChoice('');
+        if (value === '') return;
+        const index = Number(value);
+        if (!Number.isInteger(index) || index < 0 || index >= revisions.length) return;
+        const revision = revisions[index];
+        if (revision === undefined) return;
+        updateNodeWidget(node.id, widget.index, revision.content);
+    };
 
     // The same safe text conversion the free-text editor uses. Reading it here
     // keeps eligibility typed by the DECLARED widget type instead of trusting
@@ -812,6 +946,20 @@ export const WidgetValueEditor: React.FC<{
     const generateFieldName =
         def?.label?.trim() || widget.inferredName?.trim() || `#${widget.index + 1}`;
     const generateLabel = `Generate text for ${generateFieldName}`;
+
+    // Only generate-eligible fields expose the history integration; copy-only
+    // paths (base64 payloads, JSON drafts) never fetch a chat history.
+    const revisionSelectorEnabled = historyEnabled && canGenerateText;
+
+    // Close (choice or plain close): hide the dialog and force a history
+    // refetch so revisions saved by the dialog are reflected in the selector
+    // even when the user closed WITHOUT choosing a block. The dialog awaits its
+    // flushed PUT before invoking onClose/onAccept, so this GET reads the new
+    // history deterministically.
+    const finishGeneration = () => {
+        setGenerateOpen(false);
+        if (revisionSelectorEnabled) void loadHistory(true);
+    };
 
     // COMBO with a fixed option list → dropdown. A current value that isn't
     // in the list (stale workflow, renamed file) is kept as an extra option
@@ -933,26 +1081,52 @@ export const WidgetValueEditor: React.FC<{
     // The Data URI widget is the one STRING field whose value IS an image
     // payload. Desktop paste still runs through AutoGrowTextarea; the two
     // explicit actions give touch devices a route (see DataUriImageActions).
-    // Eligible free-text values also get the wand generation action inside the
-    // CopyableTextarea corner cluster (immediately before copy); the dialog is
-    // seeded with this field's current text.
+    // Eligible free-text values also get the wand generation action in the
+    // CopyableTextarea bottom-right corner (copy keeps top-right); the dialog is
+    // seeded with this field's current text. When the workflow and its history
+    // are available, an assistant-revision selector overlays the bottom-left.
     return (
         <>
             {dataUriPreview}
-            <CopyableTextarea
-                value={text}
-                onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
-                readOnly={false}
-                placeholder={def?.placeholder}
-                minRows={minRows}
-                title={title}
-                data-testid={testId}
-                copyTestId={testId ? `${testId}-copy` : undefined}
-                onGenerate={canGenerateText ? () => setGenerateOpen(true) : undefined}
-                generateLabel={generateLabel}
-                generateTitle="Generate text with a chat model — opens a dialog without changing this field"
-                generateTestId={testId ? `${testId}-generate` : undefined}
-            />
+            <PromptTextareaShell
+                onFocusCapture={revisionSelectorEnabled ? () => void loadHistory(false) : undefined}
+                onMouseDownCapture={revisionSelectorEnabled ? () => void loadHistory(false) : undefined}
+            >
+                <CopyableTextarea
+                    value={text}
+                    onChange={(e) => updateNodeWidget(node.id, widget.index, e.target.value)}
+                    readOnly={false}
+                    placeholder={def?.placeholder}
+                    minRows={minRows}
+                    title={title}
+                    data-testid={testId}
+                    copyTestId={testId ? `${testId}-copy` : undefined}
+                    onGenerate={canGenerateText ? () => setGenerateOpen(true) : undefined}
+                    generateLabel={generateLabel}
+                    generateTitle="Generate text with a chat model — opens a dialog without changing this field"
+                    generateTestId={testId ? `${testId}-generate` : undefined}
+                />
+                {/* Assistant revisions, oldest → newest. Only rendered once a
+                    successful history read found at least one nonblank block;
+                    selecting one writes it into the widget exactly like the
+                    dialog's per-block arrow. */}
+                {revisionSelectorEnabled && revisions.length > 0 && (
+                    <RevisionSelect
+                        value={revisionChoice}
+                        aria-label="Assistant revisions for this field"
+                        title="Load an assistant revision into this field"
+                        onChange={(event) => chooseRevision(event.target.value)}
+                        data-testid={testId ? `${testId}-revisions` : undefined}
+                    >
+                        <option value="">Revisions</option>
+                        {revisions.map((_revision, index) => (
+                            <option key={`revision-${index}`} value={String(index)}>
+                                Revision {index + 1}
+                            </option>
+                        ))}
+                    </RevisionSelect>
+                )}
+            </PromptTextareaShell>
             {def?.name === 'data_uri' && (
                 <DataUriImageActions
                     onDataUri={(dataUri) => updateNodeWidget(node.id, widget.index, dataUri)}
@@ -962,15 +1136,18 @@ export const WidgetValueEditor: React.FC<{
             {generateOpen && canGenerateText && (
                 <GenerateTextDialog
                     initialValue={text}
+                    workflowId={historyEnabled ? workflowId : undefined}
+                    chatboxKey={chatboxKey}
+                    historyBaseUrl={historyBaseUrl}
                     onAccept={(content) => {
-                        // Accept is the only write path: exactly the latest
-                        // assistant block content, then close. Existing Save
-                        // semantics are unchanged — the workflow itself is not
-                        // saved here.
+                        // Choosing a block is the only write path: exactly that
+                        // block's content, then close. The refetch inside
+                        // finishGeneration makes the just-saved history
+                        // selectable from the field.
                         updateNodeWidget(node.id, widget.index, content);
-                        setGenerateOpen(false);
+                        finishGeneration();
                     }}
-                    onClose={() => setGenerateOpen(false)}
+                    onClose={finishGeneration}
                 />
             )}
         </>

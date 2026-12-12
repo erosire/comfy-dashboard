@@ -74,7 +74,9 @@ const Harness: React.FC<{
     widgetIndex: number;
     initial: unknown;
     spy: (...args: unknown[]) => void;
-}> = ({ classType, widgetIndex, initial, spy }) => {
+    /** Saved workflow id — enables the per-chatbox history integration. */
+    workflowId?: string;
+}> = ({ classType, widgetIndex, initial, spy, workflowId }) => {
     const [value, setValue] = React.useState<unknown>(initial);
     const widget: UIWidget = { value, index: widgetIndex };
     const node = { id: '7', classType, widgets: [widget] } as unknown as UINode;
@@ -86,6 +88,7 @@ const Harness: React.FC<{
                 spy(id, idx, raw);
                 setValue(raw);
             }}
+            workflowId={workflowId}
         />
     );
 };
@@ -284,16 +287,19 @@ describe('WidgetValueEditor — STRING & fallbacks', () => {
 
         expect(container.querySelector<HTMLSelectElement>('select')).toBeNull();
         expect(container.querySelector<HTMLInputElement>('input[type=number]')).toBeNull();
-        // Two buttons in ONE corner cluster: the wand generation action
-        // immediately before copy — no free-text sibling generate button and no
-        // widget toggle control.
+        // Two corner buttons in SEPARATE corners: copy top-right, the wand
+        // generation action bottom-right — no free-text sibling generate button
+        // and no widget toggle control.
         const buttons = container.querySelectorAll<HTMLButtonElement>('button');
         expect(buttons).toHaveLength(2);
-        expect(buttons[0].getAttribute('aria-label')).toBe('Generate text for #1');
-        expect(buttons[1].getAttribute('aria-label')).toBe('Copy text');
-        expect(buttons[0].parentElement).toBe(buttons[1].parentElement);
-        expect(buttons[0].querySelector('svg[data-icon="wand"]')).not.toBeNull();
+        expect(buttons[0].getAttribute('aria-label')).toBe('Copy text');
+        expect(buttons[1].getAttribute('aria-label')).toBe('Generate text for #1');
+        expect(buttons[0].parentElement).not.toBe(buttons[1].parentElement);
+        expect(buttons[1].querySelector('svg[data-icon="wand"]')).not.toBeNull();
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('anything');
+        // Without a saved workflow id there is no revision selector and no
+        // chat-history request.
+        expect(container.querySelector('select')).toBeNull();
     });
 
     it('still commits free-text edits for unknown widgets', () => {
@@ -1069,21 +1075,22 @@ describe('WidgetValueEditor — model generation eligibility', () => {
         );
         await flushAsync();
 
-        // Chat-style generation appends the reply as a new assistant block.
+        // Chat-style generation appends the reply as a new assistant block
+        // (after the two seeded blocks).
         expect(
             container.querySelector<HTMLTextAreaElement>(
-                '[data-testid="generate-text-content-1"]'
+                '[data-testid="generate-text-content-2"]'
             )!.value
         ).toBe('nested reply');
 
         act(() =>
             container
-                .querySelector('[data-testid="generate-text-accept"]')!
+                .querySelector('[data-testid="generate-text-choose-2"]')!
                 .dispatchEvent(new MouseEvent('click', { bubbles: true }))
         );
         await flushAsync();
 
-        // Accept writes exactly the latest assistant block into the recursively
+        // The per-block arrow writes exactly that block into the recursively
         // nested node and widget that opened the dialog.
         expect(updateNodeWidget).toHaveBeenCalledWith('20', 0, 'nested reply');
         expect(container.querySelector('[role="dialog"]')).toBeNull();
@@ -1093,7 +1100,158 @@ describe('WidgetValueEditor — model generation eligibility', () => {
     });
 });
 
-describe('WidgetValueEditor — model generation accept/cancel', () => {
+describe('WidgetValueEditor — chat revisions', () => {
+    const jsonResponse = (body: unknown, status = 200): Response =>
+        new Response(JSON.stringify(body), {
+            status,
+            headers: { 'Content-Type': 'application/json' }
+        });
+
+    const flushAsync = async () => {
+        await act(async () => {
+            for (let index = 0; index < 10; index += 1) await Promise.resolve();
+        });
+    };
+
+    it('lazily lists nonblank assistant revisions and choosing one writes it into the widget', async () => {
+        const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+            const url = String(input);
+            if (url.includes('/chat/')) {
+                return jsonResponse({
+                    chatboxKey: '7:0',
+                    messages: [
+                        { role: 'assistant', content: 'Revision zero' },
+                        { role: 'user', content: 'user note' },
+                        { role: 'assistant', content: '   ' },
+                        { role: 'assistant', content: 'Revision one' }
+                    ],
+                    updatedDate: 'saved'
+                });
+            }
+            throw new Error(`unexpected fetch: ${url}`);
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="current"
+                spy={spy}
+                workflowId="wf-1"
+            />
+        );
+
+        // Nothing is fetched until the field is actually interacted with.
+        expect(container.querySelector('select')).toBeNull();
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        act(() => container.querySelector<HTMLTextAreaElement>('textarea')!.focus());
+        await flushAsync();
+
+        // One GET for this chatbox, with the key as a single encoded segment.
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(String(fetchMock.mock.calls[0][0])).toBe(
+            'http://localhost:9000/v1/comfy/workflows/wf-1/chat/7%3A0'
+        );
+
+        // Only nonblank ASSISTANT messages become revisions, oldest → newest.
+        const select = container.querySelector<HTMLSelectElement>('select')!;
+        expect(select).not.toBeNull();
+        expect(select.getAttribute('aria-label')).toBe('Assistant revisions for this field');
+        expect([...select.querySelectorAll('option')].map((option) => option.textContent)).toEqual([
+            'Revisions',
+            'Revision 1',
+            'Revision 2'
+        ]);
+        expect(select.value).toBe('');
+
+        // Selecting a revision writes its exact content through the widget path.
+        fireSelect(select, '1');
+        expect(spy).toHaveBeenLastCalledWith('7', 0, 'Revision one');
+        // The control snaps back so re-choosing the same revision fires again.
+        expect(select.value).toBe('');
+
+        // A second interaction must not refetch (the one-shot lazy read).
+        act(() => container.querySelector<HTMLTextAreaElement>('textarea')!.focus());
+        await flushAsync();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores the placeholder option and out-of-range indices without writing', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () =>
+                jsonResponse({
+                    chatboxKey: '7:0',
+                    messages: [{ role: 'assistant', content: 'Only revision' }],
+                    updatedDate: 'saved'
+                })
+            )
+        );
+
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="current"
+                spy={spy}
+                workflowId="wf-1"
+            />
+        );
+
+        act(() => container.querySelector<HTMLTextAreaElement>('textarea')!.focus());
+        await flushAsync();
+
+        const select = container.querySelector<HTMLSelectElement>('select')!;
+        expect(select).not.toBeNull();
+
+        // The empty placeholder must never resolve to revision 0.
+        fireSelect(select, '');
+        expect(spy).not.toHaveBeenCalled();
+
+        // Out-of-range values are ignored too (a synthetic/injected change).
+        fireSelect(select, '9');
+        fireSelect(select, '-1');
+        fireSelect(select, 'abc');
+        expect(spy).not.toHaveBeenCalled();
+
+        // The real option still writes exactly its content.
+        fireSelect(select, '0');
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledWith('7', 0, 'Only revision');
+
+        vi.unstubAllGlobals();
+    });
+
+    it('shows no selector when the history read fails or has no nonblank assistant blocks', async () => {
+        const fetchMock = vi.fn(async () => jsonResponse({ error: 'history down' }, 503));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="current"
+                spy={spy}
+                workflowId="wf-1"
+            />
+        );
+
+        act(() => container.querySelector<HTMLTextAreaElement>('textarea')!.focus());
+        await flushAsync();
+
+        // The field keeps working; a failed history read only hides the selector.
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(container.querySelector('select')).toBeNull();
+        expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('current');
+    });
+});
+
+describe('WidgetValueEditor — model generation choose/history', () => {
     const jsonResponse = (body: unknown): Response =>
         new Response(JSON.stringify(body), {
             status: 200,
@@ -1103,12 +1261,37 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
     const page = (items: unknown[]): Response =>
         jsonResponse({ items, limit: 100, next_cursor: null, observed_at: 1, revision: 1 });
 
-    // Routed fetch mock: no real network, deterministic replies.
+    // The per-chatbox history the mock server stores between dialog opens.
+    let savedHistory: Array<{ role: 'assistant' | 'user'; content: string }> = [];
+
+    // Routed fetch mock: no real network, deterministic replies. The history
+    // route mirrors the fixed contract (GET reads, PUT replaces) so reopening
+    // can be asserted end-to-end.
     const stubChatFetch = () =>
         vi.stubGlobal(
             'fetch',
-            vi.fn(async (input: RequestInfo | URL) => {
+            vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
                 const url = String(input);
+                const request = init ?? {};
+                if (url.includes('/chat/')) {
+                    if (request.method === 'PUT') {
+                        savedHistory = (
+                            JSON.parse(String(request.body)) as {
+                                messages: Array<{ role: 'assistant' | 'user'; content: string }>;
+                            }
+                        ).messages;
+                        return jsonResponse({
+                            chatboxKey: '7:0',
+                            messages: savedHistory,
+                            updatedDate: 'saved'
+                        });
+                    }
+                    return jsonResponse({
+                        chatboxKey: '7:0',
+                        messages: savedHistory,
+                        updatedDate: savedHistory.length > 0 ? 'saved' : null
+                    });
+                }
                 if (url.endsWith('/sample')) {
                     return jsonResponse({ message: { content: 'generated reply' } });
                 }
@@ -1143,8 +1326,14 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
         act(() => element!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     };
 
-    it('seeds the dialog, accepts the generated content into the same node/widget, and closes', async () => {
+    const dialogContents = () =>
+        [
+            ...container.querySelectorAll<HTMLTextAreaElement>('[data-testid^="generate-text-content-"]')
+        ].map((element) => element.value);
+
+    it('chooses a generated block, persists the chatbox history and restores it on reopen', async () => {
         localStorage.clear();
+        savedHistory = [];
         stubChatFetch();
         const spy = vi.fn();
         render(
@@ -1153,18 +1342,17 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
                 widgetIndex={0}
                 initial="seed text"
                 spy={spy}
+                workflowId="wf-1"
             />
         );
 
         click(container.querySelector('[aria-label^="Generate text"]'));
         await flushAsync();
 
-        // Dialog seeded with the field's current value.
+        // Dialog seeded with the field's current value in the FIRST of two
+        // assistant blocks (the second is empty for typing).
         expect(container.querySelector('[role="dialog"]')).not.toBeNull();
-        expect(
-            container.querySelector<HTMLTextAreaElement>('[data-testid="generate-text-content-0"]')!
-                .value
-        ).toBe('seed text');
+        expect(dialogContents()).toEqual(['seed text', '']);
 
         // Choose the conversation, then generate.
         const search = container.querySelector<HTMLInputElement>(
@@ -1177,15 +1365,11 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
         await flushAsync();
 
         // Chat-style generation appends the reply as a new assistant block.
-        expect(
-            container.querySelector<HTMLTextAreaElement>(
-                '[data-testid="generate-text-content-1"]'
-            )!.value
-        ).toBe('generated reply');
+        expect(dialogContents()).toEqual(['seed text', '', 'generated reply']);
 
-        // Accept writes exactly the latest assistant block into the SAME node +
+        // The per-block "→" writes exactly that block into the SAME node +
         // widget and closes the dialog (no workflow save is triggered here).
-        click(container.querySelector('[data-testid="generate-text-accept"]'));
+        click(container.querySelector('[data-testid="generate-text-choose-2"]'));
         await flushAsync();
 
         expect(spy).toHaveBeenLastCalledWith('7', 0, 'generated reply');
@@ -1193,10 +1377,29 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
             'generated reply'
         );
+        expect(savedHistory).toEqual([
+            { role: 'assistant', content: 'seed text' },
+            { role: 'assistant', content: '' },
+            { role: 'assistant', content: 'generated reply' }
+        ]);
 
-        // Close never writes, even after local dialog edits.
+        // Closing (choose or plain close) also refetches the front field's
+        // revisions: both nonblank assistant blocks are selectable (the blank
+        // typing block is filtered).
+        expect(
+            [...container.querySelectorAll<HTMLOptionElement>('select option')].map(
+                (option) => option.textContent
+            )
+        ).toEqual(['Revisions', 'Revision 1', 'Revision 2']);
+
+        // Reopening RESTORES the saved history verbatim instead of resetting the
+        // queue to the current widget value.
         click(container.querySelector('[aria-label^="Generate text"]'));
         await flushAsync();
+        expect(dialogContents()).toEqual(['seed text', '', 'generated reply']);
+
+        // Close never writes the widget, even after local dialog edits; it DOES
+        // flush the history save.
         const message = container.querySelector<HTMLTextAreaElement>(
             '[data-testid="generate-text-content-0"]'
         )!;
@@ -1211,6 +1414,181 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
         expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
             'generated reply'
         );
+        expect(savedHistory[0]).toEqual({ role: 'assistant', content: 'edited but not accepted' });
+
+        // The third open proves the close-flushed edit survived too.
+        click(container.querySelector('[aria-label^="Generate text"]'));
+        await flushAsync();
+        expect(dialogContents()).toEqual(['edited but not accepted', '', 'generated reply']);
+
+        vi.unstubAllGlobals();
+        localStorage.clear();
+    });
+
+    it('refetches revisions when the dialog closes WITHOUT choosing a block', async () => {
+        localStorage.clear();
+        savedHistory = [];
+        stubChatFetch();
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="seed text"
+                spy={spy}
+                workflowId="wf-1"
+            />
+        );
+
+        // First field interaction consumes the one-shot lazy read while the
+        // history is empty: no selector is rendered and no further lazy read is
+        // allowed for the rest of the session.
+        act(() =>
+            container
+                .querySelector<HTMLTextAreaElement>('textarea')!
+                .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+        );
+        await flushAsync();
+        expect(container.querySelector('select')).toBeNull();
+
+        // Generate a reply, then CLOSE without choosing any block.
+        click(container.querySelector('[aria-label^="Generate text"]'));
+        await flushAsync();
+        const search = container.querySelector<HTMLInputElement>(
+            '[data-testid="generate-text-session-search"]'
+        )!;
+        act(() => search.focus());
+        click(container.querySelector('[role="option"]'));
+        await flushAsync();
+        click(container.querySelector('[data-testid="generate-text-generate"]'));
+        await flushAsync();
+        expect(dialogContents()).toEqual(['seed text', '', 'generated reply']);
+
+        click(container.querySelector('[aria-label="Close text generation dialog"]'));
+        await flushAsync();
+
+        // Close flushed the PUT (and awaited it), then the parent's forced
+        // refetch listed the saved assistant revisions. The widget value itself
+        // was not written.
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(spy).not.toHaveBeenCalled();
+        expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('seed text');
+        expect(
+            [...container.querySelectorAll<HTMLOptionElement>('select option')].map(
+                (option) => option.textContent
+            )
+        ).toEqual(['Revisions', 'Revision 1', 'Revision 2']);
+
+        vi.unstubAllGlobals();
+        localStorage.clear();
+    });
+
+    it('awaits the flushed PUT before invoking the parent, so its refetch sees the save', async () => {
+        localStorage.clear();
+        savedHistory = [];
+        let releasePut: ((response: Response) => void) | null = null;
+        let pendingPutMessages: Array<{ role: 'assistant' | 'user'; content: string }> = [];
+        const requestLog: string[] = [];
+
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+                const url = String(input);
+                const request = init ?? {};
+                if (url.includes('/chat/')) {
+                    if (request.method === 'PUT') {
+                        requestLog.push('PUT');
+                        pendingPutMessages = (
+                            JSON.parse(String(request.body)) as {
+                                messages: Array<{ role: 'assistant' | 'user'; content: string }>;
+                            }
+                        ).messages;
+                        return new Promise<Response>((resolve) => {
+                            releasePut = resolve;
+                        });
+                    }
+                    requestLog.push('GET');
+                    return jsonResponse({
+                        chatboxKey: '7:0',
+                        messages: savedHistory,
+                        updatedDate: savedHistory.length > 0 ? 'saved' : null
+                    });
+                }
+                if (url.endsWith('/health')) {
+                    return jsonResponse({
+                        ok: true,
+                        service: 'noobscript-chat-assistant',
+                        api_version: 'v1',
+                        api_root: '/v1/chat-assistant',
+                        port: 5182,
+                        epoch: 'widget-editor-epoch'
+                    });
+                }
+                if (url.endsWith('/models')) {
+                    return jsonResponse({ models: [], observed_at: 1 });
+                }
+                if (url.includes('/conversations?')) {
+                    return page([{ id: 's1', title: 'Chat one', updated_at: 1 }]);
+                }
+                throw new Error(`unexpected fetch: ${url}`);
+            })
+        );
+
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="TotallyUnknownNode"
+                widgetIndex={0}
+                initial="seed text"
+                spy={spy}
+                workflowId="wf-1"
+            />
+        );
+
+        click(container.querySelector('[aria-label^="Generate text"]'));
+        await flushAsync();
+        // Only the dialog's initial history GET has happened.
+        expect(requestLog).toEqual(['GET']);
+
+        // Edit the seeded block and choose it; the flush PUT is deferred.
+        const message = container.querySelector<HTMLTextAreaElement>(
+            '[data-testid="generate-text-content-0"]'
+        )!;
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(message, 'edited seed');
+        act(() => message.dispatchEvent(new Event('input', { bubbles: true })));
+        click(container.querySelector('[data-testid="generate-text-choose-0"]'));
+        await flushAsync();
+
+        // The parent has NOT been invoked and no revision refetch has run while
+        // the PUT is still pending.
+        expect(spy).not.toHaveBeenCalled();
+        expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+        expect(requestLog).toEqual(['GET', 'PUT']);
+
+        // Resolving the PUT lets the awaited flush finish: then (and only then)
+        // the parent writes the widget, closes and refetches revisions.
+        act(() =>
+            releasePut!(
+                jsonResponse({
+                    chatboxKey: '7:0',
+                    messages: pendingPutMessages,
+                    updatedDate: 'saved'
+                })
+            )
+        );
+        savedHistory = pendingPutMessages;
+        await flushAsync();
+
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledWith('7', 0, 'edited seed');
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(requestLog).toEqual(['GET', 'PUT', 'GET']);
+        expect(
+            [...container.querySelectorAll<HTMLOptionElement>('select option')].map(
+                (option) => option.textContent
+            )
+        ).toEqual(['Revisions', 'Revision 1']);
 
         vi.unstubAllGlobals();
         localStorage.clear();

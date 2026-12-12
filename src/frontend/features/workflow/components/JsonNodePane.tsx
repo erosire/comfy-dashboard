@@ -12,6 +12,10 @@ export type JsonNodePaneProps = {
     updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
     toggleNodeBypass: (nodeId: string) => void;
     togglePromptField: (node: UINode, widgetIdx: number) => void;
+    /** Saved workflow id — enables per-chatbox chat history (absent for drafts). */
+    workflowId?: string;
+    /** Comfy API root used for chat-history requests. */
+    historyBaseUrl?: string;
 };
 
 export const JsonNodePane: React.FC<JsonNodePaneProps> = ({
@@ -19,7 +23,9 @@ export const JsonNodePane: React.FC<JsonNodePaneProps> = ({
     promptFields,
     updateNodeWidget,
     toggleNodeBypass,
-    togglePromptField
+    togglePromptField,
+    workflowId,
+    historyBaseUrl
 }) => (
     <>
         {nodes.map((node) => (
@@ -30,6 +36,8 @@ export const JsonNodePane: React.FC<JsonNodePaneProps> = ({
                 updateNodeWidget={updateNodeWidget}
                 toggleNodeBypass={toggleNodeBypass}
                 togglePromptField={togglePromptField}
+                workflowId={workflowId}
+                historyBaseUrl={historyBaseUrl}
             />
         ))}
     </>

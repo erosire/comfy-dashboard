@@ -2,8 +2,8 @@
 //
 // The harness renders the REAL dialog with a routed fetch mock (no network) and
 // pins the accepted UX contract:
-//   - the field value is copied into one initial assistant block of a
-//     chat-style message queue,
+//   - the field value is copied into the FIRST of TWO seeded assistant blocks
+//     (the second is empty for the user to type),
 //   - the fixed 5182 chat-assistant root is preset and collapsed behind the
 //     "Server & model" toggle, GET /health verifies the server identity before
 //     conversations/models, and the root commits on blur/Enter (no Apply
@@ -16,12 +16,18 @@
 //     same combobox pattern as Conversation (no datalist), and takes effect the
 //     moment a value is typed/picked (no "Use conversation model" button),
 //   - Generate sends the whole queue and APPENDS the reply as a new assistant
-//     block; each assistant block has a regenerate control that sends only the
-//     blocks BEFORE it and replaces that block in place; × and ↻ sit under the
-//     role label on the left,
+//     block; each assistant block has a regenerate control inside the textarea's
+//     bottom-right corner that sends only the blocks BEFORE it and replaces that
+//     block in place; × sits under the role label on the left,
+//   - every block has a top-right "→" choose control that writes exactly that
+//     block's content and closes; there is no footer Accept button,
 //   - message boxes reserve 3 visible lines and cap at 6,
-//   - Accept writes the latest nonblank assistant block; Close/backdrop/Escape
-//     never accept, and edits/in-flight answers from stale inputs never land.
+//   - the per-chatbox history (workflowId + chatboxKey) is loaded on open,
+//     restored verbatim, PUT debounced after edits and flushed+AWAITED before
+//     choose/close (the parent then refetches revisions, incl. on plain close);
+//     failed reads disable saving and never block generation,
+//   - Close/backdrop/Escape never choose, and edits/in-flight answers from stale
+//     inputs never land.
 
 import React from 'react';
 import { act } from 'react-dom/test-utils';
@@ -37,9 +43,14 @@ import {
     persistChatAssistantModel,
     persistChatAssistantRoot
 } from '../../../api';
-import { GenerateTextDialog } from './GenerateTextDialog';
+import { CHAT_HISTORY_SAVE_DELAY_MS, GenerateTextDialog } from './GenerateTextDialog';
+import { resolveBaseUrl } from '../../../config';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+// The Comfy dashboard root the dialog resolves for history calls in jsdom
+// (loopback host → localhost preset, `?baseUrl=` override absent).
+const HISTORY_BASE = resolveBaseUrl();
 
 let container: HTMLDivElement;
 let root: Root;
@@ -55,6 +66,7 @@ afterEach(() => {
     act(() => root.unmount());
     container.remove();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
     localStorage.clear();
     // A test may pin a query root through history; restore the bare page URL.
     window.history.replaceState({}, '', '/');
@@ -94,19 +106,21 @@ const healthResponse = (port = 5182): Response =>
 type FetchHandler = (url: string, init: RequestInit) => Response | Promise<Response>;
 
 /**
- * Route the dialog's four calls by URL: health identity, conversations, models,
- * then sample. Health defaults to a valid chat-assistant identity and
- * conversations/models default to a small deterministic fixture; a test that
- * never generates can omit the sample handler entirely and any unexpected
- * request throws immediately. There is no /threads, /definition, /sessions or
- * /v1/harness route: those requests are contract violations and fail the test
- * loudly.
+ * Route the dialog's calls by URL: health identity, conversations, models,
+ * sample, and the per-chatbox history GET/PUT. Health defaults to a valid
+ * chat-assistant identity and conversations/models default to a small
+ * deterministic fixture; a test that never generates can omit the sample
+ * handler entirely and any unexpected request throws immediately. There is no
+ * /threads, /definition, /sessions or /v1/harness route: those requests are
+ * contract violations and fail the test loudly.
  */
 const stubChatFetch = (handlers: {
     health?: FetchHandler;
     conversations?: FetchHandler;
     models?: FetchHandler;
     sample?: FetchHandler;
+    /** Chat-history GET/PUT; a dialog rendered without workflowId must not call it. */
+    history?: FetchHandler;
 }) => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
@@ -123,6 +137,10 @@ const stubChatFetch = (handlers: {
         }
         if (url.includes('/conversations?')) {
             return handlers.conversations ? handlers.conversations(url, request) : page([]);
+        }
+        if (url.includes('/chat/')) {
+            if (!handlers.history) throw new Error(`unexpected chat history fetch: ${url}`);
+            return handlers.history(url, request);
         }
         throw new Error(`unexpected fetch: ${url}`);
     });
@@ -142,6 +160,9 @@ const renderDialog = async (
         initialValue?: string;
         onAccept?: (content: string) => void;
         onClose?: () => void;
+        workflowId?: string;
+        chatboxKey?: string;
+        historyBaseUrl?: string;
     } = {}
 ) => {
     const onAccept = overrides.onAccept ?? vi.fn();
@@ -152,12 +173,33 @@ const renderDialog = async (
                 initialValue={overrides.initialValue ?? 'field text'}
                 onAccept={onAccept}
                 onClose={onClose}
+                workflowId={overrides.workflowId}
+                chatboxKey={overrides.chatboxKey}
+                historyBaseUrl={overrides.historyBaseUrl}
             />
         )
     );
     await flush();
     return { onAccept, onClose };
 };
+
+/** One saved-history envelope (updatedDate is present only after a PUT). */
+const historyResponse = (
+    chatboxKey: string,
+    messages: Array<{ role: 'assistant' | 'user'; content: string }>,
+    updatedDate: string | null = null
+): Response => jsonResponse({ chatboxKey, messages, updatedDate });
+
+/** PUT /chat/… bodies, decoded in call order. */
+const historyPuts = (fetchMock: ReturnType<typeof stubChatFetch>) =>
+    fetchMock.mock.calls
+        .filter((call) => String(call[0]).includes('/chat/') && (call[1] as RequestInit | undefined)?.method === 'PUT')
+        .map(
+            (call) =>
+                JSON.parse(String((call[1] as RequestInit).body)) as {
+                    messages: Array<{ role: string; content: string }>;
+                }
+        );
 
 const byTestId = <T extends Element = HTMLElement>(testId: string): T | null =>
     container.querySelector<T>(`[data-testid="${testId}"]`);
@@ -271,7 +313,7 @@ const roleValues = () =>
 // ── Initial state / API root ────────────────────────────────────────────────
 
 describe('GenerateTextDialog initial state', () => {
-    it('seeds one assistant message and collapses the rare server configuration', async () => {
+    it('seeds two assistant blocks and collapses the rare server configuration', async () => {
         const fetchMock = stubChatFetch({ conversations: () => page([]) });
         const { onAccept, onClose } = await renderDialog({ initialValue: 'copied field value' });
 
@@ -314,18 +356,34 @@ describe('GenerateTextDialog initial state', () => {
             'No model selected — the server default will be used.'
         );
 
-        // One assistant block: the first copies the field value.
-        expect(roleValues()).toEqual(['assistant']);
-        expect(contentValues()).toEqual(['copied field value']);
+        // Two assistant blocks: the first copies the field value, the second is
+        // empty for whatever the user wants to type next. No chat history was
+        // requested because this render carries no workflow identity.
+        expect(roleValues()).toEqual(['assistant', 'assistant']);
+        expect(contentValues()).toEqual(['copied field value', '']);
         expect(byTestId<HTMLButtonElement>('generate-text-role-0')!.textContent).toBe('Assistant');
-        expect(byTestId('generate-text-role-1')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-role-1')!.textContent).toBe('Assistant');
+        expect(byTestId('generate-text-role-2')).toBeNull();
+        expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.getAttribute('aria-label')).toBe(
+            'Assistant block 1 content'
+        );
+        expect(byTestId<HTMLTextAreaElement>('generate-text-content-1')!.placeholder).toBe(
+            'Assistant block 2 content'
+        );
+        // The old "Messages" heading is gone.
+        expect(container.textContent).not.toContain('Messages');
         // The add control is a right-aligned icon-only "+".
         expect(byTestId<HTMLButtonElement>('generate-text-add-message')!.textContent).toBe('+');
 
-        // The footer offers Generate (disabled until a conversation is chosen)
-        // and Accept (the seeded block is already acceptable content).
+        // Every block has a top-right "→" choose control; the seeded nonblank
+        // block is choosable, the empty one is disabled. There is no footer
+        // Accept button.
+        expect(byTestId<HTMLButtonElement>('generate-text-choose-0')!.disabled).toBe(false);
+        expect(byTestId<HTMLButtonElement>('generate-text-choose-1')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
+        // The footer still offers Generate (disabled until a conversation is
+        // chosen).
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
         expect(byTestId('generate-text-response')).toBeNull();
         expect(byTestId('generate-text-cancel')).toBeNull();
         expect(byTestId('generate-text-stop')).toBeNull();
@@ -654,8 +712,8 @@ describe('GenerateTextDialog API root apply', () => {
             '/conversations/s1/sample'
         ]);
         // Chat-style: the reply is appended as a new assistant block.
-        expect(contentValues()).toEqual(['field text', 'same-origin reply']);
-        expect(roleValues()).toEqual(['assistant', 'assistant']);
+        expect(contentValues()).toEqual(['field text', '', 'same-origin reply']);
+        expect(roleValues()).toEqual(['assistant', 'assistant', 'assistant']);
 
         // A fresh dialog (the real next-open/reload path) reads the sentinel
         // back from storage and lists the same-origin roster first.
@@ -1213,47 +1271,82 @@ describe('GenerateTextDialog conversation search', () => {
 
 // ── Message array ───────────────────────────────────────────────────────────
 
+/**
+ * Resolve one CSS declaration from the emotion stylesheet for an element
+ * (jsdom's getComputedStyle does not apply class-based rules).
+ */
+function resolvedStyle(element: Element, property: string): string | undefined {
+    const classes = [...element.classList];
+    const values: string[] = [];
+    for (const sheet of Array.from(document.styleSheets)) {
+        let rules: CSSRuleList;
+        try {
+            rules = sheet.cssRules;
+        } catch {
+            continue;
+        }
+        for (const rule of Array.from(rules)) {
+            if (!(rule instanceof CSSStyleRule)) continue;
+            if (!classes.some((name) => rule.selectorText.includes(`.${name}`))) continue;
+            const value = rule.style.getPropertyValue(property);
+            if (value.length > 0) values.push(value);
+        }
+    }
+    return values[values.length - 1];
+}
+
 describe('GenerateTextDialog message array', () => {
     it('toggles roles, edits content, adds and removes messages without writing the field', async () => {
         const fetchMock = stubChatFetch({ conversations: () => page([]) });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
 
-        // Role toggle: Assistant → User → Assistant, with no dropdown. The
-        // regenerate control only exists on assistant rows.
+        // Role toggles flip Assistant → User → Assistant. Both seeded blocks are
+        // assistant blocks; the regenerate control only exists on assistant
+        // rows.
+        expect(contentValues()).toEqual(['seed', '']);
         const role0 = byTestId<HTMLButtonElement>('generate-text-role-0')!;
+        const role1 = byTestId<HTMLButtonElement>('generate-text-role-1')!;
         expect(role0.textContent).toBe('Assistant');
+        expect(role1.textContent).toBe('Assistant');
         expect(byTestId('generate-text-reload-0')).not.toBeNull();
         click(role0);
         expect(role0.textContent).toBe('User');
         expect(role0.getAttribute('data-role')).toBe('user');
         expect(byTestId('generate-text-reload-0')).toBeNull();
+        // The row label follows the role.
+        expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.getAttribute('aria-label')).toBe(
+            'User block 1 content'
+        );
         click(role0);
         expect(role0.textContent).toBe('Assistant');
         expect(role0.getAttribute('data-role')).toBe('assistant');
         expect(byTestId('generate-text-reload-0')).not.toBeNull();
         setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'edited first message');
 
-        // Add → a second empty assistant message; the control is just "+".
+        // Add → a THIRD empty assistant message; the control is just "+".
         const add = byTestId<HTMLButtonElement>('generate-text-add-message')!;
         expect(add.textContent).toBe('+');
         click(add);
-        expect(byTestId<HTMLButtonElement>('generate-text-role-1')!.textContent).toBe('Assistant');
-        expect(byTestId<HTMLTextAreaElement>('generate-text-content-1')!.value).toBe('');
-        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-1')!, 'second message');
+        expect(byTestId<HTMLButtonElement>('generate-text-role-2')!.textContent).toBe('Assistant');
+        expect(byTestId<HTMLTextAreaElement>('generate-text-content-2')!.value).toBe('');
+        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-2')!, 'second message');
+        expect(contentValues()).toEqual(['edited first message', '', 'second message']);
 
-        // Remove the first → the second becomes row 0.
+        // Remove the first → the remaining rows shift up.
         click(byTestId('generate-text-remove-0'));
-        expect(byTestId('generate-text-role-1')).toBeNull();
-        expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.value).toBe('second message');
+        expect(byTestId('generate-text-role-2')).toBeNull();
+        expect(contentValues()).toEqual(['', 'second message']);
 
-        // Removing every message is legal; the add action stays available and
-        // Accept is disabled because no assistant content remains.
+        // Removing every message is legal; the add control stays available and
+        // no block can be chosen because none exists.
+        click(byTestId('generate-text-remove-0'));
         click(byTestId('generate-text-remove-0'));
         expect(byTestId('generate-text-role-0')).toBeNull();
         expect(byTestId('generate-text-add-message')).not.toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-choose-0')).toBeNull();
 
-        // No network work happened while editing.
+        // No history/network work happened while editing: this dialog has no
+        // workflow identity, so only the chat-assistant list calls were made.
         expect(urls(fetchMock)).toEqual([
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
@@ -1262,21 +1355,36 @@ describe('GenerateTextDialog message array', () => {
         expect(onAccept).not.toHaveBeenCalled();
     });
 
-    it('puts × and ↻ under the role label on the left and reserves 3–6 lines', async () => {
+    it('keeps × on the left rail and puts ↻/→ inside the textarea corners, reserving 3–6 lines', async () => {
         stubChatFetch({ conversations: () => page([]) });
         await renderDialog({ initialValue: 'seed' });
 
         const side = byTestId('generate-text-side-0')!;
         expect(side.contains(byTestId('generate-text-role-0'))).toBe(true);
         expect(side.contains(byTestId('generate-text-remove-0'))).toBe(true);
-        expect(side.contains(byTestId('generate-text-reload-0'))).toBe(true);
-        // They are a row below the role control, not a right-hand column.
-        expect(
-            byTestId('generate-text-remove-0')!.compareDocumentPosition(byTestId('generate-text-content-0')!) &
-                Node.DOCUMENT_POSITION_FOLLOWING
-        ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        // × is the ONLY action left on the rail.
+        expect(side.contains(byTestId('generate-text-reload-0'))).toBe(false);
 
+        // The regenerate control now lives INSIDE the message box's shell, in
+        // its bottom-right corner, with the refresh icon (not a text glyph).
         const textarea = byTestId<HTMLTextAreaElement>('generate-text-content-0')!;
+        const shell = textarea.parentElement!;
+        const reload = byTestId('generate-text-reload-0')!;
+        const choose = byTestId('generate-text-choose-0')!;
+        expect(shell.contains(reload)).toBe(true);
+        expect(shell.contains(choose)).toBe(true);
+        expect(reload.querySelector('svg[data-icon="refresh"]')).not.toBeNull();
+        expect(choose.querySelector('svg[data-icon="arrowRight"]')).not.toBeNull();
+        expect(resolvedStyle(reload.parentElement!, 'bottom')).toBe('3px');
+        expect(resolvedStyle(reload.parentElement!, 'right')).toBe('4px');
+        expect(resolvedStyle(choose.parentElement!, 'top')).toBe('3px');
+        expect(resolvedStyle(choose.parentElement!, 'right')).toBe('4px');
+        expect(resolvedStyle(reload.parentElement!, 'position')).toBe('absolute');
+        expect(resolvedStyle(choose.parentElement!, 'position')).toBe('absolute');
+
+        // The field reserves the corner column on the right.
+        expect(resolvedStyle(textarea, 'padding-right')).toBe('30px');
+
         expect(textarea.getAttribute('rows')).toBe('3');
         // 3 visible rows (3 × 1.4em + 6px padding) up to 6 (6 × 1.4em + 6px).
         const styles = window.getComputedStyle(textarea);
@@ -1285,10 +1393,10 @@ describe('GenerateTextDialog message array', () => {
     });
 });
 
-// ── Generation / Accept ─────────────────────────────────────────────────────
+// ── Generation / choose ─────────────────────────────────────────────────────
 
 describe('GenerateTextDialog generation', () => {
-    it('appends each reply as a new assistant block and Accept returns the latest one', async () => {
+    it('appends each reply as a new assistant block and each block arrow chooses exactly its content', async () => {
         const samples = ['first reply', 'second reply'];
         const fetchMock = stubChatFetch({
             conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
@@ -1304,49 +1412,54 @@ describe('GenerateTextDialog generation', () => {
 
         await selectConversation();
 
-        // First generation: the request body holds the client-owned queue only
-        // (no thread id, no model when none is effective), and the reply is
-        // appended rather than shown in a separate preview.
+        // First generation: the request body holds the client-owned queue only —
+        // both seeded blocks, no thread id, no model when none is effective — and
+        // the reply is appended rather than shown in a separate preview.
         click(byTestId('generate-text-generate'));
         await flush();
 
         expect(sampleBody(fetchMock)).toEqual({
-            messages: [{ role: 'assistant', content: 'field text' }]
+            messages: [
+                { role: 'assistant', content: 'field text' },
+                { role: 'assistant', content: '' }
+            ]
         });
-        expect(contentValues()).toEqual(['field text', 'first reply']);
-        expect(roleValues()).toEqual(['assistant', 'assistant']);
+        expect(contentValues()).toEqual(['field text', '', 'first reply']);
+        expect(roleValues()).toEqual(['assistant', 'assistant', 'assistant']);
         expect(byTestId('generate-text-sessions-status')!.textContent).toBe('1 conversation loaded.');
         expect(onAccept).not.toHaveBeenCalled();
         expect(onClose).not.toHaveBeenCalled();
 
-        // Accept reports exactly the latest assistant block.
-        click(byTestId('generate-text-accept'));
+        // "→" on the reply chooses exactly that block.
+        click(byTestId('generate-text-choose-2'));
         expect(onAccept).toHaveBeenCalledTimes(1);
         expect(onAccept).toHaveBeenCalledWith('first reply');
 
         // A second generation sends the whole queue and appends another block;
-        // Accept reports the newest one.
+        // its arrow reports the newest one.
         click(byTestId('generate-text-generate'));
         await flush();
         expect(sampleBodies(fetchMock)[1]).toEqual({
             messages: [
                 { role: 'assistant', content: 'field text' },
+                { role: 'assistant', content: '' },
                 { role: 'assistant', content: 'first reply' }
             ]
         });
-        expect(contentValues()).toEqual(['field text', 'first reply', 'second reply']);
-        click(byTestId('generate-text-accept'));
+        expect(contentValues()).toEqual(['field text', '', 'first reply', 'second reply']);
+        click(byTestId('generate-text-choose-3'));
         expect(onAccept).toHaveBeenLastCalledWith('second reply');
         expect(onAccept).toHaveBeenCalledTimes(2);
     });
 
-    it('accepts an edited assistant block even before any generation', async () => {
+    it('chooses an edited block by its own arrow even before any generation', async () => {
         stubChatFetch({ conversations: () => page([]) });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
 
         setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'edited seed');
-        click(byTestId('generate-text-accept'));
+        click(byTestId('generate-text-choose-0'));
 
+        expect(onAccept).toHaveBeenCalledTimes(1);
         expect(onAccept).toHaveBeenCalledWith('edited seed');
     });
 
@@ -1366,7 +1479,7 @@ describe('GenerateTextDialog generation', () => {
             click(byTestId('generate-text-generate'));
             await flush();
 
-            const block = byTestId('generate-text-message-1')!;
+            const block = byTestId('generate-text-message-2')!;
             expect(block).not.toBeNull();
             expect(scrollIntoView).toHaveBeenCalledTimes(1);
             expect(scrollIntoView.mock.instances[0]).toBe(block);
@@ -1400,7 +1513,7 @@ describe('GenerateTextDialog generation', () => {
         const generate = byTestId<HTMLButtonElement>('generate-text-generate')!;
         expect(generate.disabled).toBe(true);
         expect(generate.textContent).toBe('Generating…');
-        expect(contentValues()).toEqual(['field text']);
+        expect(contentValues()).toEqual(['field text', '']);
 
         // A second activation while in flight must not fetch again.
         click(generate);
@@ -1412,7 +1525,7 @@ describe('GenerateTextDialog generation', () => {
         act(() => resolveSample!(jsonResponse({ message: { content: 'single reply' } })));
         await flush();
 
-        expect(contentValues()).toEqual(['field text', 'single reply']);
+        expect(contentValues()).toEqual(['field text', '', 'single reply']);
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.textContent).toBe('Generate');
     });
@@ -1457,7 +1570,7 @@ describe('GenerateTextDialog generation', () => {
         );
         await flush();
 
-        expect(contentValues()).toEqual(['edited seed']);
+        expect(contentValues()).toEqual(['edited seed', '']);
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.textContent).toBe('Generating…');
 
@@ -1472,7 +1585,7 @@ describe('GenerateTextDialog generation', () => {
         );
         await flush();
 
-        expect(contentValues()).toEqual(['edited seed', 'B reply']);
+        expect(contentValues()).toEqual(['edited seed', '', 'B reply']);
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
     });
 
@@ -1490,7 +1603,7 @@ describe('GenerateTextDialog generation', () => {
         expect(byTestId('generate-text-error')!.textContent).toBe(
             'The chat API returned an invalid generation response.'
         );
-        expect(contentValues()).toEqual(['keep this']);
+        expect(contentValues()).toEqual(['keep this', '']);
         // The seeded field text is still intact in the dialog.
         expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.value).toBe('keep this');
         expect(onAccept).not.toHaveBeenCalled();
@@ -1519,13 +1632,13 @@ describe('GenerateTextDialog generation', () => {
         await flush();
 
         expect(byTestId('generate-text-error')!.textContent).toBe('sample failed');
-        expect(contentValues()).toEqual(['field text']);
+        expect(contentValues()).toEqual(['field text', '']);
 
         // Retrying after a failure works and appends the reply.
         click(byTestId('generate-text-generate'));
         await flush();
         expect(byTestId('generate-text-error')).toBeNull();
-        expect(contentValues()).toEqual(['field text', 'recovered reply']);
+        expect(contentValues()).toEqual(['field text', '', 'recovered reply']);
     });
 });
 
@@ -1551,21 +1664,25 @@ describe('GenerateTextDialog regeneration', () => {
         await renderDialog({ initialValue: 'seed' });
         await selectConversation();
 
-        // Seed → generated one.
+        // Seed → generated one appended as block 3.
         click(byTestId('generate-text-generate'));
         await flush();
-        expect(contentValues()).toEqual(['seed', 'generated one']);
+        expect(contentValues()).toEqual(['seed', '', 'generated one']);
 
         // Add a later assistant block that must survive the regeneration.
         click(byTestId('generate-text-add-message'));
-        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-2')!, 'later block');
+        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-3')!, 'later block');
 
-        // Regenerate block 1: the payload is EXACTLY the prefix before it.
-        click(byTestId('generate-text-reload-1'));
+        // Regenerate the generated block: the payload is EXACTLY the prefix
+        // before it (both seeds).
+        click(byTestId('generate-text-reload-2'));
         await flush();
-        expect(byTestId('generate-text-regenerating')!.textContent).toBe('Regenerating message 2…');
+        expect(byTestId('generate-text-regenerating')!.textContent).toBe('Regenerating message 3…');
         expect(sampleBodies(fetchMock)[1]).toEqual({
-            messages: [{ role: 'assistant', content: 'seed' }]
+            messages: [
+                { role: 'assistant', content: 'seed' },
+                { role: 'assistant', content: '' }
+            ]
         });
 
         expect(releaseRegeneration).not.toBeNull();
@@ -1573,15 +1690,15 @@ describe('GenerateTextDialog regeneration', () => {
         await flush();
 
         expect(byTestId('generate-text-regenerating')).toBeNull();
-        expect(contentValues()).toEqual(['seed', 'regenerated one', 'later block']);
+        expect(contentValues()).toEqual(['seed', '', 'regenerated one', 'later block']);
         // Only one assistant block was rewritten, not appended.
-        expect(roleValues()).toEqual(['assistant', 'assistant', 'assistant']);
+        expect(roleValues()).toEqual(['assistant', 'assistant', 'assistant', 'assistant']);
 
         // Regenerating the first block sends an empty context.
         click(byTestId('generate-text-reload-0'));
         await flush();
         expect(sampleBodies(fetchMock)[2]).toEqual({ messages: [] });
-        expect(contentValues()).toEqual(['later reply', 'regenerated one', 'later block']);
+        expect(contentValues()).toEqual(['later reply', '', 'regenerated one', 'later block']);
     });
 
     it('does not render a regenerate control for user blocks', async () => {
@@ -1605,7 +1722,7 @@ describe('GenerateTextDialog regeneration', () => {
         await flush();
 
         expect(byTestId('generate-text-error')!.textContent).toBe('regenerate failed');
-        expect(contentValues()).toEqual(['keep me']);
+        expect(contentValues()).toEqual(['keep me', '']);
     });
 
     it('blocks a regeneration while a generation is already in flight', async () => {
@@ -1631,7 +1748,7 @@ describe('GenerateTextDialog regeneration', () => {
 
         act(() => resolveSample!(jsonResponse({ message: { content: 'single reply' } })));
         await flush();
-        expect(contentValues()).toEqual(['seed', 'single reply']);
+        expect(contentValues()).toEqual(['seed', '', 'single reply']);
     });
 });
 
@@ -1826,7 +1943,7 @@ describe('GenerateTextDialog model selection', () => {
         expect(byTestId('generate-text-conversations-title')!.textContent).toBe('Conversations (#conversation-model)');
         click(byTestId('generate-text-generate'));
         await flush();
-        expect(contentValues()).toEqual(['field text', 'early reply']);
+        expect(contentValues()).toEqual(['field text', '', 'early reply']);
         expect(sampleBody(fetchMock).model).toBe('conversation-model');
 
         // A failing reload replaces the loading state with an error + retry.
@@ -1836,7 +1953,7 @@ describe('GenerateTextDialog model selection', () => {
         expect(byTestId('generate-text-models-loading')).toBeNull();
         expect(byTestId('generate-text-models-error')!.textContent).toBe('models failed');
         // The already-appended reply survives a catalog failure.
-        expect(contentValues()).toEqual(['field text', 'early reply']);
+        expect(contentValues()).toEqual(['field text', '', 'early reply']);
 
         click(byTestId('generate-text-models-retry'));
         await flush();
@@ -1867,7 +1984,7 @@ describe('GenerateTextDialog model selection', () => {
         await flush();
 
         expect(sampleBody(fetchMock).model).toBe('manual-model');
-        expect(contentValues()).toEqual(['field text', 'manual reply']);
+        expect(contentValues()).toEqual(['field text', '', 'manual reply']);
     });
 
     it('surfaces a malformed catalog response and keeps the manual field usable', async () => {
@@ -1913,7 +2030,7 @@ describe('GenerateTextDialog model selection', () => {
         act(() => resolveSample!(jsonResponse({ message: { content: 'stale reply' } })));
         await flush();
 
-        expect(contentValues()).toEqual(['field text']);
+        expect(contentValues()).toEqual(['field text', '']);
     });
 });
 
@@ -1947,7 +2064,7 @@ describe('GenerateTextDialog stale generation invalidation', () => {
         act(() => resolveSample!(jsonResponse({ message: { content: 'stale reply' } })));
         await flush();
 
-        expect(contentValues()).toEqual(['edited while generating']);
+        expect(contentValues()).toEqual(['edited while generating', '']);
         expect(onAccept).not.toHaveBeenCalled();
     });
 
@@ -1993,7 +2110,7 @@ describe('GenerateTextDialog stale generation invalidation', () => {
         act(() => resolveSample!(jsonResponse({ message: { content: 'late stale reply' } })));
         await flush();
 
-        expect(contentValues()).toEqual(['seed']);
+        expect(contentValues()).toEqual(['seed', '']);
         expect(onAccept).not.toHaveBeenCalled();
     });
 
@@ -2016,7 +2133,7 @@ describe('GenerateTextDialog stale generation invalidation', () => {
         await selectConversation(); // newest first → s1
         click(byTestId('generate-text-generate'));
         await flush();
-        expect(contentValues()).toEqual(['seed', 'first reply']);
+        expect(contentValues()).toEqual(['seed', '', 'first reply']);
 
         // This is a chat transcript, not a one-shot preview: switching the
         // conversation keeps the blocks already in the queue.
@@ -2025,18 +2142,18 @@ describe('GenerateTextDialog stale generation invalidation', () => {
         click(byTestId('generate-text-session-option-1'));
         await flush();
         expect(byTestId<HTMLInputElement>('generate-text-session-search')!.value).toBe('Second chat');
-        expect(contentValues()).toEqual(['seed', 'first reply']);
+        expect(contentValues()).toEqual(['seed', '', 'first reply']);
 
         // A model change likewise keeps the transcript.
         await openAdvanced();
         setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'other-model');
-        expect(contentValues()).toEqual(['seed', 'first reply']);
+        expect(contentValues()).toEqual(['seed', '', 'first reply']);
 
         // Applying another root keeps the transcript too.
         setInput(byTestId<HTMLInputElement>('generate-text-api-root')!, '/');
         pressKey(byTestId('generate-text-api-root')!, 'Enter');
         await flush();
-        expect(contentValues()).toEqual(['seed', 'first reply']);
+        expect(contentValues()).toEqual(['seed', '', 'first reply']);
 
         // The next generation still sends the whole queue.
         await selectConversation();
@@ -2045,11 +2162,12 @@ describe('GenerateTextDialog stale generation invalidation', () => {
         expect(sampleBody(fetchMock)).toEqual({
             messages: [
                 { role: 'assistant', content: 'seed' },
+                { role: 'assistant', content: '' },
                 { role: 'assistant', content: 'first reply' }
             ],
             model: 'other-model'
         });
-        expect(contentValues()).toEqual(['seed', 'first reply', 'second reply']);
+        expect(contentValues()).toEqual(['seed', '', 'first reply', 'second reply']);
     });
 
     it('keeps an appended reply when a catalog retry resolves a different effective model', async () => {
@@ -2077,9 +2195,12 @@ describe('GenerateTextDialog stale generation invalidation', () => {
 
         // Generated while the catalog was unavailable: no model was sent.
         expect(sampleBodies(fetchMock)[0]).toEqual({
-            messages: [{ role: 'assistant', content: 'seed' }]
+            messages: [
+                { role: 'assistant', content: 'seed' },
+                { role: 'assistant', content: '' }
+            ]
         });
-        expect(contentValues()).toEqual(['seed', 'reply before catalog']);
+        expect(contentValues()).toEqual(['seed', '', 'reply before catalog']);
 
         // Retrying resolves a server default model; the already-appended reply
         // remains in the chat transcript.
@@ -2089,7 +2210,7 @@ describe('GenerateTextDialog stale generation invalidation', () => {
         expect(modelAttempts).toBe(2);
         expect(byTestId('generate-text-models-error')).toBeNull();
         expect(byTestId('generate-text-model-status')!.textContent).toBe('Using server default model: resolved-model');
-        expect(contentValues()).toEqual(['seed', 'reply before catalog']);
+        expect(contentValues()).toEqual(['seed', '', 'reply before catalog']);
 
         // The next generation sends the resolved model and the whole queue.
         click(byTestId('generate-text-generate'));
@@ -2097,6 +2218,7 @@ describe('GenerateTextDialog stale generation invalidation', () => {
         expect(sampleBodies(fetchMock)[1]).toEqual({
             messages: [
                 { role: 'assistant', content: 'seed' },
+                { role: 'assistant', content: '' },
                 { role: 'assistant', content: 'reply before catalog' }
             ],
             model: 'resolved-model'
@@ -2104,7 +2226,218 @@ describe('GenerateTextDialog stale generation invalidation', () => {
     });
 });
 
-// ── Dialog focus ────────────────────────────────────────────────────────────
+// ── Per-chatbox history ─────────────────────────────────────────────────────
+
+describe('GenerateTextDialog chat history', () => {
+    it('restores the saved history verbatim on open and never PUTs an untouched transcript', async () => {
+        const fetchMock = stubChatFetch({
+            conversations: () => page([]),
+            history: () =>
+                historyResponse(
+                    '7:0',
+                    [
+                        { role: 'assistant', content: 'first stored' },
+                        { role: 'assistant', content: 'second stored' },
+                        { role: 'assistant', content: 'third stored' }
+                    ],
+                    '2026-01-01T00:00:00.000Z'
+                )
+        });
+        const { onAccept } = await renderDialog({
+            initialValue: 'current field value',
+            workflowId: 'wf-1',
+            chatboxKey: '7:0'
+        });
+
+        // The history GET is the FIRST request and targets the Comfy root with
+        // the chatbox key encoded as one path segment.
+        expect(urls(fetchMock)[0]).toBe(`${HISTORY_BASE}/workflows/wf-1/chat/7%3A0`);
+        // The saved array replaces the seed verbatim (the current field value is
+        // NOT injected into a stored transcript).
+        expect(contentValues()).toEqual(['first stored', 'second stored', 'third stored']);
+        // The hydration must not clobber the server copy with a PUT.
+        expect(historyPuts(fetchMock)).toEqual([]);
+        // Restored blocks are choosable like any other.
+        expect(byTestId<HTMLButtonElement>('generate-text-choose-2')!.disabled).toBe(false);
+        click(byTestId('generate-text-choose-2'));
+        expect(onAccept).toHaveBeenCalledTimes(1);
+        expect(onAccept).toHaveBeenCalledWith('third stored');
+    });
+
+    it('debounces one PUT with the full array and flushes a pending save before choosing', async () => {
+        vi.useFakeTimers();
+        const fetchMock = stubChatFetch({
+            conversations: () => page([]),
+            history: (_url, init) =>
+                init.method === 'PUT'
+                    ? historyResponse(
+                          '7:0',
+                          (
+                              JSON.parse(String(init.body)) as {
+                                  messages: Array<{ role: 'assistant' | 'user'; content: string }>;
+                              }
+                          ).messages,
+                          'saved'
+                      )
+                    : historyResponse('7:0', [], null)
+        });
+        const { onAccept } = await renderDialog({
+            initialValue: 'seed',
+            workflowId: 'wf-1',
+            chatboxKey: '7:0'
+        });
+
+        // The initial two-block seed is the baseline, not an edit.
+        expect(historyPuts(fetchMock)).toEqual([]);
+
+        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'edited seed');
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+        // Still inside the debounce window: nothing has been saved.
+        expect(historyPuts(fetchMock)).toEqual([]);
+
+        act(() => {
+            vi.advanceTimersByTime(CHAT_HISTORY_SAVE_DELAY_MS);
+        });
+        await flush();
+        expect(historyPuts(fetchMock)).toEqual([
+            {
+                messages: [
+                    { role: 'assistant', content: 'edited seed' },
+                    { role: 'assistant', content: '' }
+                ]
+            }
+        ]);
+
+        // A choose within the debounce window awaits the flushed save before
+        // invoking the parent (whose revision refetch must see the new array).
+        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-1')!, 'typed block');
+        click(byTestId('generate-text-choose-1'));
+        expect(onAccept).not.toHaveBeenCalled();
+        await flush();
+        expect(onAccept).toHaveBeenCalledWith('typed block');
+
+        expect(historyPuts(fetchMock)).toHaveLength(2);
+        expect(historyPuts(fetchMock)[1]).toEqual({
+            messages: [
+                { role: 'assistant', content: 'edited seed' },
+                { role: 'assistant', content: 'typed block' }
+            ]
+        });
+    });
+
+    it('surfaces a failed history read without blocking generation and disables saving', async () => {
+        vi.useFakeTimers();
+        const fetchMock = stubChatFetch({
+            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
+            history: () => jsonResponse({ error: 'history down' }, 503),
+            sample: () => jsonResponse({ message: { content: 'still generated' } })
+        });
+        await renderDialog({ initialValue: 'seed', workflowId: 'wf-1', chatboxKey: '7:0' });
+
+        expect(byTestId('generate-text-history-error')!.textContent).toBe(
+            'Chat history could not be loaded: history down'
+        );
+        expect(byTestId('generate-text-history-error')!.getAttribute('role')).toBe('alert');
+
+        // Generation is unaffected by the history failure.
+        await selectConversation();
+        click(byTestId('generate-text-generate'));
+        await flush();
+        expect(contentValues()).toEqual(['seed', '', 'still generated']);
+
+        // No PUT is attempted after a failed read (the seed must not overwrite
+        // a history the server may still hold).
+        act(() => {
+            vi.advanceTimersByTime(CHAT_HISTORY_SAVE_DELAY_MS);
+        });
+        await flush();
+        expect(historyPuts(fetchMock)).toEqual([]);
+    });
+
+    it('surfaces a failed save without dropping the edited transcript', async () => {
+        vi.useFakeTimers();
+        const fetchMock = stubChatFetch({
+            conversations: () => page([]),
+            history: (_url, init) =>
+                init.method === 'PUT'
+                    ? jsonResponse({ error: 'save denied' }, 503)
+                    : historyResponse('7:0', [], null)
+        });
+        await renderDialog({ initialValue: 'seed', workflowId: 'wf-1', chatboxKey: '7:0' });
+
+        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'local edit');
+        act(() => {
+            vi.advanceTimersByTime(CHAT_HISTORY_SAVE_DELAY_MS);
+        });
+        await flush();
+
+        expect(historyPuts(fetchMock)).toHaveLength(1);
+        expect(byTestId('generate-text-history-error')!.textContent).toBe(
+            'Chat history could not be saved: save denied'
+        );
+        // The local transcript keeps the edit; only persistence failed.
+        expect(contentValues()).toEqual(['local edit', '']);
+    });
+
+    it('saves an edit typed while the initial history read is still in flight', async () => {
+        vi.useFakeTimers();
+        let releaseHistory: ((response: Response) => void) | null = null;
+        const fetchMock = stubChatFetch({
+            conversations: () => page([]),
+            history: (_url, init) =>
+                init.method === 'PUT'
+                    ? historyResponse(
+                          '7:0',
+                          (
+                              JSON.parse(String(init.body)) as {
+                                  messages: Array<{ role: 'assistant' | 'user'; content: string }>;
+                              }
+                          ).messages,
+                          'saved'
+                      )
+                    : new Promise<Response>((resolve) => {
+                          releaseHistory = resolve;
+                      })
+        });
+        await renderDialog({ initialValue: 'seed', workflowId: 'wf-1', chatboxKey: '7:0' });
+
+        // The GET is unresolved; this is still the two-block seed.
+        expect(contentValues()).toEqual(['seed', '']);
+
+        // The user types while the read is in flight. The baseline must remain
+        // the MOUNT-TIME seed (not this edited snapshot).
+        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'typed during load');
+        await act(async () => {
+            await Promise.resolve();
+            await Promise.resolve();
+        });
+        expect(historyPuts(fetchMock)).toEqual([]);
+
+        // The read resolves empty; the edit survives and is a real change
+        // against the seed, so the debounce PUTs it.
+        expect(releaseHistory).not.toBeNull();
+        act(() => releaseHistory!(historyResponse('7:0', [], null)));
+        await flush();
+        expect(contentValues()).toEqual(['typed during load', '']);
+        expect(historyPuts(fetchMock)).toEqual([]);
+
+        act(() => {
+            vi.advanceTimersByTime(CHAT_HISTORY_SAVE_DELAY_MS);
+        });
+        await flush();
+        expect(historyPuts(fetchMock)).toEqual([
+            {
+                messages: [
+                    { role: 'assistant', content: 'typed during load' },
+                    { role: 'assistant', content: '' }
+                ]
+            }
+        ]);
+    });
+});
 
 describe('GenerateTextDialog focus', () => {
     it('focuses the panel on open, contains Tab, and restores the trigger on close', async () => {
@@ -2128,13 +2461,14 @@ describe('GenerateTextDialog focus', () => {
         expect(panel.getAttribute('role')).toBe('dialog');
         expect(document.activeElement).toBe(panel);
 
-        // First/last enabled focusables: the header close control and the
-        // footer Accept (Generate is disabled until a target exists).
+        // First/last enabled focusables: the header close control and the "+"
+        // add-message button (Generate is disabled until a target exists; blank
+        // blocks cannot be chosen).
         const close = container.querySelector<HTMLButtonElement>('[aria-label="Close text generation dialog"]')!;
-        const accept = byTestId<HTMLButtonElement>('generate-text-accept')!;
+        const add = byTestId<HTMLButtonElement>('generate-text-add-message')!;
 
-        act(() => accept.focus());
-        pressKey(accept, 'Tab');
+        act(() => add.focus());
+        pressKey(add, 'Tab');
         expect(document.activeElement).toBe(close);
 
         act(() => close.focus());
@@ -2148,7 +2482,7 @@ describe('GenerateTextDialog focus', () => {
                 })
             )
         );
-        expect(document.activeElement).toBe(accept);
+        expect(document.activeElement).toBe(add);
 
         // Unmounting the (parent-owned) dialog returns focus to its trigger.
         act(() => root.render(null));

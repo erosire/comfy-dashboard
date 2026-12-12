@@ -1,13 +1,26 @@
 // GenerateTextDialog — chat-style model-assisted text generation for one
 // workflow widget value.
 //
-// WHAT IT DOES: the dialog is seeded with the widget's CURRENT value as the first
-// assistant block of a client-owned message queue. It lets the user search the
-// available conversations, edit the outgoing message array (user/assistant
-// toggle, add/remove), send the queue and append the model's reply as a NEW
-// assistant block (chat-style), regenerate any single assistant block in place,
-// and Accept the latest assistant block back into the original widget value.
+// WHAT IT DOES: the dialog is seeded with TWO assistant blocks — the widget's
+// CURRENT value first, an empty block second for whatever the user wants to
+// type. It lets the user search the available conversations, edit the outgoing
+// message array (Assistant/User toggle, add/remove), send the queue and append
+// the model's reply as a NEW assistant block (chat-style), regenerate any
+// single assistant block in place, and CHOOSE any block with its per-block "→"
+// button — which writes exactly that block's content into the widget and
+// closes. The footer only carries Generate; there is no global Accept button.
 // Close, backdrop and Escape never touch the field.
+//
+// PERSISTED HISTORY: the full message array is stored per chatbox on the Comfy
+// service (`/v1/comfy/workflows/:id/chat/:chatboxKey`) and restored verbatim
+// on reopen, so a reopened dialog continues the conversation instead of
+// resetting to the current widget value. The dialog loads once on open; a
+// history failure is non-blocking (generation still works, a small status line
+// explains) and disables saving so a failed read can never clobber the stored
+// array. After the load settles, edits are PUT with a ~500ms debounce; choosing
+// a block or closing flushes AND AWAITS the pending save before invoking the
+// parent (which then refetches revisions). The very first seed is never PUT —
+// only a real edit saves.
 //
 // IMMEDIATE EFFECTS: there is no Apply or "Use conversation model" button. The
 // API root commits on blur/Enter, the model picker commits the moment a model is
@@ -50,13 +63,18 @@
 //
 // Cross-references:
 //   - api/chat.ts                    — root/model storage, paging, catalog, sample
-//   - WidgetValueEditor.tsx          — the wand action that opens this dialog
-//   - CopyableTextarea.tsx           — the copy/wand corner cluster
+//   - api/chatHistory.ts             — per-chatbox GET/PUT (workflow id + key)
+//   - WidgetValueEditor.tsx          — the wand action, chatbox key and revisions
+//   - CopyableTextarea.tsx           — the copy/wand corner controls
 //   - PreferencesDialog.tsx          — dialog layout/button conventions mirrored here
 //   - packages/loadscript/chat/      — chat UI + the prefix-only regenerate rule
+//   - packages/typecrate/comfy/      — the server side of the chat-history routes
 
 import React from 'react';
 import { styledComponent } from '@presource/react';
+// Refresh (regenerate, inside the message box bottom-right) and arrow-right
+// (choose this block, inside the message box top-right) glyphs.
+import { ArrowRightIcon, RefreshIcon } from '@rightless/icons';
 import {
     CHAT_ASSISTANT_PORT,
     chatAssistantRootProblem,
@@ -64,6 +82,7 @@ import {
     displayChatAssistantRoot,
     fetchChatAssistantHealth,
     fetchChatConversations,
+    fetchChatHistory,
     fetchChatModelCatalog,
     isGenericHarnessChatRoot,
     isReservedGenericHarnessPortRoot,
@@ -73,14 +92,17 @@ import {
     readStoredChatAssistantModel,
     resolveChatAssistantRoot,
     sampleChatResponse,
+    saveChatHistory,
     type ChatConversationSummary,
+    type ChatHistoryMessage,
     type ChatMessageInput,
     type ChatModelCatalog,
     type ChatSampleResponse
 } from '../../../api';
+import { resolveBaseUrl } from '../../../config';
 import { theme } from '../../../styles';
 import { AutoGrowTextarea, type AutoGrowTextareaProps } from './AutoGrowTextarea';
-import { Btn, BtnPrimary } from './ui';
+import { Btn } from './ui';
 
 // ── Layout styles ────────────────────────────────────────────────────────────
 // All panel/layout CSS lives in styled components so the JSX stays about state
@@ -165,8 +187,8 @@ const GenerateClose = styledComponent('button', {
     cursor: 'pointer'
 }) as unknown as React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>>;
 
-// The body scrolls while the header and action footer stay fixed, so the
-// message array can grow without pushing Accept off-screen.
+// The body scrolls while the header and footer stay fixed, so the message array
+// can grow without pushing the Generate action off-screen.
 const GenerateScroll = styledComponent('div', {
     flex: '1 1 auto',
     minHeight: 0,
@@ -366,9 +388,10 @@ const GenerateMessageRow = styledComponent('div', {
     gap: 6
 });
 
-// The left rail stacks the role toggle over the per-message actions, so the
-// remove (×) and regenerate (↻) controls sit UNDER "User"/"Assistant" instead
-// of taking a column from the writing area.
+// The left rail stacks the role label over the remove (×) control. The
+// regenerate (↻) and choose (→) actions live INSIDE the message box corners
+// (bottom-right and top-right), mirroring the field's copy/wand placement
+// instead of taking a second rail column.
 const GenerateMessageSide = styledComponent('div', {
     display: 'flex',
     flexDirection: 'column',
@@ -382,6 +405,34 @@ const GenerateMessageActions = styledComponent('div', {
     display: 'flex',
     flexDirection: 'row',
     gap: 4
+});
+
+// The positioned shell for the in-box corner controls: "→" chooses the block
+// (top-right) and "↻" regenerates it (bottom-right). The textarea stays a flex
+// child so it fills the row exactly like before.
+const GenerateMessageShell = styledComponent('div', {
+    position: 'relative',
+    display: 'flex',
+    flex: '1 1 auto',
+    minWidth: 0
+});
+
+// Per-block "choose this block" control — top-right, like the field's copy.
+const GenerateMessageChoose = styledComponent('div', {
+    position: 'absolute',
+    top: 3,
+    right: 4,
+    zIndex: 1,
+    display: 'flex'
+});
+
+// Regenerate control — bottom-right inside the box, like the field's wand.
+const GenerateMessageRefresh = styledComponent('div', {
+    position: 'absolute',
+    bottom: 3,
+    right: 4,
+    zIndex: 1,
+    display: 'flex'
 });
 
 const GenerateRoleToggle = styledComponent('button', {
@@ -400,13 +451,15 @@ const GenerateRoleToggle = styledComponent('button', {
 }) as unknown as React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>>;
 
 // The message field reuses AutoGrowTextarea so long prompts stay readable;
-// minRows/maxRows reserve three lines and cap one message at six.
+// minRows/maxRows reserve three lines and cap one message at six. The right
+// padding reserves the corner column for the in-box "→" (top) and "↻" (bottom)
+// controls, exactly like the field's copy/wand reserve.
 const GenerateMessageTextarea = styledComponent(AutoGrowTextarea, {
     display: 'block',
     flex: '1 1 auto',
     width: 'auto',
     minWidth: 0,
-    padding: '3px 6px',
+    padding: '3px 30px 3px 6px',
     boxSizing: 'border-box' as const,
     overflowY: 'auto' as const,
     fontFamily: theme.fontMono,
@@ -464,8 +517,23 @@ const GenerateActions = styledComponent('div', {
 /** Human message for any thrown value (fetch failures are plain Errors). */
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** One assistant block: the field value is the starting point of the chat. */
-const initialChatMessages = (value: string): ChatMessageInput[] => [{ role: 'assistant', content: value }];
+/** Two assistant blocks: the field value first, then an empty typing block. */
+const initialChatMessages = (value: string): ChatMessageInput[] => [
+    // Block 1: the widget's current prompt (the "revisions" baseline).
+    { role: 'assistant', content: value },
+    // Block 2: empty, for whatever the user wants to type next.
+    { role: 'assistant', content: '' }
+];
+
+/**
+ * Debounce for the per-chatbox PUT. Long enough that typing does not fetch on
+ * every keystroke; short enough that closing the dialog normally flushes
+ * instantly (the close/choose handlers also force a save).
+ */
+export const CHAT_HISTORY_SAVE_DELAY_MS = 500;
+
+/** Stable comparison key for "has the message array changed since the last save". */
+const serializeMessages = (messages: ChatMessageInput[]): string => JSON.stringify(messages);
 
 /** Capitalized display label for the two-state role toggle. */
 const roleLabel = (role: ChatMessageInput['role']): string => (role === 'assistant' ? 'Assistant' : 'User');
@@ -510,13 +578,35 @@ type ModelOption = { value: string; label: string };
 export type GenerateTextDialogProps = {
     /** The widget's current value, copied into the initial assistant block. */
     initialValue: string;
-    /** Accept: the caller writes exactly this content into the widget. */
+    /** Choose: the caller writes exactly this block's content into the widget. */
     onAccept: (content: string) => void;
     /** Close, backdrop or Escape: the caller changes nothing. */
     onClose: () => void;
+    /**
+     * Saved workflow id owning this chatbox's persisted history. Absent for an
+     * unsaved draft (or a standalone dialog render): no GET/PUT is attempted and
+     * the dialog behaves like the old in-memory one.
+     */
+    workflowId?: string;
+    /** Chatbox key `${node.id}:${widget.index}` — one history per widget box. */
+    chatboxKey?: string;
+    /** Comfy API root for the history routes; defaults to `resolveBaseUrl()`. */
+    historyBaseUrl?: string;
 };
 
-export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialValue, onAccept, onClose }) => {
+export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
+    initialValue,
+    onAccept,
+    onClose,
+    workflowId,
+    chatboxKey,
+    historyBaseUrl
+}) => {
+    // Persistence needs the full identity; a missing piece degrades cleanly to
+    // the in-memory dialog (no fetch, no save, no error line).
+    const persistenceEnabled = workflowId !== undefined && chatboxKey !== undefined;
+    const historyRoot = historyBaseUrl ?? resolveBaseUrl();
+
     // Unique DOM id prefix for the combobox/listbox relationships. Colons are
     // stripped because useId's raw form is awkward in CSS selectors.
     const baseId = React.useId().replace(/:/g, '');
@@ -570,15 +660,45 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
     const [modelListOpen, setModelListOpen] = React.useState(false);
     const [modelActiveIndex, setModelActiveIndex] = React.useState(0);
 
-    // The client-owned outgoing array. Started with the field value in one
-    // assistant block; every later edit is local until Accept.
-    const [messages, setMessages] = React.useState<ChatMessageInput[]>(() => initialChatMessages(initialValue));
+    // The client-owned outgoing array. Started with the field value in the
+    // first of two assistant blocks; every later edit is local until a block is
+    // chosen. A saved history (when one exists) replaces this seed verbatim on
+    // load. `seedRef` keeps the EXACT mount-time seed so a slow no-history GET
+    // baselines against what the server last saw, not against edits the user
+    // typed while that read was in flight (those must remain pending saves).
+    const seedRef = React.useRef<ChatMessageInput[] | null>(null);
+    if (seedRef.current === null) seedRef.current = initialChatMessages(initialValue);
+    const [messages, setMessages] = React.useState<ChatMessageInput[]>(() => seedRef.current!);
     const [generating, setGenerating] = React.useState(false);
     const [regeneratingIndex, setRegeneratingIndex] = React.useState<number | null>(null);
     // Errors are provider failures (red); notices are neutral outcomes such as
     // a user cancellation, which is not an error the server produced.
     const [generationError, setGenerationError] = React.useState('');
     const [generationNotice, setGenerationNotice] = React.useState('');
+
+    // Per-chatbox persistence state. `historyLoaded` flips true only after a
+    // successful GET settles; `historyError` is the non-blocking status line.
+    // `lastPersistedRef` is the serialized array the server already has (or the
+    // untouched seed), so the hydrating setMessages and the initial seed never
+    // emit a PUT — only a real edit does. `historySavePromise` is the in-flight
+    // PUT (if any) so choose/close can await the flushed write before the
+    // parent refetches revisions.
+    const [historyLoaded, setHistoryLoaded] = React.useState(false);
+    const [historyError, setHistoryError] = React.useState('');
+    const historyLoadedRef = React.useRef(false);
+    const lastPersistedRef = React.useRef<string | null>(null);
+    const historySavePromise = React.useRef<Promise<void> | null>(null);
+    const historySaveTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+    const historySaveGeneration = React.useRef(0);
+    const historyAbort = React.useRef<AbortController | null>(null);
+    const historyLoadEpoch = React.useRef(0);
+    // The flush handlers (close/choose) read the newest array synchronously;
+    // React state alone can lag one render behind a just-typed edit.
+    const messagesRef = React.useRef(messages);
+    messagesRef.current = messages;
+    // A choose/close flush may await the PUT; a second activation (double
+    // click, close button plus Escape) must not invoke the parent twice.
+    const finishingRef = React.useRef(false);
 
     // Guards: request ids keep a late response from an older root from
     // painting, abort controllers let unmount/replacement cancel fetches, and
@@ -607,7 +727,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
 
     // Dialog focus management (a bounded modal contract):
     //   - remember the trigger before the panel grabs initial focus, and
-    //     restore it on unmount (Close/Accept/backdrop/Escape all unmount);
+    //     restore it on unmount (Close/choose/backdrop/Escape all unmount);
     //   - the panel contains Tab/Shift+Tab;
     //   - the panel itself is the deliberate initial target: the previous root
     //     input is now collapsed, so focusing it would be invisible.
@@ -631,8 +751,152 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
             conversationsAbort.current?.abort();
             modelsAbort.current?.abort();
             generateAbort.current?.abort();
+            // A history read is meaningless after close; a pending debounced
+            // save is dropped too (close/choose flush it explicitly BEFORE
+            // unmounting, so this only discards an already-served timer).
+            historyLoadEpoch.current += 1;
+            historyAbort.current?.abort();
+            if (historySaveTimer.current !== null) {
+                clearTimeout(historySaveTimer.current);
+                historySaveTimer.current = null;
+            }
         };
     }, []);
+
+    // ── Persisted chat history ──────────────────────────────────────────────
+    // Load once per dialog open. The epoch guards an answer from a superseded
+    // load (StrictMode replay / identity change) and the mounted ref guards a
+    // late answer after close. A failure is NON-blocking: generation still
+    // works, the status line explains, and saving stays disabled so the seed
+    // can never overwrite a history the server might still hold.
+    React.useEffect(() => {
+        if (!persistenceEnabled) return;
+        const epoch = ++historyLoadEpoch.current;
+        const controller = new AbortController();
+        historyAbort.current?.abort();
+        historyAbort.current = controller;
+
+        const load = async () => {
+            try {
+                const history = await fetchChatHistory(historyRoot, workflowId!, chatboxKey!, {
+                    signal: controller.signal
+                });
+                if (!mountedRef.current || epoch !== historyLoadEpoch.current) return;
+                const restored: ChatHistoryMessage[] = history.messages;
+                if (restored.length > 0) {
+                    // Restore the server array VERBATIM; recording its serialized
+                    // form makes the hydrating render compare equal (no PUT).
+                    lastPersistedRef.current = serializeMessages(restored);
+                    messagesRef.current = restored;
+                    setMessages(restored);
+                } else {
+                    // No saved history → keep the current blocks and baseline to
+                    // the MOUNT-TIME seed. An edit typed while this GET was in
+                    // flight therefore differs from the baseline and is saved
+                    // by the debounce instead of being silently adopted.
+                    lastPersistedRef.current = serializeMessages(seedRef.current!);
+                }
+                historyLoadedRef.current = true;
+                setHistoryLoaded(true);
+                setHistoryError('');
+            } catch (error) {
+                if (!mountedRef.current || epoch !== historyLoadEpoch.current) return;
+                if (controller.signal.aborted) return;
+                historyLoadedRef.current = false;
+                setHistoryError(`Chat history could not be loaded: ${errorText(error)}`);
+            } finally {
+                if (historyAbort.current === controller) historyAbort.current = null;
+            }
+        };
+        void load();
+
+        return () => {
+            // A setup replay or unmount invalidates the continuation; a fresh
+            // setup (if any) bumps the epoch and starts a clean read.
+            controller.abort();
+        };
+    }, [chatboxKey, historyRoot, persistenceEnabled, workflowId]);
+
+    /** Drop a pending debounce timer (flush/close/unmount). */
+    const clearHistoryTimer = React.useCallback(() => {
+        if (historySaveTimer.current !== null) {
+            clearTimeout(historySaveTimer.current);
+            historySaveTimer.current = null;
+        }
+    }, []);
+
+    /**
+     * Flush the latest array to the server. Returns null when persistence is
+     * disabled, the history never loaded, or the current baseline is already
+     * stored AND no write is in flight. When the baseline is current but its
+     * PUT is still pending, that SAME promise is returned so choose/close can
+     * await it. Every returned promise ALWAYS resolves — choose/close must
+     * proceed even when the save failed.
+     *
+     * Only a SUCCESSFUL load enables this, so a failed read can never clobber
+     * the stored history with the local seed.
+     */
+    const saveHistoryNow = React.useCallback((): Promise<void> | null => {
+        clearHistoryTimer();
+        if (!persistenceEnabled || !historyLoadedRef.current) return null;
+        const payload = messagesRef.current;
+        const serialized = serializeMessages(payload);
+        if (serialized === lastPersistedRef.current) {
+            // The baseline is current; if a PUT for it is still in flight, the
+            // caller must await that write before triggering a refetch.
+            return historySavePromise.current;
+        }
+        const generation = ++historySaveGeneration.current;
+        // Record the optimistic baseline so two flush calls in one tick (choose
+        // then close) do not PUT the same array twice.
+        lastPersistedRef.current = serialized;
+        // SERIALIZE writes: a flush must start only after the previous PUT
+        // settles, otherwise an older request could reach the store last and
+        // overwrite the newer array the parent is about to read back.
+        const previous = historySavePromise.current ?? Promise.resolve();
+        const promise = previous
+            .then(() => saveChatHistory(historyRoot, workflowId!, chatboxKey!, payload))
+            .then(
+                () => {
+                    if (!mountedRef.current || generation !== historySaveGeneration.current) return;
+                    // Keep the baseline honest for the newest write and clear a
+                    // previous save-failure line (a load failure cannot reach
+                    // here — saving stays disabled).
+                    lastPersistedRef.current = serialized;
+                    setHistoryError('');
+                },
+                (error) => {
+                    if (!mountedRef.current || generation !== historySaveGeneration.current) return;
+                    // Forgetting the baseline makes the next edit/flush retry the write.
+                    lastPersistedRef.current = null;
+                    setHistoryError(`Chat history could not be saved: ${errorText(error)}`);
+                }
+            );
+        historySavePromise.current = promise;
+        // Clear the in-flight marker when THIS save settles and is still the
+        // newest attempt (an older settle must not hide a newer PUT).
+        void promise.then(() => {
+            if (generation === historySaveGeneration.current && historySavePromise.current === promise) {
+                historySavePromise.current = null;
+            }
+        });
+        return promise;
+    }, [chatboxKey, clearHistoryTimer, historyRoot, persistenceEnabled, workflowId]);
+
+    // Debounced write after any real message change (content edit, role
+    // toggle, add/remove, generation/regeneration result). The seed and the
+    // restored snapshot compare equal to the baseline and never emit a PUT.
+    React.useEffect(() => {
+        if (!persistenceEnabled || !historyLoaded) return;
+        if (serializeMessages(messages) === lastPersistedRef.current) return;
+        clearHistoryTimer();
+        historySaveTimer.current = setTimeout(() => {
+            historySaveTimer.current = null;
+            void saveHistoryNow();
+        }, CHAT_HISTORY_SAVE_DELAY_MS);
+        return clearHistoryTimer;
+    }, [clearHistoryTimer, historyLoaded, messages, persistenceEnabled, saveHistoryNow]);
+
 
     // Capture the trigger once (a StrictMode replay must not overwrite it with
     // the dialog's own focused panel on the second setup).
@@ -1347,21 +1611,39 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
     const generate = () => requestGeneration('append');
     const regenerate = (index: number) => requestGeneration('regenerate', index);
 
-    // Accept is the ONLY write path: exactly the latest nonblank assistant
-    // block, nothing else. The caller owns closing the dialog after writing.
-    const acceptedContent = React.useMemo(() => {
-        for (let index = messages.length - 1; index >= 0; index -= 1) {
-            const message = messages[index];
-            if (message.role === 'assistant' && message.content.trim().length > 0) {
-                return message.content;
-            }
+    // Choosing a block is the ONLY write path: exactly that block's content,
+    // then close (the caller writes the widget). Any pending history save is
+    // FLUSHED AND AWAITED first so the parent's revision refetch can never read
+    // the old array; a failed save still lets the choose proceed. Blank blocks
+    // are unselectable — their arrow is disabled.
+    const finishWithHistoryFlush = (action: () => void) => {
+        if (finishingRef.current) return;
+        finishingRef.current = true;
+        const pending = saveHistoryNow();
+        // The guard covers the awaited window only: after the action runs the
+        // dialog is normally unmounted, but a non-unmounting harness (or a
+        // future caller) may legitimately finish again.
+        const run = () => {
+            finishingRef.current = false;
+            action();
+        };
+        if (pending === null) {
+            run();
+            return;
         }
-        return '';
-    }, [messages]);
+        void pending.then(run);
+    };
 
-    const accept = () => {
-        if (acceptedContent.length === 0) return;
-        onAccept(acceptedContent);
+    const chooseBlock = (index: number) => {
+        const message = messagesRef.current[index];
+        if (message === undefined || message.content.trim().length === 0) return;
+        finishWithHistoryFlush(() => onAccept(message.content));
+    };
+
+    // Close/backdrop/Escape: flush (and await) a pending history save but never
+    // write the widget. Errors do not block closing.
+    const requestClose = () => {
+        finishWithHistoryFlush(onClose);
     };
 
     // A selected conversation is the whole generation prerequisite: the server
@@ -1381,7 +1663,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
         <GenerateOverlay
             role="presentation"
             data-testid="generate-text-dialog"
-            onClick={onClose}
+            onClick={requestClose}
             onKeyDown={(event) => {
                 // Escape is scoped: while either suggestion list is open it only
                 // closes that list (the inputs also stop the event), and closed
@@ -1395,7 +1677,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
                         setModelQuery('');
                         return;
                     }
-                    onClose();
+                    requestClose();
                 }
             }}
         >
@@ -1415,7 +1697,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
                         type="button"
                         aria-label="Close text generation dialog"
                         title="Close — the field is not changed"
-                        onClick={onClose}
+                        onClick={requestClose}
                     >
                         ×
                     </GenerateClose>
@@ -1714,8 +1996,14 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
                     </GenerateSection>
 
                     {/* ── Client-owned message queue ────────────────── */}
+                    {/* No section heading: each row is labeled Assistant/User by
+                        its own left-rail toggle (label, × remove). */}
                     <GenerateSection>
-                        <GenerateSectionTitle>Messages</GenerateSectionTitle>
+                        {historyError && (
+                            <GenerateStatus tone="error" role="alert" data-testid="generate-text-history-error">
+                                {historyError}
+                            </GenerateStatus>
+                        )}
                         {messages.map((message, index) => (
                             <GenerateMessageRow key={`message-${index}`} data-testid={`generate-text-message-${index}`}>
                                 <GenerateMessageSide data-testid={`generate-text-side-${index}`}>
@@ -1730,6 +2018,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
                                         {roleLabel(message.role)}
                                     </GenerateRoleToggle>
                                     <GenerateMessageActions>
+                                        {/* The × remove control stays on the LEFT rail. */}
                                         <GenerateMessageAction
                                             type="button"
                                             aria-label={`Remove message ${index + 1}`}
@@ -1739,7 +2028,39 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
                                         >
                                             ×
                                         </GenerateMessageAction>
-                                        {message.role === 'assistant' && (
+                                    </GenerateMessageActions>
+                                </GenerateMessageSide>
+                                <GenerateMessageShell>
+                                    <GenerateMessageTextarea
+                                        rows={3}
+                                        minRows={3}
+                                        maxRows={6}
+                                        value={message.content}
+                                        aria-label={`${roleLabel(message.role)} block ${index + 1} content`}
+                                        placeholder={`${roleLabel(message.role)} block ${index + 1} content`}
+                                        onChange={(event) => updateMessage(index, { content: event.target.value })}
+                                        data-testid={`generate-text-content-${index}`}
+                                    />
+                                    {/* "→" chooses exactly THIS block (top-right
+                                        corner): its content is written into the
+                                        widget and the dialog closes. Blank blocks
+                                        cannot be chosen. */}
+                                    <GenerateMessageChoose>
+                                        <GenerateMessageAction
+                                            type="button"
+                                            aria-label={`Choose ${roleLabel(message.role).toLowerCase()} block ${index + 1}`}
+                                            title="Choose this block — writes it into the field and closes"
+                                            disabled={message.content.trim().length === 0}
+                                            onClick={() => chooseBlock(index)}
+                                            data-testid={`generate-text-choose-${index}`}
+                                        >
+                                            <ArrowRightIcon size={12} />
+                                        </GenerateMessageAction>
+                                    </GenerateMessageChoose>
+                                    {/* "↻" regenerates this assistant block (bottom-
+                                        right corner, inside the box). */}
+                                    {message.role === 'assistant' && (
+                                        <GenerateMessageRefresh>
                                             <GenerateMessageAction
                                                 type="button"
                                                 aria-label={`Regenerate message ${index + 1}`}
@@ -1748,21 +2069,11 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
                                                 onClick={() => void regenerate(index)}
                                                 data-testid={`generate-text-reload-${index}`}
                                             >
-                                                ↻
+                                                <RefreshIcon size={12} />
                                             </GenerateMessageAction>
-                                        )}
-                                    </GenerateMessageActions>
-                                </GenerateMessageSide>
-                                <GenerateMessageTextarea
-                                    rows={3}
-                                    minRows={3}
-                                    maxRows={6}
-                                    value={message.content}
-                                    aria-label={`Message ${index + 1} content`}
-                                    placeholder="Message content"
-                                    onChange={(event) => updateMessage(index, { content: event.target.value })}
-                                    data-testid={`generate-text-content-${index}`}
-                                />
+                                        </GenerateMessageRefresh>
+                                    )}
+                                </GenerateMessageShell>
                             </GenerateMessageRow>
                         ))}
                         <GenerateAddRow>
@@ -1810,16 +2121,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({ initialV
                     >
                         {generating ? 'Generating…' : 'Generate'}
                     </Btn>
-                    <BtnPrimary
-                        type="button"
-                        className="sg-primary"
-                        onClick={accept}
-                        disabled={acceptedContent.length === 0}
-                        title="Write the latest assistant block into the widget value"
-                        data-testid="generate-text-accept"
-                    >
-                        Accept
-                    </BtnPrimary>
                 </GenerateActions>
             </GeneratePanel>
         </GenerateOverlay>

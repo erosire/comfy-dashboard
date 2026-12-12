@@ -125,6 +125,10 @@ export type PromptFieldsPaneProps = {
     inputFields: Set<string>;
     /** Toggle a field's Input marking (persisted via Save). */
     toggleInputField: (node: UINode, widgetIdx: number) => void;
+    /** Saved workflow id — enables per-chatbox chat history (absent for drafts). */
+    workflowId?: string;
+    /** Comfy API root used for chat-history requests. */
+    historyBaseUrl?: string;
 };
 
 export const PromptFieldsPane: React.FC<PromptFieldsPaneProps> = ({
@@ -134,7 +138,9 @@ export const PromptFieldsPane: React.FC<PromptFieldsPaneProps> = ({
     updatePromptFieldLabel,
     updateNodeWidget,
     inputFields,
-    toggleInputField
+    toggleInputField,
+    workflowId,
+    historyBaseUrl
 }) => (
     <div data-testid="prompt-tab-pane">
         {entries.length === 0 ? (
@@ -205,6 +211,8 @@ export const PromptFieldsPane: React.FC<PromptFieldsPaneProps> = ({
                                         minRows={4}
                                         previewDataUri
                                         testId={`prompt-widget-${key}`}
+                                        workflowId={workflowId}
+                                        historyBaseUrl={historyBaseUrl}
                                     />
                                 </PromptFieldBody>
                             </NodeInputs>

@@ -15,14 +15,13 @@
 // when the field is empty.
 //
 // GENERATION ACTION: fields that qualify for model-assisted generation pass
-// `onGenerate`; a wand icon button then sits immediately ABOVE the copy button
-// in the SAME absolutely-positioned, vertically stacked corner cluster (one
-// parent, alignItems: center, identical dimensions). It is icon-only — the
-// accessible name lives on the button via `generateLabel`. The textarea's
-// reserved padding accounts for the controls; copy-only fields keep the
-// original single-button layout and padding. `@rightless/icons` has no wand
-// export, so a small local SVG follows the PasteGlyph precedent instead of
-// adding a dependency for one icon.
+// `onGenerate`; a wand icon button then sits at the field's BOTTOM-RIGHT
+// corner — the copy control keeps the TOP-RIGHT corner, so the two actions
+// never share a column. It is icon-only — the accessible name lives on the
+// button via `generateLabel`. The textarea's reserved padding accounts for the
+// controls; copy-only fields keep the original single-button layout and
+// padding. `@rightless/icons` has no wand export, so a small local SVG follows
+// the PasteGlyph precedent instead of adding a dependency for one icon.
 
 import React from 'react';
 import styled from '@emotion/styled';
@@ -88,14 +87,15 @@ export const COPY_FEEDBACK_MS = 1000;
 const COPY_RESERVED_RIGHT = 40;
 
 /**
- * Right padding when the wand and copy buttons share the corner. The pair is
- * stacked vertically, so the cluster is only one 20px button wide; the wider
- * reserve keeps the field's text clear of the corner controls.
+ * Right padding when the wand and copy buttons both exist. They now sit in
+ * OPPOSITE corners (copy top-right, wand bottom-right), but the field keeps the
+ * wider reserve so neither corner control can ever cover the value.
  */
 const GENERATE_RESERVED_RIGHT = 64;
 
-// The shell is the positioned ancestor for the floating action cluster. It stays
-// a flex child so the wrapper fills the same row slot the bare textarea did.
+// The shell is the positioned ancestor for the floating action controls. It
+// stays a flex child so the wrapper fills the same row slot the bare textarea
+// did.
 const TextareaShell = styled('div')({
     position: 'relative',
     display: 'flex',
@@ -103,21 +103,29 @@ const TextareaShell = styled('div')({
     minWidth: 0
 });
 
-// ONE top-right cluster owns every corner action (wand then copy, stacked
-// vertically). The cluster is the absolutely-positioned element; both buttons
-// share it as parent and center-align horizontally, so swapping glyphs/adding
-// the wand never shifts the field layout.
-const CornerActions = styled('div')({
+// The copy/paste control owns the TOP-right corner: the classic chat-field
+// affordance the field always had.
+const CornerTopRight = styled('div')({
     position: 'absolute',
     top: 4,
     // Clears the field's vertical scrollbar track so a capped, scrolling
-    // textarea never puts the controls on the drag handle.
+    // textarea never puts the control on the drag handle.
     right: 14,
     zIndex: 1,
     display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'center',
-    gap: 4
+    alignItems: 'center'
+});
+
+// The wand generation control owns the BOTTOM-right corner — the requested
+// "magic wand at the bottom right" placement. It is a separate positioned
+// element, not a shared column, so neither action can shift the other.
+const CornerBottomRight = styled('div')({
+    position: 'absolute',
+    bottom: 6,
+    right: 14,
+    zIndex: 1,
+    display: 'flex',
+    alignItems: 'center'
 });
 
 // A compact icon control matching the dashboard's ghost buttons. The fixed
@@ -376,18 +384,8 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
                     paddingRight: onGenerate ? GENERATE_RESERVED_RIGHT : COPY_RESERVED_RIGHT
                 }}
             />
-            <CornerActions data-testid={generateTestId ? `${generateTestId}-corner` : undefined}>
-                {onGenerate && (
-                    <CornerButton
-                        type="button"
-                        onClick={onGenerate}
-                        aria-label={generateLabel ?? 'Generate text'}
-                        title={generateTitle ?? 'Generate text with a chat model'}
-                        data-testid={generateTestId}
-                    >
-                        <WandGlyph />
-                    </CornerButton>
-                )}
+            {/* Copy/paste stays at the TOP-right corner. */}
+            <CornerTopRight>
                 <CornerButton
                     type="button"
                     onClick={handleCornerClick}
@@ -399,7 +397,21 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
                 >
                     {pasteMode ? <PasteGlyph /> : copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                 </CornerButton>
-            </CornerActions>
+            </CornerTopRight>
+            {/* The wand generation action owns the BOTTOM-right corner. */}
+            {onGenerate && (
+                <CornerBottomRight data-testid={generateTestId ? `${generateTestId}-corner` : undefined}>
+                    <CornerButton
+                        type="button"
+                        onClick={onGenerate}
+                        aria-label={generateLabel ?? 'Generate text'}
+                        title={generateTitle ?? 'Generate text with a chat model'}
+                        data-testid={generateTestId}
+                    >
+                        <WandGlyph />
+                    </CornerButton>
+                </CornerBottomRight>
+            )}
         </TextareaShell>
     );
 };

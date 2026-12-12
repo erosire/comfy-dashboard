@@ -37,6 +37,13 @@ export type WorkflowEditorContentProps = {
     isEditingSaved: boolean;
     /** Saved workflow's current name (shown in the empty drop zone). */
     selectedWorkflowName?: string;
+    /**
+     * Saved workflow id owning per-chatbox chat history; absent for an unsaved
+     * draft (history is disabled and the dialog/selector degrade gracefully).
+     */
+    workflowId?: string;
+    /** Comfy API root used for chat-history requests. */
+    historyBaseUrl?: string;
     isMobile: boolean;
     contentTab: EditorContentTab;
     onSelectTab: (tab: EditorContentTab) => void;
@@ -80,6 +87,8 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
     onDragLeave,
     isEditingSaved,
     selectedWorkflowName,
+    workflowId,
+    historyBaseUrl,
     isMobile,
     contentTab,
     onSelectTab,
@@ -154,6 +163,8 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
                             updateNodeWidget={updateNodeWidget}
                             toggleNodeBypass={toggleNodeBypass}
                             togglePromptField={togglePromptField}
+                            workflowId={workflowId}
+                            historyBaseUrl={historyBaseUrl}
                         />
                     )}
 
@@ -169,6 +180,8 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
                             updateNodeWidget={updateNodeWidget}
                             inputFields={inputFields}
                             toggleInputField={toggleInputField}
+                            workflowId={workflowId}
+                            historyBaseUrl={historyBaseUrl}
                         />
                     )}
 

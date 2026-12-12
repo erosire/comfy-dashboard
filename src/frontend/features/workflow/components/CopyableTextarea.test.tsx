@@ -5,12 +5,12 @@
 // reverts after the shared feedback delay, and the control switches to PASTE
 // when the field is empty or has a highlighted selection.
 //
-// It also pins the generation-action layout: the wand and copy buttons share
-// ONE top-right parent, the wand comes first, both use identical dimensions and
-// center alignment, the wand is icon-only with the accessible name on the
-// button, the textarea reserves room for both only when generation exists, and
-// the wand's exact path data is a canonical diagonal shaft + sparkles (never
-// the old diamond/gem silhouette).
+// It also pins the generation-action layout: copy owns the TOP-right corner,
+// the wand owns the BOTTOM-right corner (separate absolutely-positioned
+// controls), both use identical dimensions, the wand is icon-only with the
+// accessible name on the button, the textarea reserves room for both only when
+// generation exists, and the wand's exact path data is a canonical diagonal
+// shaft + sparkles (never the old diamond/gem silhouette).
 
 import React from 'react';
 import { act } from 'react-dom/test-utils';
@@ -77,7 +77,7 @@ function renderTextarea(
     };
 }
 
-/** Render a field with the wand generation action in the corner cluster. */
+/** Render a field with the wand generation action in the bottom-right corner. */
 function renderWithGenerate(
     value = 'prompt value',
     onGenerate: () => void = () => undefined
@@ -85,7 +85,8 @@ function renderWithGenerate(
     textarea: HTMLTextAreaElement;
     copyButton: HTMLButtonElement;
     wandButton: HTMLButtonElement;
-    cluster: HTMLElement;
+    copyCorner: HTMLElement;
+    wandCorner: HTMLElement;
 } {
     act(() =>
         root.render(
@@ -111,7 +112,8 @@ function renderWithGenerate(
         textarea: container.querySelector<HTMLTextAreaElement>('[data-testid="copy-field"]')!,
         copyButton,
         wandButton,
-        cluster: wandButton.parentElement as HTMLElement
+        copyCorner: copyButton.parentElement as HTMLElement,
+        wandCorner: wandButton.parentElement as HTMLElement
     };
 }
 
@@ -252,25 +254,28 @@ describe('CopyableTextarea generation action', () => {
         expect(container.querySelectorAll('button')).toHaveLength(1);
     });
 
-    it('stacks an icon-only wand immediately above copy in one shared, centered corner cluster', () => {
-        const { textarea, copyButton, wandButton, cluster } = renderWithGenerate();
+    it('puts the copy control top-right and the wand bottom-right, not stacked together', () => {
+        const { textarea, copyButton, wandButton, copyCorner, wandCorner } = renderWithGenerate();
 
-        // Both buttons are direct children of ONE absolutely-positioned
-        // cluster, in DOM order wand → copy.
-        expect(cluster).toBe(copyButton.parentElement);
-        expect(cluster.getAttribute('data-testid')).toBe('copy-field-generate-corner');
-        expect([...cluster.children]).toEqual([wandButton, copyButton]);
+        // Copy and the wand are SEPARATE absolutely-positioned controls in
+        // opposite corners — neither shares the other's parent.
+        expect(wandCorner).not.toBe(copyCorner);
+        expect(copyCorner.getAttribute('data-testid')).toBeNull();
+        expect(wandCorner.getAttribute('data-testid')).toBe('copy-field-generate-corner');
+        expect([...copyCorner.children]).toEqual([copyButton]);
+        expect([...wandCorner.children]).toEqual([wandButton]);
 
-        // The cluster is the positioned corner action container, stacking the
-        // two buttons vertically.
-        expect(resolvedStyle(cluster, 'position')).toBe('absolute');
-        expect(resolvedStyle(cluster, 'top')).toBe('4px');
-        expect(resolvedStyle(cluster, 'right')).toBe('14px');
-        expect(resolvedStyle(cluster, 'display')).toBe('flex');
-        expect(resolvedStyle(cluster, 'flex-direction')).toBe('column');
-        // Horizontal alignment: both actions center inside the column.
-        expect(resolvedStyle(cluster, 'align-items')).toBe('center');
-        expect(resolvedStyle(cluster, 'gap')).toBe('4px');
+        // Copy: top-right.
+        expect(resolvedStyle(copyCorner, 'position')).toBe('absolute');
+        expect(resolvedStyle(copyCorner, 'top')).toBe('4px');
+        expect(resolvedStyle(copyCorner, 'right')).toBe('14px');
+        expect(resolvedStyle(copyCorner, 'display')).toBe('flex');
+        // Wand: bottom-right.
+        expect(resolvedStyle(wandCorner, 'position')).toBe('absolute');
+        expect(resolvedStyle(wandCorner, 'bottom')).toBe('6px');
+        expect(resolvedStyle(wandCorner, 'right')).toBe('14px');
+        expect(resolvedStyle(wandCorner, 'top')).toBeUndefined();
+        expect(resolvedStyle(wandCorner, 'display')).toBe('flex');
 
         // Identical dimensions and internal centering on both buttons.
         for (const button of [wandButton, copyButton]) {
