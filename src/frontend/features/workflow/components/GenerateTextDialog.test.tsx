@@ -16,7 +16,7 @@
 //     following and the "Use conversation model" reset,
 //   - Generate is single-flight/abortable, sends the effective model when
 //     nonblank, previews `message.content`, and Accept reports EXACTLY that
-//     content; Cancel/backdrop/Escape never accept.
+//     content; Close/backdrop/Escape never accept.
 
 import React from 'react';
 import { act } from 'react-dom/test-utils';
@@ -174,12 +174,6 @@ const setInput = (element: HTMLInputElement | HTMLTextAreaElement, value: string
     act(() => element.dispatchEvent(new Event('input', { bubbles: true })));
 };
 
-const setSelect = (element: HTMLSelectElement, value: string) => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
-    setter.call(element, value);
-    act(() => element.dispatchEvent(new Event('change', { bubbles: true })));
-};
-
 const pressKey = (element: Element, key: string) => {
     act(() =>
         element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
@@ -219,7 +213,7 @@ const urls = (fetchMock: ReturnType<typeof stubChatFetch>) =>
 // ── Initial state / API root ────────────────────────────────────────────────
 
 describe('GenerateTextDialog initial state', () => {
-    it('seeds one user message with the field value and presets the loopback chat-assistant root', async () => {
+    it('seeds two assistant messages with the field value in the first and an empty second', async () => {
         const fetchMock = stubChatFetch({ conversations: () => page([]) });
         const { onAccept, onClose } = await renderDialog({ initialValue: 'copied field value' });
 
@@ -255,16 +249,32 @@ describe('GenerateTextDialog initial state', () => {
         );
         expect(byTestId<HTMLButtonElement>('generate-text-model-reset')!.disabled).toBe(true);
 
-        // Exactly one user message, containing a COPY of the field value.
-        expect(byTestId<HTMLSelectElement>('generate-text-role-0')!.value).toBe('user');
+        // Two assistant messages: the first copies the field value, the second
+        // starts empty and stays freely editable.
+        expect(byTestId<HTMLButtonElement>('generate-text-role-0')!.textContent).toBe(
+            'Assistant'
+        );
+        expect(byTestId('generate-text-role-0')!.getAttribute('data-role')).toBe('assistant');
         expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.value).toBe(
             'copied field value'
         );
-        expect(byTestId('generate-text-role-1')).toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-role-1')!.textContent).toBe(
+            'Assistant'
+        );
+        expect(byTestId<HTMLTextAreaElement>('generate-text-content-1')!.value).toBe('');
+        expect(byTestId('generate-text-role-2')).toBeNull();
+        // The add control is a right-aligned icon-only "+".
+        expect(byTestId<HTMLButtonElement>('generate-text-add-message')!.textContent).toBe('+');
 
-        // Nothing to accept or generate yet.
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        // Nothing to accept or generate yet, and Generate is the footer's only
+        // button.
+        expect(byTestId('generate-text-accept')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
+        expect(
+            byTestId('generate-text-generate')!.parentElement!.querySelectorAll('button')
+        ).toHaveLength(1);
+        expect(byTestId('generate-text-cancel')).toBeNull();
+        expect(byTestId('generate-text-stop')).toBeNull();
         expect(onAccept).not.toHaveBeenCalled();
         expect(onClose).not.toHaveBeenCalled();
     });
@@ -429,7 +439,7 @@ describe('GenerateTextDialog lifecycle', () => {
         focusSearch();
         expect(
             [...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)
-        ).toEqual(['Strict chats1']);
+        ).toEqual(['Strict chat']);
         expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.value).toBe(
             'strict seed'
         );
@@ -484,7 +494,7 @@ describe('GenerateTextDialog API root apply', () => {
         focusSearch();
         expect(
             [...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)
-        ).toEqual(['Other chats-other']);
+        ).toEqual(['Other chat']);
     });
 
     it('refuses a generic harness root with the actionable chat-assistant replacement', async () => {
@@ -611,7 +621,7 @@ describe('GenerateTextDialog API root apply', () => {
             '/conversations/s1/sample'
         ]);
         expect(byTestId('generate-text-response')!.textContent).toBe('same-origin reply');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
 
         // A fresh dialog (the real next-open/reload path) reads the sentinel
         // back from storage and lists the same-origin roster first.
@@ -713,7 +723,7 @@ describe('GenerateTextDialog API root apply', () => {
         await selectConversation();
         expect(
             byTestId<HTMLInputElement>('generate-text-session-search')!.value
-        ).toBe('Old chat (s-old)');
+        ).toBe('Old chat');
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
 
         setInput(
@@ -760,13 +770,13 @@ describe('GenerateTextDialog API root apply', () => {
         );
         expect(
             [...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)
-        ).toEqual(['New chats-new']);
+        ).toEqual(['New chat']);
 
         click(byTestId('generate-text-session-option-0'));
         await flush();
         expect(
             byTestId<HTMLInputElement>('generate-text-session-search')!.value
-        ).toBe('New chat (s-new)');
+        ).toBe('New chat');
         expect(
             fetchMock.mock.calls.some((call) => String(call[0]).endsWith('/sample'))
         ).toBe(false);
@@ -1030,7 +1040,7 @@ describe('GenerateTextDialog health identity gate', () => {
         focusSearch();
         expect(
             [...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)
-        ).toEqual(['Next chats-next']);
+        ).toEqual(['Next chat']);
     });
 });
 
@@ -1057,7 +1067,7 @@ describe('GenerateTextDialog conversation search', () => {
         // Most recently updated first.
         expect(
             [...container.querySelectorAll('[role="option"]')].map((option) => option.textContent)
-        ).toEqual(['Gamma notess-gamma', 'Beta chats-beta', 'Alpha chats-alpha']);
+        ).toEqual(['Gamma notes', 'Beta chat', 'Alpha chat']);
 
         // The first option is visibly/ARIA active by default.
         const options = [...container.querySelectorAll<HTMLElement>('[role="option"]')];
@@ -1078,7 +1088,7 @@ describe('GenerateTextDialog conversation search', () => {
         // Search matches the title OR the id (case-insensitive).
         setInput(search, 'BE');
         const filtered = container.querySelectorAll<HTMLElement>('[role="option"]');
-        expect([...filtered].map((option) => option.textContent)).toEqual(['Beta chats-beta']);
+        expect([...filtered].map((option) => option.textContent)).toEqual(['Beta chat']);
         expect(filtered[0].getAttribute('aria-selected')).toBe('true');
 
         // Enter selects the active conversation; generation is enabled
@@ -1087,7 +1097,7 @@ describe('GenerateTextDialog conversation search', () => {
         await flush();
 
         expect(search.getAttribute('aria-expanded')).toBe('false');
-        expect(search.value).toBe('Beta chat (s-beta)');
+        expect(search.value).toBe('Beta chat');
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
         expect(urls(fetchMock)).toEqual([
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
@@ -1111,20 +1121,20 @@ describe('GenerateTextDialog conversation search', () => {
         expect(container.querySelector('[role="dialog"]')).not.toBeNull();
     });
 
-    it('shows the untitled label beside the id for a conversation without a title', async () => {
+    it('shows the untitled label for a conversation without a title', async () => {
         const id = '08f07ee8-5a9e-4ec0-af1d-0a4361ecb103';
         stubChatFetch({ conversations: () => page([{ id, updated_at: 1 }]) });
         await renderDialog();
 
         focusSearch();
         expect(byTestId('generate-text-session-option-0')!.textContent).toBe(
-            `New conversation${id}`
+            'New conversation'
         );
 
         await selectConversation(0);
         expect(
             byTestId<HTMLInputElement>('generate-text-session-search')!.value
-        ).toBe(`New conversation (${id})`);
+        ).toBe('New conversation');
     });
 
     it('Escape with the list already closed dismisses through the dialog close path', async () => {
@@ -1151,7 +1161,7 @@ describe('GenerateTextDialog conversation search', () => {
 
         expect(
             byTestId<HTMLInputElement>('generate-text-session-search')!.value
-        ).toBe('Beta chat (s-beta)');
+        ).toBe('Beta chat');
         expect(urls(fetchMock)).toEqual([
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/health`,
             `${CHAT_ASSISTANT_LOCALHOST_ROOT}/conversations?limit=100`,
@@ -1168,7 +1178,7 @@ describe('GenerateTextDialog conversation search', () => {
         expect(search.getAttribute('aria-expanded')).toBe('true');
 
         // Moving focus to another control fires the wrapper blur.
-        act(() => byTestId('generate-text-cancel')!.focus());
+        act(() => byTestId('generate-text-add-message')!.focus());
         expect(byTestId('generate-text-session-list')).toBeNull();
         expect(search.getAttribute('aria-expanded')).toBe('false');
     });
@@ -1203,29 +1213,40 @@ describe('GenerateTextDialog conversation search', () => {
 // ── Message array ───────────────────────────────────────────────────────────
 
 describe('GenerateTextDialog message array', () => {
-    it('edits roles/content, adds and removes every message without writing the field', async () => {
+    it('toggles roles, edits content, adds and removes messages without writing the field', async () => {
         const fetchMock = stubChatFetch({ conversations: () => page([]) });
         const { onAccept } = await renderDialog({ initialValue: 'seed' });
 
-        // Role switch and content edit.
-        setSelect(byTestId<HTMLSelectElement>('generate-text-role-0')!, 'assistant');
-        expect(byTestId<HTMLSelectElement>('generate-text-role-0')!.value).toBe('assistant');
+        // Role toggle: Assistant → User → Assistant, with no dropdown.
+        const role0 = byTestId<HTMLButtonElement>('generate-text-role-0')!;
+        expect(role0.textContent).toBe('Assistant');
+        click(role0);
+        expect(role0.textContent).toBe('User');
+        expect(role0.getAttribute('data-role')).toBe('user');
+        click(role0);
+        expect(role0.textContent).toBe('Assistant');
+        expect(role0.getAttribute('data-role')).toBe('assistant');
         setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'edited first message');
 
-        // Add → a second user message.
-        click(byTestId('generate-text-add-message'));
-        expect(byTestId<HTMLSelectElement>('generate-text-role-1')!.value).toBe('user');
-        expect(byTestId<HTMLTextAreaElement>('generate-text-content-1')!.value).toBe('');
-        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-1')!, 'second message');
+        // Add → a third empty assistant message; the control is just "+".
+        const add = byTestId<HTMLButtonElement>('generate-text-add-message')!;
+        expect(add.textContent).toBe('+');
+        click(add);
+        expect(byTestId<HTMLButtonElement>('generate-text-role-2')!.textContent).toBe(
+            'Assistant'
+        );
+        expect(byTestId<HTMLTextAreaElement>('generate-text-content-2')!.value).toBe('');
+        setInput(byTestId<HTMLTextAreaElement>('generate-text-content-2')!, 'third message');
 
-        // Remove the first → the second becomes row 0.
+        // Remove the first → the third becomes row 1.
         click(byTestId('generate-text-remove-0'));
-        expect(byTestId('generate-text-role-1')).toBeNull();
-        expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.value).toBe(
-            'second message'
+        expect(byTestId('generate-text-role-2')).toBeNull();
+        expect(byTestId<HTMLTextAreaElement>('generate-text-content-1')!.value).toBe(
+            'third message'
         );
 
         // Removing every message is legal; the add action stays available.
+        click(byTestId('generate-text-remove-0'));
         click(byTestId('generate-text-remove-0'));
         expect(byTestId('generate-text-role-0')).toBeNull();
         expect(byTestId('generate-text-add-message')).not.toBeNull();
@@ -1258,7 +1279,7 @@ describe('GenerateTextDialog generation', () => {
         const { onAccept, onClose } = await renderDialog({ initialValue: 'field text' });
 
         await selectConversation();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         // First generation: the request body holds the client-owned array only
         // (no thread id, no model when none is effective).
@@ -1266,11 +1287,20 @@ describe('GenerateTextDialog generation', () => {
         await flush();
 
         expect(sampleBody(fetchMock)).toEqual({
-            messages: [{ role: 'user', content: 'field text' }]
+            messages: [
+                { role: 'assistant', content: 'field text' },
+                { role: 'assistant', content: '' }
+            ]
         });
         expect(byTestId('generate-text-response')!.textContent).toBe('first reply');
         expect(container.textContent).toContain('Response · test-model');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        // Accept lives inside the generated-text box under the messages.
+        expect(
+            byTestId('generate-text-accept')!.closest(
+                '[data-testid="generate-text-response-block"]'
+            )
+        ).not.toBeNull();
+        expect(byTestId('generate-text-accept')).not.toBeNull();
         expect(onAccept).not.toHaveBeenCalled();
         expect(onClose).not.toHaveBeenCalled();
 
@@ -1288,18 +1318,16 @@ describe('GenerateTextDialog generation', () => {
         expect(onAccept).toHaveBeenCalledTimes(2);
     });
 
-    it('keeps a single submission in flight and aborts it with Stop', async () => {
+    it('keeps a single submission in flight and ignores repeat activations', async () => {
         let sampleCalls = 0;
+        let resolveSample: ((response: Response) => void) | null = null;
         const fetchMock = stubChatFetch({
             conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            sample: (_url, init) => {
-                sampleCalls += 1;
-                return new Promise<Response>((_resolve, reject) => {
-                    init.signal?.addEventListener('abort', () =>
-                        reject(new DOMException('Aborted', 'AbortError'))
-                    );
-                });
-            }
+            sample: () =>
+                new Promise<Response>((resolve) => {
+                    sampleCalls += 1;
+                    resolveSample = resolve;
+                })
         });
         await renderDialog();
         await selectConversation();
@@ -1310,7 +1338,6 @@ describe('GenerateTextDialog generation', () => {
         const generate = byTestId<HTMLButtonElement>('generate-text-generate')!;
         expect(generate.disabled).toBe(true);
         expect(generate.textContent).toBe('Generating…');
-        expect(byTestId('generate-text-stop')).not.toBeNull();
 
         // A second activation while in flight must not fetch again.
         click(generate);
@@ -1320,53 +1347,16 @@ describe('GenerateTextDialog generation', () => {
             fetchMock.mock.calls.filter((call) => String(call[0]).endsWith('/sample'))
         ).toHaveLength(1);
 
-        click(byTestId('generate-text-stop'));
-        await flush();
-
-        // Cancellation is a neutral live-region notice, not a provider error.
-        expect(byTestId('generate-text-notice')!.textContent).toBe('Generation cancelled.');
-        expect(byTestId('generate-text-notice')!.getAttribute('role')).toBe('status');
-        expect(byTestId('generate-text-error')).toBeNull();
-        expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
-        expect(byTestId('generate-text-stop')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-    });
-
-    it('discards a late answer from an abort-ignoring fetch so Stop can never Accept', async () => {
-        let resolveSample: ((response: Response) => void) | null = null;
-        stubChatFetch({
-            conversations: () => page([{ id: 's1', title: 'Live chat', updated_at: 1 }]),
-            sample: () =>
-                new Promise<Response>((resolve) => {
-                    // Deliberately ignore init.signal: this reproduces a fetch
-                    // implementation that resolves after abort.
-                    resolveSample = resolve;
-                })
-        });
-        const { onAccept } = await renderDialog();
-        await selectConversation();
-
-        click(byTestId('generate-text-generate'));
-        await flush();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
-
-        // Stop invalidates the attempt immediately.
-        click(byTestId('generate-text-stop'));
-        await flush();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
-
-        // The ignored-abort response lands later; it must not paint a preview
-        // or re-enable Accept.
         expect(resolveSample).not.toBeNull();
-        act(() => resolveSample!(jsonResponse({ message: { content: 'late reply' } })));
+        act(() => resolveSample!(jsonResponse({ message: { content: 'single reply' } })));
         await flush();
 
-        expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-response')!.textContent).toBe('single reply');
+        expect(byTestId('generate-text-accept')).not.toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-        expect(byTestId('generate-text-notice')!.textContent).toBe('Generation cancelled.');
-        expect(onAccept).not.toHaveBeenCalled();
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.textContent).toBe(
+            'Generate'
+        );
     });
 
     it('keeps the newer attempt pending when an older abort-ignoring attempt settles', async () => {
@@ -1376,8 +1366,8 @@ describe('GenerateTextDialog generation', () => {
             sample: () =>
                 new Promise<Response>((resolve) => {
                     // Deliberately ignore init.signal: attempt A keeps its
-                    // promise after Stop, and attempt B resolves only when this
-                    // test says so.
+                    // promise after invalidation, and attempt B resolves only
+                    // when this test says so.
                     pending.push(resolve);
                 })
         });
@@ -1389,13 +1379,12 @@ describe('GenerateTextDialog generation', () => {
         await flush();
         expect(pending).toHaveLength(1);
 
-        // Stop A, then start B before A settles. B is the current attempt.
-        click(byTestId('generate-text-stop'));
+        // An input change invalidates A; start B before A settles.
+        setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'new-model');
         await flush();
         click(byTestId('generate-text-generate'));
         await flush();
         expect(pending).toHaveLength(2);
-        expect(byTestId('generate-text-stop')).not.toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
 
         // A settles late with valid-looking content. Its finally block must not
@@ -1411,12 +1400,11 @@ describe('GenerateTextDialog generation', () => {
         await flush();
 
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId('generate-text-stop')).not.toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.textContent).toBe(
             'Generating…'
         );
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         // B alone can finish the attempt and enable Accept.
         act(() =>
@@ -1430,9 +1418,8 @@ describe('GenerateTextDialog generation', () => {
         await flush();
 
         expect(byTestId('generate-text-response')!.textContent).toBe('B reply');
-        expect(byTestId('generate-text-stop')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
         click(byTestId('generate-text-accept'));
         expect(onAccept).toHaveBeenCalledTimes(1);
         expect(onAccept).toHaveBeenCalledWith('B reply');
@@ -1453,7 +1440,7 @@ describe('GenerateTextDialog generation', () => {
             'The chat API returned an invalid generation response.'
         );
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
         // The seeded field text is still intact in the dialog.
         expect(byTestId<HTMLTextAreaElement>('generate-text-content-0')!.value).toBe(
             'keep this'
@@ -1485,7 +1472,7 @@ describe('GenerateTextDialog generation', () => {
 
         expect(byTestId('generate-text-error')!.textContent).toBe('sample failed');
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         // Retrying after a failure works and replaces the (absent) preview.
         click(byTestId('generate-text-generate'));
@@ -1548,7 +1535,10 @@ describe('GenerateTextDialog model selection', () => {
         await flush();
 
         expect(sampleBody(fetchMock)).toEqual({
-            messages: [{ role: 'user', content: 'field text' }],
+            messages: [
+                { role: 'assistant', content: 'field text' },
+                { role: 'assistant', content: '' }
+            ],
             model: 'beta'
         });
         expect(localStorage.getItem(CHAT_ASSISTANT_MODEL_STORAGE_KEY)).toBeNull();
@@ -1761,12 +1751,11 @@ describe('GenerateTextDialog model selection', () => {
 
         click(byTestId('generate-text-generate'));
         await flush();
-        expect(byTestId('generate-text-stop')).not.toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
 
         setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'new-model');
-        expect(byTestId('generate-text-stop')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-        // Silent invalidation is neither a provider error nor a user Stop.
+        // Silent invalidation is neither a provider error nor a user notice.
         expect(byTestId('generate-text-error')).toBeNull();
         expect(byTestId('generate-text-notice')).toBeNull();
 
@@ -1775,7 +1764,7 @@ describe('GenerateTextDialog model selection', () => {
         await flush();
 
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
     });
 
     it('clears a stale preview when the model changes', async () => {
@@ -1795,11 +1784,11 @@ describe('GenerateTextDialog model selection', () => {
         click(byTestId('generate-text-generate'));
         await flush();
         expect(byTestId('generate-text-response')!.textContent).toBe('first reply');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
 
         setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'other-model');
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         click(byTestId('generate-text-generate'));
         await flush();
@@ -1835,12 +1824,12 @@ describe('GenerateTextDialog model selection', () => {
             'Using dashboard override: alpha'
         );
         expect(byTestId('generate-text-response')!.textContent).toBe('catalog reply');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
 
         // A real effective-model change still invalidates.
         setInput(byTestId<HTMLInputElement>('generate-text-model-input')!, 'beta');
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
     });
 });
 
@@ -1865,28 +1854,29 @@ describe('GenerateTextDialog stale preview invalidation', () => {
             click(byTestId('generate-text-generate'));
             await flush();
             expect(byTestId('generate-text-response')!.textContent).toBe(expected);
-            expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+            expect(byTestId('generate-text-accept')).not.toBeNull();
         };
 
         await generateAndExpect('reply one');
         setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'edited content');
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         await generateAndExpect('reply two');
-        setSelect(byTestId<HTMLSelectElement>('generate-text-role-0')!, 'assistant');
+        click(byTestId('generate-text-role-0'));
+        expect(byTestId('generate-text-role-0')!.getAttribute('data-role')).toBe('user');
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         await generateAndExpect('reply three');
         click(byTestId('generate-text-add-message'));
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         await generateAndExpect('reply four');
         click(byTestId('generate-text-remove-0'));
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         // None of the invalidated previews could be accepted.
         expect(onAccept).not.toHaveBeenCalled();
@@ -1912,11 +1902,11 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         const search = focusSearch();
         setInput(search, 'live');
         setInput(search, '');
-        act(() => byTestId('generate-text-cancel')!.focus()); // blur closes the list
+        act(() => byTestId('generate-text-add-message')!.focus()); // blur closes the list
         expect(byTestId('generate-text-session-list')).toBeNull();
 
         expect(byTestId('generate-text-response')!.textContent).toBe('kept reply');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
         click(byTestId('generate-text-accept'));
         expect(onAccept).toHaveBeenCalledWith('kept reply');
     });
@@ -1942,7 +1932,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         click(byTestId('generate-text-generate'));
         await flush();
         expect(byTestId('generate-text-response')!.textContent).toBe('conversation reply');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
 
         // The catalog resolves a different server default, but the
         // conversation model still wins precedence, so the effective model is
@@ -1955,7 +1945,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
             'Using conversation model: conversation-model'
         );
         expect(byTestId('generate-text-response')!.textContent).toBe('conversation reply');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
     });
 
     it('invalidates a preview when a catalog retry resolves a different effective model', async () => {
@@ -1989,10 +1979,13 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         // Generated while the catalog was unavailable: no model was sent and
         // the answer was acceptable for that effective model (blank).
         expect(sampleBody(fetchMock)).toEqual({
-            messages: [{ role: 'user', content: 'seed' }]
+            messages: [
+                { role: 'assistant', content: 'seed' },
+                { role: 'assistant', content: '' }
+            ]
         });
         expect(byTestId('generate-text-response')!.textContent).toBe('reply before catalog');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
 
         // Retrying resolves a server default model. The effective model changes
         // without any model-input edit, so the old preview is invalid: it must
@@ -2006,7 +1999,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
             'Using server default model: resolved-model'
         );
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
         expect(onAccept).not.toHaveBeenCalled();
 
         // A new generation sends the resolved model and only THAT answer can
@@ -2014,11 +2007,14 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         click(byTestId('generate-text-generate'));
         await flush();
         expect(sampleBody(fetchMock)).toEqual({
-            messages: [{ role: 'user', content: 'seed' }],
+            messages: [
+                { role: 'assistant', content: 'seed' },
+                { role: 'assistant', content: '' }
+            ],
             model: 'resolved-model'
         });
         expect(byTestId('generate-text-response')!.textContent).toBe('reply after catalog');
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(false);
+        expect(byTestId('generate-text-accept')).not.toBeNull();
         click(byTestId('generate-text-accept'));
         expect(onAccept).toHaveBeenCalledTimes(1);
         expect(onAccept).toHaveBeenCalledWith('reply after catalog');
@@ -2047,7 +2043,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
 
         click(byTestId('generate-text-generate'));
         await flush();
-        expect(byTestId('generate-text-stop')).not.toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
 
         // The catalog resolves while the blank-model attempt is in flight.
         expect(releaseModels).not.toBeNull();
@@ -2058,11 +2054,10 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         expect(byTestId('generate-text-model-status')!.textContent).toBe(
             'Using server default model: resolved-model'
         );
-        // The attempt was invalidated silently (neither Stop nor provider
+        // The attempt was invalidated silently (no notice and no provider
         // error) and the controls are idle again.
-        expect(byTestId('generate-text-stop')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
         expect(byTestId('generate-text-notice')).toBeNull();
         expect(byTestId('generate-text-error')).toBeNull();
 
@@ -2073,7 +2068,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         await flush();
 
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
         expect(onAccept).not.toHaveBeenCalled();
     });
 
@@ -2107,9 +2102,9 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         await flush();
         expect(
             byTestId<HTMLInputElement>('generate-text-session-search')!.value
-        ).toBe('Second chat (s2)');
+        ).toBe('Second chat');
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         // Generate for s2, then apply a new root: the answer for the old root
         // is invalid immediately, before the new roster resolves.
@@ -2119,7 +2114,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         setInput(byTestId<HTMLInputElement>('generate-text-api-root')!, '/');
         click(byTestId('generate-text-apply-root'));
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
 
         await flush();
         expect(
@@ -2143,15 +2138,14 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         await selectConversation();
         click(byTestId('generate-text-generate'));
         await flush();
-        expect(byTestId('generate-text-stop')).not.toBeNull();
+        expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(true);
 
         setInput(
             byTestId<HTMLTextAreaElement>('generate-text-content-0')!,
             'edited while generating'
         );
-        expect(byTestId('generate-text-stop')).toBeNull();
         expect(byTestId<HTMLButtonElement>('generate-text-generate')!.disabled).toBe(false);
-        // Silent invalidation is neither a provider error nor a user Stop.
+        // Silent invalidation is neither a provider error nor a user notice.
         expect(byTestId('generate-text-error')).toBeNull();
         expect(byTestId('generate-text-notice')).toBeNull();
 
@@ -2160,7 +2154,7 @@ describe('GenerateTextDialog stale preview invalidation', () => {
         await flush();
 
         expect(byTestId('generate-text-response')).toBeNull();
-        expect(byTestId<HTMLButtonElement>('generate-text-accept')!.disabled).toBe(true);
+        expect(byTestId('generate-text-accept')).toBeNull();
         expect(onAccept).not.toHaveBeenCalled();
     });
 });
@@ -2190,15 +2184,15 @@ describe('GenerateTextDialog focus and live region', () => {
         const rootInput = byTestId<HTMLInputElement>('generate-text-api-root')!;
         expect(document.activeElement).toBe(rootInput);
 
-        // First/last enabled focusables: the header close control and Cancel
-        // (Generate/Accept are disabled until a target exists).
+        // First/last enabled focusables: the header close control and the
+        // message "+" button (Generate is disabled until a target exists).
         const close = container.querySelector<HTMLButtonElement>(
             '[aria-label="Close text generation dialog"]'
         )!;
-        const cancel = byTestId<HTMLButtonElement>('generate-text-cancel')!;
+        const add = byTestId<HTMLButtonElement>('generate-text-add-message')!;
 
-        act(() => cancel.focus());
-        pressKey(cancel, 'Tab');
+        act(() => add.focus());
+        pressKey(add, 'Tab');
         expect(document.activeElement).toBe(close);
 
         act(() => close.focus());
@@ -2212,7 +2206,7 @@ describe('GenerateTextDialog focus and live region', () => {
                 })
             )
         );
-        expect(document.activeElement).toBe(cancel);
+        expect(document.activeElement).toBe(add);
 
         // Unmounting the (parent-owned) dialog returns focus to its trigger.
         act(() => root.render(null));
@@ -2255,15 +2249,15 @@ describe('GenerateTextDialog focus and live region', () => {
     });
 });
 
-// ── Cancel semantics ────────────────────────────────────────────────────────
+// ── Close semantics ─────────────────────────────────────────────────────────
 
-describe('GenerateTextDialog cancel semantics', () => {
-    it('Cancel closes without accepting anything', async () => {
+describe('GenerateTextDialog close semantics', () => {
+    it('header close dismisses without accepting anything', async () => {
         stubChatFetch({ conversations: () => page([]) });
         const { onAccept, onClose } = await renderDialog({ initialValue: 'untouched' });
 
         setInput(byTestId<HTMLTextAreaElement>('generate-text-content-0')!, 'changed locally');
-        click(byTestId('generate-text-cancel'));
+        click(container.querySelector('[aria-label="Close text generation dialog"]'));
 
         expect(onClose).toHaveBeenCalledTimes(1);
         expect(onAccept).not.toHaveBeenCalled();

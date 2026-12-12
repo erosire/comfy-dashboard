@@ -1,11 +1,12 @@
 // GenerateTextDialog — model-assisted text generation for one workflow widget
 // value.
 //
-// WHAT IT DOES: the dialog is seeded with the widget's CURRENT value as one
-// user message. It lets the user configure the chat-assistant API root, search
+// WHAT IT DOES: the dialog is seeded with the widget's CURRENT value as the
+// first of two assistant messages; the second starts empty and is freely
+// editable. It lets the user configure the chat-assistant API root, search
 // the available conversations, choose an effective model, edit the outgoing
-// message array (roles user/assistant, add/remove), generate the next reply,
-// preview it, and Accept it into the original widget value. Cancel, backdrop
+// message array (user/assistant toggle, add/remove), generate the next reply,
+// preview it, and Accept it into the original widget value. Close, backdrop
 // and Escape never touch the field.
 //
 // CHAT-ASSISTANT ONLY: every request goes to `/v1/chat-assistant` on port 5182
@@ -307,13 +308,6 @@ const GenerateOptionTitle = styledComponent('span', {
     whiteSpace: 'nowrap' as const
 });
 
-const GenerateOptionMeta = styledComponent('span', {
-    fontSize: theme.fontSize.xs,
-    fontFamily: theme.fontMono,
-    color: theme.textFaint,
-    flex: '0 0 auto'
-});
-
 const GenerateMessageRow = styledComponent('div', {
     display: 'flex',
     flexDirection: 'row',
@@ -321,8 +315,9 @@ const GenerateMessageRow = styledComponent('div', {
     gap: 6
 });
 
-const GenerateRoleSelect = styledComponent('select', {
+const GenerateRoleToggle = styledComponent('button', {
     flex: '0 0 auto',
+    minWidth: 76,
     padding: '4px 6px',
     boxSizing: 'border-box' as const,
     fontSize: theme.fontSize.xs,
@@ -334,7 +329,7 @@ const GenerateRoleSelect = styledComponent('select', {
     outline: 'none',
     cursor: 'pointer',
     ...focusVisible
-}) as unknown as React.FC<React.SelectHTMLAttributes<HTMLSelectElement>>;
+}) as unknown as React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>>;
 
 // The message field reuses AutoGrowTextarea so long prompts stay readable;
 // maxRows keeps one message from owning the whole dialog.
@@ -377,6 +372,13 @@ const GenerateRemove = styledComponent('button', {
     cursor: 'pointer'
 }) as unknown as React.FC<React.ButtonHTMLAttributes<HTMLButtonElement>>;
 
+// The add control sits below the message rows, aligned to their right edge.
+const GenerateAddRow = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'row',
+    justifyContent: 'flex-end'
+});
+
 const GenerateResponse = styledComponent('div', {
     display: 'flex',
     flexDirection: 'column',
@@ -410,7 +412,7 @@ const GenerateResponseText = styledComponent('div', {
 const GenerateActions = styledComponent('div', {
     display: 'flex',
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-end',
     alignItems: 'center',
     flexWrap: 'wrap' as const,
     gap: 8,
@@ -419,11 +421,10 @@ const GenerateActions = styledComponent('div', {
     borderTop: `1px solid ${theme.border}`
 });
 
-const GenerateActionGroup = styledComponent('div', {
+const GenerateResponseActions = styledComponent('div', {
     display: 'flex',
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8
+    justifyContent: 'flex-end'
 });
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -432,8 +433,19 @@ const GenerateActionGroup = styledComponent('div', {
 const errorText = (error: unknown): string =>
     error instanceof Error ? error.message : String(error);
 
-/** Default outgoing array: exactly the field value, as one user message. */
-const initialChatMessages = (value: string): ChatMessageInput[] => [{ role: 'user', content: value }];
+/** Two assistant blocks: the field value first, then one empty free-edit block. */
+const initialChatMessages = (value: string): ChatMessageInput[] => [
+    { role: 'assistant', content: value },
+    { role: 'assistant', content: '' }
+];
+
+/** Capitalized display label for the two-state role toggle. */
+const roleLabel = (role: ChatMessageInput['role']): string =>
+    role === 'assistant' ? 'Assistant' : 'User';
+
+/** The role a toggle click switches to. */
+const nextRole = (role: ChatMessageInput['role']): ChatMessageInput['role'] =>
+    role === 'assistant' ? 'user' : 'assistant';
 
 /** Which precedence tier supplied the effective model (shown to the user). */
 type ModelSource = 'override' | 'conversation' | 'default' | 'catalog' | 'none';
@@ -466,7 +478,7 @@ export type GenerateTextDialogProps = {
     initialValue: string;
     /** Accept: the caller writes exactly this content into the widget. */
     onAccept: (content: string) => void;
-    /** Cancel / backdrop / Escape / close: the caller changes nothing. */
+    /** Close, backdrop or Escape: the caller changes nothing. */
     onClose: () => void;
 };
 
@@ -536,8 +548,8 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
     // painting, abort controllers let unmount/replacement cancel fetches, and
     // the ref blocks a double click before React re-renders the disabled
     // Generate button. For generation the controller identity is ALSO the
-    // attempt token: Stop clears the ref before aborting, so an abort-ignoring
-    // fetch that resolves later can never install its answer.
+    // attempt token: cancellation clears the ref before aborting, so an
+    // abort-ignoring fetch that resolves later can never install its answer.
     const conversationsRequestId = React.useRef(0);
     const modelsRequestId = React.useRef(0);
     const conversationsAbort = React.useRef<AbortController | null>(null);
@@ -559,7 +571,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
 
     // Dialog focus management (a bounded modal contract):
     //   - remember the trigger before the panel grabs initial focus, and
-    //     restore it on unmount (Cancel/Accept/backdrop/Escape all unmount);
+    //     restore it on unmount (Close/Accept/backdrop/Escape all unmount);
     //   - the panel contains Tab/Shift+Tab;
     //   - the root input is the deliberate initial target.
     const panelRef = React.useRef<HTMLDivElement | null>(null);
@@ -976,13 +988,12 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             ? Math.min(activeIndex, filteredConversations.length - 1)
             : -1;
 
-    // The closed select shows the chosen conversation in its own box. Opening
-    // it swaps in the editable search text (blank until the reader types), so
-    // the pick updates this box instead of a separate summary outside it.
+    // The closed select shows the chosen conversation by title in its own box.
+    // Opening it swaps in the editable search text (blank until the reader
+    // types), so the pick updates this box instead of a separate summary
+    // outside it.
     const selectedConversationLabel =
-        selectedConversation === null
-            ? ''
-            : `${chatConversationLabel(selectedConversation)} (${selectedConversation.id})`;
+        selectedConversation === null ? '' : chatConversationLabel(selectedConversation);
     const sessionSearchValue = listOpen ? query : selectedConversationLabel;
 
     const openConversationList = () => {
@@ -1065,7 +1076,7 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
 
     const addMessage = () => {
         invalidateResponseForMessageEdit();
-        setMessages((current) => [...current, { role: 'user', content: '' }]);
+        setMessages((current) => [...current, { role: 'assistant', content: '' }]);
     };
 
     const removeMessage = (index: number) => {
@@ -1171,9 +1182,9 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 effectiveModel,
                 { signal: controller.signal }
             );
-            // The controller identity IS the attempt token: Stop clears the ref
-            // before aborting, so a late answer from an abort-ignoring fetch is
-            // discarded instead of becoming acceptable.
+            // The controller identity IS the attempt token: cancellation clears
+            // the ref before aborting, so a late answer from an abort-ignoring
+            // fetch is discarded instead of becoming acceptable.
             if (!mountedRef.current || generateAbort.current !== controller) return;
             setResponse(generated);
         } catch (error) {
@@ -1186,9 +1197,9 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
             setGenerationError(errorText(error));
         } finally {
             // Only the CURRENT attempt may clear the in-flight state. When an
-            // older attempt (A) ignores its abort and settles after the user
-            // pressed Stop and started attempt B, A's finally must not clear
-            // B's generatingRef/Stop/Generate controls — B is still pending and
+            // older attempt (A) ignores its abort and settles after an input
+            // change invalidated it and attempt B started, A's finally must not
+            // clear B's generatingRef/Generate controls — B is still pending and
             // only B may finish it.
             if (generateAbort.current === controller) {
                 generateAbort.current = null;
@@ -1196,20 +1207,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 if (mountedRef.current) setGenerating(false);
             }
         }
-    };
-
-    // Stop invalidates the attempt BEFORE aborting. Clearing the ref is what
-    // makes the guarantee regardless of whether the fetch honors the signal.
-    const stopGeneration = () => {
-        const controller = generateAbort.current;
-        if (controller === null) return;
-        generateAbort.current = null;
-        controller.abort();
-        generatingRef.current = false;
-        setGenerating(false);
-        setResponse(null);
-        setGenerationError('');
-        setGenerationNotice('Generation cancelled.');
     };
 
     // Accept is the ONLY write path: exactly the response content, nothing
@@ -1402,7 +1399,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                             <GenerateOptionTitle>
                                                 {chatConversationLabel(conversation)}
                                             </GenerateOptionTitle>
-                                            <GenerateOptionMeta>{conversation.id}</GenerateOptionMeta>
                                         </GenerateComboOption>
                                     ))}
                                 </GenerateComboList>
@@ -1530,11 +1526,6 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                         >
                             {modelStatusText(modelSource, effectiveModel)}
                         </GenerateStatus>
-                        <GenerateHint>
-                            Model ids come from GET /models on this root; manual ids are allowed.
-                            The dashboard override is stored for this dashboard only, and the
-                            effective model is sent per sample without changing the conversation.
-                        </GenerateHint>
                     </GenerateSection>
 
                     {/* ── Client-owned message array ────────────────── */}
@@ -1542,19 +1533,16 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                         <GenerateSectionTitle>Messages</GenerateSectionTitle>
                         {messages.map((message, index) => (
                             <GenerateMessageRow key={`message-${index}`}>
-                                <GenerateRoleSelect
-                                    value={message.role}
-                                    aria-label={`Message ${index + 1} role`}
-                                    onChange={(event) =>
-                                        updateMessage(index, {
-                                            role: event.target.value === 'assistant' ? 'assistant' : 'user'
-                                        })
-                                    }
+                                <GenerateRoleToggle
+                                    type="button"
+                                    onClick={() => updateMessage(index, { role: nextRole(message.role) })}
+                                    aria-label={`Message ${index + 1} role: ${roleLabel(message.role)}`}
+                                    title={`Switch to ${roleLabel(nextRole(message.role))}`}
+                                    data-role={message.role}
                                     data-testid={`generate-text-role-${index}`}
                                 >
-                                    <option value="user">user</option>
-                                    <option value="assistant">assistant</option>
-                                </GenerateRoleSelect>
+                                    {roleLabel(message.role)}
+                                </GenerateRoleToggle>
                                 <GenerateMessageTextarea
                                     rows={2}
                                     maxRows={6}
@@ -1577,20 +1565,17 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                                 </GenerateRemove>
                             </GenerateMessageRow>
                         ))}
-                        <GenerateRow>
+                        <GenerateAddRow>
                             <Btn
                                 type="button"
                                 onClick={addMessage}
                                 aria-label="Add message"
+                                title="Add a message"
                                 data-testid="generate-text-add-message"
                             >
-                                Add message
+                                +
                             </Btn>
-                        </GenerateRow>
-                        <GenerateHint>
-                            These messages are sent to the selected conversation; the field value
-                            is only the first message.
-                        </GenerateHint>
+                        </GenerateAddRow>
                     </GenerateSection>
 
                     {/* ── Response preview ─────────────────────────── */}
@@ -1610,6 +1595,17 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                             <GenerateResponseText data-testid="generate-text-response">
                                 {response.content}
                             </GenerateResponseText>
+                            <GenerateResponseActions>
+                                <BtnPrimary
+                                    type="button"
+                                    className="sg-primary"
+                                    onClick={accept}
+                                    title="Write the response into the widget value"
+                                    data-testid="generate-text-accept"
+                                >
+                                    Accept
+                                </BtnPrimary>
+                            </GenerateResponseActions>
                         </GenerateResponse>
                     )}
 
@@ -1635,50 +1631,19 @@ export const GenerateTextDialog: React.FC<GenerateTextDialogProps> = ({
                 </GenerateScroll>
 
                 <GenerateActions>
-                    <GenerateActionGroup>
-                        <Btn type="button" onClick={onClose} data-testid="generate-text-cancel">
-                            Cancel
-                        </Btn>
-                    </GenerateActionGroup>
-                    <GenerateActionGroup>
-                        {generating && (
-                            <Btn
-                                type="button"
-                                onClick={stopGeneration}
-                                aria-label="Stop generating"
-                                data-testid="generate-text-stop"
-                            >
-                                Stop
-                            </Btn>
-                        )}
-                        <Btn
-                            type="button"
-                            onClick={() => void generate()}
-                            disabled={generating || !canGenerate}
-                            title={
-                                canGenerate
-                                    ? 'Generate a response from the selected conversation'
-                                    : 'Choose a chat conversation first'
-                            }
-                            data-testid="generate-text-generate"
-                        >
-                            {generating ? 'Generating…' : 'Generate'}
-                        </Btn>
-                        <BtnPrimary
-                            type="button"
-                            className="sg-primary"
-                            onClick={accept}
-                            disabled={response === null || generating}
-                            title={
-                                response === null
-                                    ? 'Generate a response first'
-                                    : 'Write the response into the widget value'
-                            }
-                            data-testid="generate-text-accept"
-                        >
-                            Accept
-                        </BtnPrimary>
-                    </GenerateActionGroup>
+                    <Btn
+                        type="button"
+                        onClick={() => void generate()}
+                        disabled={generating || !canGenerate}
+                        title={
+                            canGenerate
+                                ? 'Generate a response from the selected conversation'
+                                : 'Choose a chat conversation first'
+                        }
+                        data-testid="generate-text-generate"
+                    >
+                        {generating ? 'Generating…' : 'Generate'}
+                    </Btn>
                 </GenerateActions>
             </GeneratePanel>
         </GenerateOverlay>

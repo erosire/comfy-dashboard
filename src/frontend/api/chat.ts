@@ -834,8 +834,8 @@ export const CHAT_CONVERSATION_UNTITLED_LABEL = 'New conversation';
 
 /**
  * Display label for one conversation row: its title, else the standard untitled
- * label. The row's id is rendered separately beside the label, so falling back
- * to the id here would show the same UUID twice instead of a title.
+ * label. The label is the only text the conversation picker shows; the id stays
+ * a data value for filtering and requests.
  */
 export const chatConversationLabel = (conversation: ChatConversationSummary): string => {
     const title = conversation.title?.trim();

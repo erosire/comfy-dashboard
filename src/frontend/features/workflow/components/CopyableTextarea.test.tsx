@@ -252,7 +252,7 @@ describe('CopyableTextarea generation action', () => {
         expect(container.querySelectorAll('button')).toHaveLength(1);
     });
 
-    it('places an icon-only wand immediately before copy in one shared, centered corner cluster', () => {
+    it('stacks an icon-only wand immediately above copy in one shared, centered corner cluster', () => {
         const { textarea, copyButton, wandButton, cluster } = renderWithGenerate();
 
         // Both buttons are direct children of ONE absolutely-positioned
@@ -261,13 +261,14 @@ describe('CopyableTextarea generation action', () => {
         expect(cluster.getAttribute('data-testid')).toBe('copy-field-generate-corner');
         expect([...cluster.children]).toEqual([wandButton, copyButton]);
 
-        // The cluster is the positioned corner action container.
+        // The cluster is the positioned corner action container, stacking the
+        // two buttons vertically.
         expect(resolvedStyle(cluster, 'position')).toBe('absolute');
         expect(resolvedStyle(cluster, 'top')).toBe('4px');
         expect(resolvedStyle(cluster, 'right')).toBe('14px');
         expect(resolvedStyle(cluster, 'display')).toBe('flex');
-        expect(resolvedStyle(cluster, 'flex-direction')).toBe('row');
-        // Vertical alignment: both actions center inside the cluster.
+        expect(resolvedStyle(cluster, 'flex-direction')).toBe('column');
+        // Horizontal alignment: both actions center inside the column.
         expect(resolvedStyle(cluster, 'align-items')).toBe('center');
         expect(resolvedStyle(cluster, 'gap')).toBe('4px');
 

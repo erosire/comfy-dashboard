@@ -1182,7 +1182,7 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
             'generated reply'
         );
 
-        // Cancel never writes, even after local dialog edits.
+        // Close never writes, even after local dialog edits.
         click(container.querySelector('[aria-label^="Generate text"]'));
         await flushAsync();
         const message = container.querySelector<HTMLTextAreaElement>(
@@ -1191,7 +1191,7 @@ describe('WidgetValueEditor — model generation accept/cancel', () => {
         const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
         setter.call(message, 'edited but not accepted');
         act(() => message.dispatchEvent(new Event('input', { bubbles: true })));
-        click(container.querySelector('[data-testid="generate-text-cancel"]'));
+        click(container.querySelector('[aria-label="Close text generation dialog"]'));
         await flushAsync();
 
         expect(container.querySelector('[role="dialog"]')).toBeNull();

@@ -15,13 +15,14 @@
 // when the field is empty.
 //
 // GENERATION ACTION: fields that qualify for model-assisted generation pass
-// `onGenerate`; a wand icon button then sits immediately BEFORE the copy button
-// in the SAME absolutely-positioned corner cluster (one parent, alignItems:
-// center, identical dimensions). It is icon-only — the accessible name lives on
-// the button via `generateLabel`. The textarea's reserved padding accounts for
-// both buttons; copy-only fields keep the original single-button layout and
-// padding. `@rightless/icons` has no wand export, so a small local SVG follows
-// the PasteGlyph precedent instead of adding a dependency for one icon.
+// `onGenerate`; a wand icon button then sits immediately ABOVE the copy button
+// in the SAME absolutely-positioned, vertically stacked corner cluster (one
+// parent, alignItems: center, identical dimensions). It is icon-only — the
+// accessible name lives on the button via `generateLabel`. The textarea's
+// reserved padding accounts for the controls; copy-only fields keep the
+// original single-button layout and padding. `@rightless/icons` has no wand
+// export, so a small local SVG follows the PasteGlyph precedent instead of
+// adding a dependency for one icon.
 
 import React from 'react';
 import styled from '@emotion/styled';
@@ -87,8 +88,9 @@ export const COPY_FEEDBACK_MS = 1000;
 const COPY_RESERVED_RIGHT = 40;
 
 /**
- * Right padding when the wand and copy buttons share the corner: two 20px
- * buttons + 4px gap + the 14px scrollbar-clearing right offset + a 6px gap.
+ * Right padding when the wand and copy buttons share the corner. The pair is
+ * stacked vertically, so the cluster is only one 20px button wide; the wider
+ * reserve keeps the field's text clear of the corner controls.
  */
 const GENERATE_RESERVED_RIGHT = 64;
 
@@ -101,10 +103,10 @@ const TextareaShell = styled('div')({
     minWidth: 0
 });
 
-// ONE top-right cluster owns every corner action (wand then copy). The cluster
-// is the absolutely-positioned element; both buttons share it as parent and
-// center-align vertically, so swapping glyphs/adding the wand never shifts the
-// field layout.
+// ONE top-right cluster owns every corner action (wand then copy, stacked
+// vertically). The cluster is the absolutely-positioned element; both buttons
+// share it as parent and center-align horizontally, so swapping glyphs/adding
+// the wand never shifts the field layout.
 const CornerActions = styled('div')({
     position: 'absolute',
     top: 4,
@@ -113,7 +115,7 @@ const CornerActions = styled('div')({
     right: 14,
     zIndex: 1,
     display: 'flex',
-    flexDirection: 'row',
+    flexDirection: 'column',
     alignItems: 'center',
     gap: 4
 });
