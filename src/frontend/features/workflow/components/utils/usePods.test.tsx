@@ -220,6 +220,83 @@ describe('usePods run intent', () => {
         expect(api.fetchGeneration.mock.calls).toEqual([]);
         expectNoClientOrchestration();
     });
+
+    it('namePrefix rides along with a source-generation rerun (viewer Default)', async () => {
+        const Harness = mountWithAction(
+            (hook) =>
+                void hook.handlePodGenerate(pod, {
+                    sourceGenerationId: 'generation-1',
+                    namePrefix: 'Default'
+                })
+        );
+
+        await act(async () => {
+            root.render(<Harness />);
+            await Promise.resolve();
+        });
+        await flush();
+
+        // The prefix travels verbatim; the server appends the timestamp.
+        expect(api.runWorkflow.mock.calls).toEqual([
+            [
+                BASE_URL,
+                'workflow-1',
+                {
+                    sourceGenerationId: 'generation-1',
+                    namePrefix: 'Default',
+                    podUrl: 'https://pod.example',
+                    placement: 'reuse'
+                }
+            ]
+        ]);
+        expectNoClientOrchestration();
+    });
+
+    it('namePrefix rides along with an explicit document intent (viewer Input target)', async () => {
+        const getCurrentRaw = vi.fn(() => rawSnapshot);
+        const Harness = mountWithAction(
+            (hook) =>
+                void hook.handleAutoGenerate({
+                    prompt: rawSnapshot,
+                    namePrefix: 'Input feeder'
+                }),
+            { ...baseParams, getCurrentRaw }
+        );
+
+        await act(async () => {
+            root.render(<Harness />);
+            await Promise.resolve();
+        });
+        await flush();
+
+        expect(api.runWorkflow.mock.calls).toEqual([
+            [
+                BASE_URL,
+                'workflow-1',
+                { prompt: rawSnapshot, namePrefix: 'Input feeder', placement: 'auto' }
+            ]
+        ]);
+        // The explicit payload document wins — the live editor is not read.
+        expect(getCurrentRaw.mock.calls).toEqual([]);
+        expectNoClientOrchestration();
+    });
+
+    it('ordinary editor runs carry no namePrefix key at all', async () => {
+        const Harness = mountWithAction((hook) => void hook.handleGenerate('4090'));
+
+        await act(async () => {
+            root.render(<Harness />);
+            await Promise.resolve();
+        });
+        await flush();
+
+        const request = api.runWorkflow.mock.calls[0][2];
+        // Key-for-key unchanged: the optional prefix is not even present as
+        // an undefined property, so editor/footer behavior cannot shift.
+        expect(Object.keys(request)).toEqual(['prompt', 'gpu', 'placement']);
+        expect(request).toEqual({ prompt: rawSnapshot, gpu: '4090', placement: 'new' });
+        expectNoClientOrchestration();
+    });
 });
 
 // ── Server pod-list polling (viewer-only) ─────────────────────────────

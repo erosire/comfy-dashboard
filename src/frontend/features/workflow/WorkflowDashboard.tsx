@@ -233,7 +233,11 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         // prompt is uploaded. With an Input target armed, the fed in-memory
         // copy of that workflow is sent as the run's `prompt` document.
         // Either way the generation is recorded under the CURRENTLY VIEWED
-        // workflow (same as every other rerun).
+        // workflow (same as every other rerun) and carries a `namePrefix`:
+        // "Default" for the Default option, the SELECTED target workflow's
+        // name (from buildViewerInputSnapshot) when one is armed — never the
+        // currently open workflow's name. The server appends the timestamp;
+        // no timestamp is built here.
         const runViewerIntent = React.useCallback(
             async (run: (intent: RunIntent) => void) => {
                 const generationId = viewer.viewerCurrent?.generationId;
@@ -241,10 +245,10 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                 setViewerActionBusy(true);
                 try {
                     if (viewerInputTargetId) {
-                        const { snapshot } = await buildViewerInputSnapshot(viewerInputTargetId);
-                        run({ prompt: snapshot });
+                        const { snapshot, name } = await buildViewerInputSnapshot(viewerInputTargetId);
+                        run({ prompt: snapshot, namePrefix: name });
                     } else {
-                        run({ sourceGenerationId: generationId });
+                        run({ sourceGenerationId: generationId, namePrefix: 'Default' });
                     }
                 } catch (err: any) {
                     alert(`Failed to regenerate: ${err.message ?? String(err)}`);

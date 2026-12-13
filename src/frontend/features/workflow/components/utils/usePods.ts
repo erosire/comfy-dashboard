@@ -7,6 +7,9 @@
 //   - pod button     → { prompt, podUrl, placement: 'reuse' }
 //   - Auto           → { prompt, placement: 'auto' }
 //   - viewer rerun / failed retry → { sourceGenerationId, ...same placement }
+// Viewer reruns also carry an optional `namePrefix` ("Default", or the
+// selected input workflow's name) that the server stamps into the new
+// generation's label; every other run omits it and keeps old naming.
 // The server resolves preferences, spawns/reuses the pod, creates the
 // generation, submits the prompt and advances the generation's `phase`.
 // The client never performs any of that (no preference fetch, no cloud
@@ -52,14 +55,25 @@ function normalizePodUrl(url: string): string {
 export type GenerationSnapshot = Record<string, unknown>;
 
 /**
- * Intent shared by every run control. Exactly one of the two is sent:
+ * Intent shared by every run control. Exactly one of the two document
+ * sources is sent:
  *   - sourceGenerationId — rerun/retry an existing generation; the server
  *     already stores its document, so no prompt is uploaded;
  *   - prompt — a document payload (live editor page or input-fed copy).
+ * `namePrefix` is an OPTIONAL naming hint that rides along with either one.
  */
 export type RunIntent = {
     prompt?: GenerationSnapshot;
     sourceGenerationId?: string;
+    /**
+     * Optional generation-naming PREFIX (e.g. "Default" or a target
+     * workflow's name). The SERVER owns the timestamp: it appends its
+     * existing YYYYMMDD-HHMMSS stamp, so `<namePrefix>_<timestamp>` is the
+     * resulting label. The dashboard never builds a timestamp itself, and an
+     * explicit request `name` still keeps its old complete-id semantics and
+     * takes priority over this prefix. Ordinary editor/footer runs omit it.
+     */
+    namePrefix?: string;
 };
 
 export type UsePodsParams = {
@@ -310,14 +324,21 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCur
     // Translate a RunIntent into the document/source half of the request.
     // A source rerun sends NO prompt (the server owns the stored document);
     // otherwise the explicit payload document wins, then the live editor.
+    // The optional `namePrefix` rides along with either document source; it
+    // is included ONLY when the caller supplied one, so ordinary editor and
+    // footer payloads stay byte-identical (and the server's default naming
+    // is untouched). The server appends the timestamp.
     const resolveIntent = React.useCallback(
-        (intent?: RunIntent): Pick<WorkflowRunRequest, 'prompt' | 'sourceGenerationId'> | null => {
+        (
+            intent?: RunIntent
+        ): Pick<WorkflowRunRequest, 'prompt' | 'sourceGenerationId' | 'namePrefix'> | null => {
+            const namePrefix = intent?.namePrefix !== undefined ? { namePrefix: intent.namePrefix } : {};
             if (intent?.sourceGenerationId) {
-                return { sourceGenerationId: intent.sourceGenerationId };
+                return { sourceGenerationId: intent.sourceGenerationId, ...namePrefix };
             }
             const document = intent?.prompt ?? getCurrentRaw?.() ?? null;
             if (!document) return null;
-            return { prompt: document };
+            return { prompt: document, ...namePrefix };
         },
         [getCurrentRaw]
     );

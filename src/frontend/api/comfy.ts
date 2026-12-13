@@ -190,15 +190,29 @@ export type GenerationSummary = {
  *   - `gpu` + `placement: 'new'` — spawn a fresh pod on that GPU;
  *   - `podUrl` + `placement: 'reuse'` — run on a specific existing pod;
  *   - `placement: 'auto'` — let the server pick the least-loaded pod.
- * Optional `name`, `profile` and `podUrl` are forwarded as-is when present.
+ * Optional `name`, `namePrefix`, `profile` and `podUrl` are forwarded as-is
+ * when present.
  */
 export type WorkflowRunRequest = {
     /** Live editor document to run; omit for a stored/source generation. */
     prompt?: Record<string, unknown>;
     /** Existing generation id for rerun/retry — the server owns its document. */
     sourceGenerationId?: string;
-    /** Optional generation name chosen by the caller. */
+    /**
+     * Optional COMPLETE generation name chosen by the caller. Keeps its old
+     * semantics (used verbatim as the generation label) and has priority over
+     * `namePrefix`.
+     */
     name?: string;
+    /**
+     * Optional naming PREFIX for the server-created generation. The SERVER
+     * owns the timestamp: it appends its existing `YYYYMMDD-HHMMSS` stamp, so
+     * the resulting label is `<namePrefix>_<timestamp>`. Ignored when an
+     * explicit `name` is supplied. The dashboard never generates a timestamp
+     * itself — the result viewer only sends the prefix ("Default", or the
+     * selected input workflow's name).
+     */
+    namePrefix?: string;
     /** Optional preference profile resolved server-side. */
     profile?: string;
     /** GPU to spawn a fresh pod on (`placement: 'new'`). */
@@ -320,8 +334,10 @@ export async function deleteWorkflow(
 // the server-owned generation/pod state to render progress.
 //
 // The request carries intent only:
-//   { prompt?, sourceGenerationId?, gpu?, podUrl?, placement?, name?, profile? }
-// JSON keys are camelCase (unlike the legacy cloud prompt body).
+//   { prompt?, sourceGenerationId?, gpu?, podUrl?, placement?, name?, namePrefix?, profile? }
+// JSON keys are camelCase (unlike the legacy cloud prompt body). The body is
+// forwarded unchanged — `namePrefix` reaches the server as-is and the server
+// appends its own timestamp.
 export async function runWorkflow(
     baseUrl: string,
     workflowId: string,

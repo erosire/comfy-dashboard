@@ -94,6 +94,40 @@ describe('runWorkflow', () => {
         ]);
     });
 
+    it('serializes an optional namePrefix verbatim — the server owns the timestamp', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify({ generation }), {
+                status: 202,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        await runWorkflow('http://dashboard.example/v1/comfy', 'workflow-1', {
+            sourceGenerationId: 'generation-0',
+            namePrefix: 'Default',
+            podUrl: 'https://pod.example',
+            placement: 'reuse'
+        });
+
+        // The body is forwarded unchanged: the dashboard sends the prefix as
+        // given and never appends a timestamp of its own.
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            [
+                'http://dashboard.example/v1/comfy/workflows/workflow-1/run',
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        sourceGenerationId: 'generation-0',
+                        namePrefix: 'Default',
+                        podUrl: 'https://pod.example',
+                        placement: 'reuse'
+                    })
+                }
+            ]
+        ]);
+    });
+
     it('throws the server error message when the run is rejected', async () => {
         vi.mocked(fetch).mockResolvedValue(
             new Response(JSON.stringify({ error: 'no spawner for gpu 4090' }), {
