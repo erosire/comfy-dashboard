@@ -67,10 +67,10 @@ export type RunIntent = {
     sourceGenerationId?: string;
     /**
      * Optional generation-naming PREFIX (e.g. "Default" or a target
-     * workflow's name). The SERVER owns the timestamp: it appends its
-     * existing YYYYMMDD-HHMMSS stamp, so `<namePrefix>_<timestamp>` is the
-     * resulting label. The dashboard never builds a timestamp itself, and an
-     * explicit request `name` still keeps its old complete-id semantics and
+     * workflow's name). The SERVER owns the generation timestamp: it appends
+     * the generation-specific DDHHMMSS stamp, so `<namePrefix>_DDHHMMSS` is
+     * the resulting label. The dashboard never builds a timestamp itself, and
+     * an explicit request `name` still keeps its old complete-id semantics and
      * takes priority over this prefix. Ordinary editor/footer runs omit it.
      */
     namePrefix?: string;
@@ -327,7 +327,8 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCur
     // The optional `namePrefix` rides along with either document source; it
     // is included ONLY when the caller supplied one, so ordinary editor and
     // footer payloads stay byte-identical (and the server's default naming
-    // is untouched). The server appends the timestamp.
+    // is untouched). The server appends the generation-specific DDHHMMSS
+    // timestamp.
     const resolveIntent = React.useCallback(
         (
             intent?: RunIntent

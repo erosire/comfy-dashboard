@@ -64,8 +64,10 @@ export type WorkflowEditorContentProps = {
     onClone: () => void;
     generations: GenerationSummary[];
     onOpenViewer: (generationId: string) => void;
-    /** Opens a failed/error generation's .log event trail dialog. */
-    onShowGenerationLog: (generationId: string) => void;
+    /** Opens the failed/error generation dialog (which leads on to its log). */
+    onShowGenerationError: (generationId: string) => void;
+    /** Opens the per-generation settings dialog (list-row ||| grip). */
+    onOpenGenerationSettings: (generationId: string) => void;
     /** Opens the rename edit view for a generation's display title. */
     onRenameGeneration: (generationId: string, currentTitle: string) => void;
     /** Deletes a generation immediately (no confirmation — quick-delete). */
@@ -105,7 +107,8 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
     onClone,
     generations,
     onOpenViewer,
-    onShowGenerationLog,
+    onShowGenerationError,
+    onOpenGenerationSettings,
     onRenameGeneration,
     onDeleteGeneration,
     outputView,
@@ -195,7 +198,8 @@ export const WorkflowEditorContent: React.FC<WorkflowEditorContentProps> = ({
                         <GenerationsPane
                             generations={generations}
                             onOpenViewer={onOpenViewer}
-                            onShowLog={onShowGenerationLog}
+                            onShowError={onShowGenerationError}
+                            onOpenGenerationSettings={onOpenGenerationSettings}
                             onRenameGeneration={onRenameGeneration}
                             onDeleteGeneration={onDeleteGeneration}
                             view={outputView}

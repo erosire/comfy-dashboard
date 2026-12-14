@@ -16,9 +16,16 @@ import {
     fetchGenerations as fetchGenerationsApi,
     fetchGeneration as fetchGenerationApi,
     updateGeneration as updateGenerationApi,
+    updateGenerationResultTags as updateGenerationResultTagsApi,
     deleteGeneration as deleteGenerationApi
 } from '../api';
-import type { WorkflowMeta, Workflow, GenerationEntry, GenerationSummary } from '../api';
+import type {
+    WorkflowMeta,
+    Workflow,
+    GenerationEntry,
+    GenerationSummary,
+    GenerationResultTagsUpdate
+} from '../api';
 
 // ── localStorage helpers ──────────────────────────────────────────────
 const STORAGE_KEY_WORKFLOWS = 'comfyDashboard:workflows';
@@ -145,6 +152,19 @@ type DashboardStoreContextValue = {
      * OUTPUT pane updates without waiting for the next poll.
      */
     updateGeneration: (workflowId: string, generateId: string, title: string) => Promise<GenerationEntry>;
+    /**
+     * Replace ONE result item's tag set (PUT
+     * .../generate/{id}/result/{index}/tags `{ tags }`). Resolves with the
+     * server-normalized set only after acceptance, then mirrors it into the
+     * local summaries (and protects it from a list poll that was already in
+     * flight) so the settings dialog/viewer read the persisted tags at once.
+     */
+    updateGenerationResultTags: (
+        workflowId: string,
+        generateId: string,
+        resultIndex: number,
+        tags: string[]
+    ) => Promise<GenerationResultTagsUpdate>;
     deleteGeneration: (workflowId: string, generateId: string) => Promise<void>;
 };
 
@@ -159,25 +179,31 @@ const DEFAULT_CONFIG: DashboardStore['config'] = {
     pollIntervalMs: GENERATION_STATUS_POLL_INTERVAL_MS
 };
 
-// ── Generation rename sequencing ─────────────────────────────────────
-// A list poll can already be in flight when a rename PUT succeeds: the poll
-// started before acceptance and resolves after the local mirror with server
-// data that predates the rename. Each confirmed rename takes a strictly
-// increasing epoch and remembers the persisted title. A list request records
-// the epoch it started at, and the response overlays ONLY titles confirmed
-// after that request started. A request that starts after every confirmation
-// replaces the list wholesale, so a legitimately newer server title is never
-// hidden and no override survives beyond the pre-confirmation response.
+// ── Generation mutation sequencing ───────────────────────────────────
+// A list poll can already be in flight when a rename PUT or a result-tag PUT
+// succeeds: the poll started before acceptance and resolves after the local
+// mirror with server data that predates the mutation. Each confirmed mutation
+// takes a strictly increasing epoch and remembers the persisted value. A list
+// request records the epoch it started at, and the response overlays ONLY
+// values confirmed after that request started. A request that starts after
+// every confirmation replaces the list wholesale, so a legitimately newer
+// server value is never hidden and no override survives beyond the
+// pre-confirmation response.
 type ConfirmedGenerationTitle = { epoch: number; title: string };
+type ConfirmedGenerationTags = { epoch: number; tags: string[] };
 
 const generationTitleKey = (workflowId: string, generateId: string): string =>
     // NUL separator — cannot occur in ids, so workflow/generation pairs stay
     // unambiguous.
     `${workflowId}\u0000${generateId}`;
 
+// Tags are per result item, so the key carries the result index as well.
+const generationTagsKey = (workflowId: string, generateId: string, resultIndex: number): string =>
+    `${workflowId}\u0000${generateId}\u0000${resultIndex}`;
+
 /**
  * Apply a list response that may predate one or more confirmed renames.
- * Fast path (no rename confirmed since the request started) keeps the server
+ * Fast path (no mutation confirmed since the request started) keeps the server
  * array as-is. Otherwise only summaries whose confirmed epoch is newer than
  * the request start get the confirmed title; membership, status and every
  * other list field remain server-owned.
@@ -194,6 +220,34 @@ const mergeConfirmedGenerationTitles = (
         const confirmed = confirmedTitles.get(generationTitleKey(workflowId, generation.id));
         if (!confirmed || confirmed.epoch <= requestEpoch) return generation;
         return { ...generation, title: confirmed.title };
+    });
+};
+
+/**
+ * Apply a list response that may predate confirmed per-result tag updates.
+ * Same epoch rule as titles: only result items confirmed AFTER the request
+ * started keep the locally confirmed tags; everything else (result ordering,
+ * kinds, sizes, node ids) remains server-owned. A summary that lost the tagged
+ * result item (server-side shape change) is left untouched.
+ */
+const mergeConfirmedGenerationTags = (
+    generations: GenerationSummary[],
+    workflowId: string,
+    requestEpoch: number,
+    confirmedTags: Map<string, ConfirmedGenerationTags>,
+    currentEpoch: number
+): GenerationSummary[] => {
+    if (requestEpoch === currentEpoch) return generations;
+    return generations.map((generation) => {
+        const items = generation.resultItems ?? [];
+        let changed = false;
+        const resultItems = items.map((item, resultIndex) => {
+            const confirmed = confirmedTags.get(generationTagsKey(workflowId, generation.id, resultIndex));
+            if (!confirmed || confirmed.epoch <= requestEpoch) return item;
+            changed = true;
+            return { ...item, tags: confirmed.tags };
+        });
+        return changed ? { ...generation, resultItems } : generation;
     });
 };
 
@@ -218,11 +272,14 @@ export const DashboardStoreProvider: React.FC<{
         []
     );
 
-    // Rename sequencing state (see the helpers above DEFAULT_CONFIG). Refs
-    // keep it out of render state: bumps never need to re-render, and a poll
-    // can read the values when its response lands.
-    const generationRenameEpochRef = useRef(0);
+    // Generation mutation sequencing state (see the helpers above
+    // DEFAULT_CONFIG): ONE epoch counter covers titles and result tags so a
+    // request snapshots a single "before" value. Refs keep this out of render
+    // state: bumps never need to re-render, and a poll can read the values
+    // when its response lands.
+    const generationMutationEpochRef = useRef(0);
     const confirmedGenerationTitlesRef = useRef(new Map<string, ConfirmedGenerationTitle>());
+    const confirmedGenerationTagsRef = useRef(new Map<string, ConfirmedGenerationTags>());
 
     // Persist selectedId whenever it changes.
     useEffect(() => {
@@ -367,19 +424,28 @@ export const DashboardStoreProvider: React.FC<{
     );
 
     const refreshGenerations = useCallback(async (workflowId: string) => {
-        // Snapshot the rename epoch BEFORE the request leaves: anything
+        // Snapshot the mutation epoch BEFORE the request leaves: anything
         // confirmed while this list call is in flight postdates its payload.
-        const requestEpoch = generationRenameEpochRef.current;
+        const requestEpoch = generationMutationEpochRef.current;
         try {
             const { generations } = await fetchGenerationsApi(`${store.config.baseUrl}`, workflowId);
             setStore((prev) => ({
                 ...prev,
-                generations: mergeConfirmedGenerationTitles(
-                    generations,
+                // Titles and per-result tags follow the same epoch rule; the
+                // common fast path (nothing confirmed mid-flight) returns the
+                // server array untouched.
+                generations: mergeConfirmedGenerationTags(
+                    mergeConfirmedGenerationTitles(
+                        generations,
+                        workflowId,
+                        requestEpoch,
+                        confirmedGenerationTitlesRef.current,
+                        generationMutationEpochRef.current
+                    ),
                     workflowId,
                     requestEpoch,
-                    confirmedGenerationTitlesRef.current,
-                    generationRenameEpochRef.current
+                    confirmedGenerationTagsRef.current,
+                    generationMutationEpochRef.current
                 )
             }));
         } catch {
@@ -417,7 +483,7 @@ export const DashboardStoreProvider: React.FC<{
             // Take the new epoch and remember the confirmed title BEFORE the
             // state update, so any in-flight poll that resolves afterwards
             // sees that its payload predates this confirmation.
-            const epoch = ++generationRenameEpochRef.current;
+            const epoch = ++generationMutationEpochRef.current;
             confirmedGenerationTitlesRef.current.set(generationTitleKey(workflowId, generateId), {
                 epoch,
                 title: confirmedTitle
@@ -427,6 +493,55 @@ export const DashboardStoreProvider: React.FC<{
                 generations: prev.generations.map((g) => (g.id === generateId ? { ...g, title: confirmedTitle } : g))
             }));
             return generation;
+        },
+        [store.config.baseUrl, setStore]
+    );
+
+    // Replace one result item's tags. The server response carries the
+    // NORMALIZED set it persisted (trimmed/deduped), so that echo — not the
+    // submitted input — is what gets mirrored into the local summaries. The
+    // epoch is taken BEFORE the state update so an in-flight list poll that
+    // resolves afterwards cannot restore the pre-update tag set. A failed
+    // request throws and leaves the local list untouched (the previous tags
+    // stay displayed). Tagging never touches the generation title, status or
+    // media: only `resultItems[resultIndex].tags` changes.
+    const updateGenerationResultTags = useCallback(
+        async (
+            workflowId: string,
+            generateId: string,
+            resultIndex: number,
+            tags: string[]
+        ): Promise<GenerationResultTagsUpdate> => {
+            const response = await updateGenerationResultTagsApi(
+                `${store.config.baseUrl}`,
+                workflowId,
+                generateId,
+                resultIndex,
+                tags
+            );
+            // Contract guarantees the normalized set; fall back to the
+            // submitted set only if a response unexpectedly omits it (mirrors
+            // the title fallback above — never report a silent empty state).
+            const confirmedTags = Array.isArray(response.tags) ? response.tags : tags;
+            const epoch = ++generationMutationEpochRef.current;
+            confirmedGenerationTagsRef.current.set(generationTagsKey(workflowId, generateId, resultIndex), {
+                epoch,
+                tags: confirmedTags
+            });
+            setStore((prev) => ({
+                ...prev,
+                generations: prev.generations.map((generation) =>
+                    generation.id !== generateId
+                        ? generation
+                        : {
+                              ...generation,
+                              resultItems: (generation.resultItems ?? []).map((item, itemIndex) =>
+                                  itemIndex === resultIndex ? { ...item, tags: confirmedTags } : item
+                              )
+                          }
+                )
+            }));
+            return { ...response, tags: confirmedTags };
         },
         [store.config.baseUrl, setStore]
     );
@@ -460,6 +575,7 @@ export const DashboardStoreProvider: React.FC<{
             refreshGenerations,
             fetchGeneration,
             updateGeneration,
+            updateGenerationResultTags,
             deleteGeneration
         }}>
             {children}

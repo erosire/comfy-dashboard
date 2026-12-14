@@ -22,6 +22,8 @@ export * from './DashboardHeaderControls';
 export * from './FooterActions';
 export * from './RenameWorkflowDialog';
 export * from './RenameGenerationDialog';
+export * from './GenerationSettingsDialog';
+export * from './GenerationErrorDialog';
 export * from './GpuSelectDialog';
 export * from './DeleteWorkflowDialog';
 export * from './GenerationLogDialog';

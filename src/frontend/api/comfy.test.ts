@@ -6,7 +6,7 @@
 // multi-step spawn/snapshot/submit sequence.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runWorkflow, updateGeneration } from './comfy';
+import { runWorkflow, updateGeneration, updateGenerationResultTags } from './comfy';
 import type { GenerationEntry } from './comfy';
 
 beforeEach(() => {
@@ -193,5 +193,96 @@ describe('updateGeneration', () => {
         await expect(
             updateGeneration('http://dashboard.example/v1/comfy', 'workflow-1', 'missing', { title: 'x' })
         ).rejects.toThrow('generation not found');
+    });
+});
+
+// ── Per-result tags ────────────────────────────────────────────────────
+//
+// PUT .../generate/{generateId}/result/{resultIndex}/tags with exactly
+// `{ tags }` — a WHOLE-SET replacement ([] clears). IDs are URL-encoded, the
+// response echoes the server-normalized set, and server validation errors are
+// surfaced verbatim so the settings dialog can show them.
+describe('updateGenerationResultTags', () => {
+    it('PUTs the exact tag array to the encoded result route and returns the normalized echo', async () => {
+        const update = {
+            generationId: 'generate 1',
+            resultIndex: 2,
+            tags: ['Portrait', 'night']
+        };
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify(update), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        const result = await updateGenerationResultTags(
+            'http://dashboard.example/v1/comfy',
+            'workflow 1',
+            'generate 1',
+            2,
+            ['  Portrait ', 'night', 'portrait']
+        );
+
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            [
+                'http://dashboard.example/v1/comfy/workflows/workflow%201/generate/generate%201/result/2/tags',
+                {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ tags: ['  Portrait ', 'night', 'portrait'] })
+                }
+            ]
+        ]);
+        expect(result).toEqual(update);
+    });
+
+    it('sends [] to clear the whole set', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify({ generationId: 'gen-1', resultIndex: 0, tags: [] }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        const result = await updateGenerationResultTags(
+            'http://dashboard.example/v1/comfy',
+            'wf-1',
+            'gen-1',
+            0,
+            []
+        );
+
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            [
+                'http://dashboard.example/v1/comfy/workflows/wf-1/generate/gen-1/result/0/tags',
+                {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ tags: [] })
+                }
+            ]
+        ]);
+        expect(result).toEqual({ generationId: 'gen-1', resultIndex: 0, tags: [] });
+    });
+
+    it('throws the server validation message and falls back to the HTTP status text', async () => {
+        vi.mocked(fetch).mockResolvedValueOnce(
+            new Response(JSON.stringify({ error: 'tag "x" exceeds 64 characters' }), {
+                status: 400,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+        await expect(
+            updateGenerationResultTags('http://dashboard.example/v1/comfy', 'wf-1', 'gen-1', 0, [
+                'x'.repeat(65)
+            ])
+        ).rejects.toThrow('tag "x" exceeds 64 characters');
+
+        // Non-JSON error bodies fall back to the route-specific message.
+        vi.mocked(fetch).mockResolvedValueOnce(new Response('not json', { status: 500 }));
+        await expect(
+            updateGenerationResultTags('http://dashboard.example/v1/comfy', 'wf-1', 'gen-1', 0, ['a'])
+        ).rejects.toThrow('Failed to update result tags (HTTP 500)');
     });
 });

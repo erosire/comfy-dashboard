@@ -5,6 +5,15 @@
 // mirror the on-screen ‹ › arrows. Fully opaque on mobile — the media goes
 // edge to edge.
 //
+// Intrinsic media size: while an image/video result is displayed, a small
+// bottom-left overlay reports its REAL pixel dimensions — image
+// naturalWidth×naturalHeight on load, video videoWidth×videoHeight on
+// loadedmetadata. The value is display-only (read from the loaded element; no
+// server-side decoding), lives inside the click-stopped viewer content so it
+// never closes/reveals the viewer, and resets on every entry navigation until
+// the next media loads. On mobile it is lifted above the revealed bottom
+// rerun/delete controls.
+//
 // Focus is grabbed once on mount (the parent renders this component only
 // while the viewer is open) so keyboard navigation works immediately — an
 // effect, not a ref callback, so later re-renders don't re-steal focus
@@ -118,6 +127,35 @@ const ViewerMobileDeleteDock = styledComponent('div', {
     zIndex: 1
 });
 
+// Intrinsic-dimension label — bottom-left INSIDE the click-stopped
+// viewer-content (a click on it must not close/reveal the viewer). The base
+// recipe is shared; mobile is lifted above the revealed bottom rerun bar and
+// Delete dock (bottom: 84) instead of sitting on their controls.
+const VIEWER_SIZE_LABEL_STYLE = {
+    position: 'absolute' as const,
+    left: 4,
+    zIndex: 2,
+    padding: '3px 8px',
+    borderRadius: theme.radiusSm,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    color: '#ffffff',
+    fontFamily: theme.fontMono,
+    fontSize: theme.fontSize.xs,
+    lineHeight: 1.4,
+    // Display-only: never intercept viewer gestures/clicks.
+    pointerEvents: 'none' as const
+};
+
+const ViewerSizeLabel = styledComponent('div', {
+    ...VIEWER_SIZE_LABEL_STYLE,
+    bottom: 4
+});
+
+const ViewerMobileSizeLabel = styledComponent('div', {
+    ...VIEWER_SIZE_LABEL_STYLE,
+    bottom: 84
+});
+
 export const ResultViewer: React.FC<ResultViewerProps> = ({
     isMobile,
     entriesCount,
@@ -146,6 +184,22 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
     // reset or persistence is needed. Desktop ignores this flag entirely.
     const [mobileOptionsVisible, setMobileOptionsVisible] = React.useState(false);
     const optionsVisible = !isMobile || mobileOptionsVisible;
+    // Real pixel dimensions of the currently displayed media. Cleared on every
+    // entry change (generation/result or URL), then filled by the element's
+    // own load/metadata event — never computed or fetched server-side.
+    const [intrinsicSize, setIntrinsicSize] = React.useState<{ width: number; height: number } | null>(null);
+    const currentEntryKey = current ? `${current.generationId}:${current.resultIndex}` : null;
+    React.useEffect(() => {
+        // Reset before the next media has loaded: showing the PREVIOUS item's
+        // dimensions over freshly navigated media would be wrong.
+        setIntrinsicSize(null);
+    }, [currentEntryKey, mediaUrl]);
+
+    // Guard both intrinsic events: jsdom/older engines can report 0 for an
+    // unloaded element, which must not render "0 × 0".
+    const reportIntrinsicSize = React.useCallback((width: number, height: number) => {
+        if (width > 0 && height > 0) setIntrinsicSize({ width, height });
+    }, []);
     // Reveal helper used by both the backdrop and the edge-to-edge content:
     // on mobile the first tap only reveals; it never closes the viewer.
     const revealMobileOptions = React.useCallback(() => {
@@ -278,6 +332,7 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 style={
                     isMobile
                         ? {
+                              position: 'relative' as const,
                               width: '100vw',
                               height: '100dvh',
                               display: 'flex',
@@ -285,6 +340,7 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                               justifyContent: 'center'
                           }
                         : {
+                              position: 'relative' as const,
                               maxWidth: '85vw',
                               maxHeight: '85vh',
                               display: 'flex',
@@ -301,6 +357,11 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                         src={mediaUrl}
                         alt={`Result ${currentIndex + 1}`}
                         draggable={false}
+                        // Intrinsic pixel size once the browser decoded the
+                        // image — the label is display-only (no server decode).
+                        onLoad={(e) =>
+                            reportIntrinsicSize(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)
+                        }
                         style={{
                             // objectFit contain preserves the aspect
                             // ratio; on mobile the box is the full
@@ -332,6 +393,10 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                         // the resulting mute state so the next remounted
                         // video (per-item key above) starts with it.
                         onVolumeChange={(e) => setViewerAudioMuted(e.currentTarget.muted)}
+                        // Intrinsic pixel size from the video metadata.
+                        onLoadedMetadata={(e) =>
+                            reportIntrinsicSize(e.currentTarget.videoWidth, e.currentTarget.videoHeight)
+                        }
                         style={{
                             maxWidth: isMobile ? '100vw' : '85vw',
                             maxHeight: isMobile ? '100dvh' : '80vh',
@@ -351,6 +416,20 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                         }}
                     />
                 ) : null}
+                {/* Intrinsic dimension overlay — bottom-left inside the
+                    click-stopped content; rendered only once the media has
+                    reported a real (non-zero) size. `×` matches the app's
+                    label style. */}
+                {intrinsicSize &&
+                    (isMobile ? (
+                        <ViewerMobileSizeLabel data-testid="viewer-size">
+                            {intrinsicSize.width} × {intrinsicSize.height}
+                        </ViewerMobileSizeLabel>
+                    ) : (
+                        <ViewerSizeLabel data-testid="viewer-size">
+                            {intrinsicSize.width} × {intrinsicSize.height}
+                        </ViewerSizeLabel>
+                    ))}
             </div>
 
             {/* Right arrow — hidden with the rest of the mobile chrome until

@@ -3,8 +3,9 @@
 //
 // Two presentation modes (toggled from the footer while on this tab):
 //
-//   LIST  — one SINGLE row per generation: [ ||| | id (time) ] — menu
-//           grip, divider, id+time. LIST rows carry no delete control.
+//   LIST  — one SINGLE row per generation: [ id (time) | phase | kind | ||| ]
+//           the settings grip sits at the FAR RIGHT, after the kind badge.
+//           LIST rows carry no delete control.
 //   THUMBS — an ordered masonry grid (4 columns, 2 on mobile) with one
 //           card per generation: the first result item's media streams
 //           straight from the server (no base64 payloads through React),
@@ -17,14 +18,17 @@
 //           column-major and buries the newest mid-page).
 //
 // Shared conventions:
-//   - A generation's label is `title ?? id`: the name click opens the rename
-//     edit view (the id itself and every route/asset path stay stable), and
-//     a custom title replaces the id while keeping the time suffix. The name
-//     click stops propagation so it never opens the viewer/log.
-//   - The id text carries the status purely by color (green = completed
-//     with output, red = failed OR completed but produced no items,
-//     grey = pending/processing), with the generation time in brackets
-//     next to the id when known.
+//   - A generation's label is `title ?? id`: a NON-FAILED name click opens
+//     the rename edit view (the id itself and every route/asset path stay
+//     stable); failed/error names open the error dialog instead (failed
+//     generations cannot be renamed). A custom title replaces the id while
+//     keeping the time suffix. The name click stops propagation so it never
+//     opens the row/card's viewer/error handler.
+//   - The id text carries the status purely by color: green = completed
+//     image output, accent = completed video output (matching the VIDEO
+//     badge), warning = completed audio output (matching AUDIO), red =
+//     failed OR completed but produced no items, grey = pending/processing.
+//     The generation time stays in brackets next to the id when known.
 //   - A pending/processing generation renders the SERVER-owned `phase`
 //     (preparing… / spawning… / submitting… / running…) next to the id in
 //     LIST rows and inside the THUMB placeholder, so the server's actual
@@ -36,13 +40,16 @@
 //     the highest kind. Runs with no output yet show no badge.
 //   - Click behavior: a generation WITH results opens the full-screen
 //     result viewer; a FAILED/ERRORED generation (red — including a
-//     "completed" run that produced no output) opens its .log event trail
-//     in a read-only dialog with a Copy button, for debugging. A failed
-//     run that still captured partial results opens the log too — the
-//     terminal error is the thing worth seeing.
-//   - The ||| grip on the left of a LIST row is a PLACEHOLDER for a
-//     per-generation actions menu: clickable (sg-hover affordance) but
-//     performs no action for now.
+//     "completed" run that produced no output) opens the generation ERROR
+//     dialog (GenerationErrorDialog), whose "View log" action leads to the
+//     existing .log event trail with Copy + retry. A failed run that still
+//     captured partial results opens the error dialog too — the terminal
+//     error is the thing worth seeing first.
+//   - The ||| grip is a PER-GENERATION SETTINGS button at the FAR RIGHT of a
+//     LIST row (after the phase/kind badges). Clicking it opens
+//     GenerationSettingsDialog for that generation (name, per-image tags, run
+//     details) and stops propagation so the row's viewer/error handler never
+//     fires. THUMBS cards do not carry the grip.
 //   - Delete removes a generation immediately — no confirmation dialog
 //     (quick-deleting is the point). It is offered in THUMBS (the labeled
 //     button at the card's bottom-right) and in the result viewer; LIST
@@ -95,12 +102,12 @@ const QueueItemEl = styled('div')({
     backgroundColor: theme.surface2
 });
 
-// GenMenuGrip — the ||| menu button at the left of a generation row.
-// PLACEHOLDER: the per-generation actions menu will hang off this button
-// later; for now it is clickable but performs no action. It carries the
-// shared sg-hover hook so it reads as interactive. The three bars are
-// CSS-drawn so they stay crisp at any UI scale — no font glyph to
-// misalign.
+// GenMenuGrip — the ||| settings button at the FAR RIGHT of a generation row
+// (after the phase/kind badges). Clicking it opens this generation's settings
+// dialog (name/tags/run details); the separate divider keeps it visually
+// distinct from the metadata while its stopPropagation keeps the row's
+// open-viewer/error handler out. The three bars are CSS-drawn so they stay
+// crisp at any UI scale — no font glyph to misalign.
 const GenMenuGrip = styled('button')({
     display: 'inline-flex',
     alignItems: 'center',
@@ -351,12 +358,22 @@ export type GenerationsPaneProps = {
     generations: GenerationSummary[];
     /** Opens the result viewer positioned at the generation's first result. */
     onOpenViewer: (generationId: string) => void;
-    /** Opens the generation's .log event trail dialog (failed/error runs). */
-    onShowLog: (generationId: string) => void;
+    /**
+     * Opens the generation error dialog (failed status, or "completed" with
+     * no output). Failed row/card/name clicks route here — NEVER to rename or
+     * the viewer. The error dialog owns the path onward to the .log trail.
+     */
+    onShowError: (generationId: string) => void;
+    /**
+     * Opens the per-generation settings dialog (name, per-image tags, run
+     * details) from the LIST row's far-right ||| grip.
+     */
+    onOpenGenerationSettings: (generationId: string) => void;
     /**
      * Opens the rename edit view for a generation's DISPLAY title. The
      * second argument is the title currently shown (`title ?? id`), used to
-     * seed the input (fully selected) — the id itself never changes.
+     * seed the input (fully selected) — the id itself never changes. Failed
+     * entries never reach this callback (they open the error dialog).
      */
     onRenameGeneration: (generationId: string, currentTitle: string) => void;
     /** Deletes a generation immediately (no confirmation — destructive). */
@@ -372,7 +389,8 @@ export type GenerationsPaneProps = {
 export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
     generations,
     onOpenViewer,
-    onShowLog,
+    onShowError,
+    onOpenGenerationSettings,
     onRenameGeneration,
     onDeleteGeneration,
     view,
@@ -408,20 +426,33 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
             const noOutput = gen.status === 'completed' && !hasResults;
             const failed = gen.status === 'failed' || noOutput;
             const mediaKind = generationMediaKind(gen);
-            const statusColor = failed ? theme.danger : gen.status === 'completed' ? theme.success : theme.textDim;
-            // Failed/error generations open the .log dialog;
-            // successful ones with results open the viewer.
-            // (A failed run with partial results opens the log
-            // — the terminal error is what needs debugging.)
+            // Label color: failed (incl. no-output) keeps danger; a completed
+            // VIDEO entry uses the accent color of its VIDEO badge; completed
+            // images stay success; pending/processing stay dim. Audio follows
+            // its badge warning color when it is the dominant kind.
+            const statusColor = failed
+                ? theme.danger
+                : gen.status === 'completed'
+                  ? mediaKind === 'video'
+                      ? theme.accent
+                      : mediaKind === 'audio'
+                        ? theme.warning
+                        : theme.success
+                  : theme.textDim;
+            // Failed/error generations open the GENERATION ERROR dialog
+            // (which leads on to the .log trail); successful ones with
+            // results open the viewer. A failed run with partial results
+            // opens the error dialog too — the terminal error is what needs
+            // debugging first.
             const tooltip = failed
-                ? `${gen.error ?? 'Completed with no output — treated as failed'} — click to view the log`
+                ? `${gen.error ?? 'Completed with no output — treated as failed'} — click to view the error`
                 : gen.id;
             return (
                 <ThumbCard
                     key={gen.id}
                     data-testid={`gen-thumb-${gen.id}`}
                     style={hasResults || failed ? { cursor: 'pointer' } : undefined}
-                    onClick={failed ? () => onShowLog(gen.id) : hasResults ? () => onOpenViewer(gen.id) : undefined}
+                    onClick={failed ? () => onShowError(gen.id) : hasResults ? () => onOpenViewer(gen.id) : undefined}
                 >
                     {first ? (
                         first.type === 'video' ? (
@@ -450,12 +481,14 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                         <ThumbName title={tooltip} style={{ color: statusColor }}>
                             <GenNameText
                                 data-testid={`gen-rename-${gen.id}`}
-                                // Rename affordance: stop the card's open-viewer /
-                                // log handler from firing, and seed the edit view
-                                // with the currently displayed title (id fallback).
+                                // Non-failed: rename affordance (stop the card's
+                                // open-viewer handler and seed the edit view with
+                                // the current display title). Failed: the error
+                                // dialog — failed generations can never be renamed.
                                 onClick={(e) => {
                                     e.stopPropagation();
-                                    onRenameGeneration(gen.id, gen.title ?? gen.id);
+                                    if (failed) onShowError(gen.id);
+                                    else onRenameGeneration(gen.id, gen.title ?? gen.id);
                                 }}
                             >
                                 {gen.title ?? gen.id}
@@ -472,7 +505,7 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                     </ThumbOverlay>
                     {/* Delete — bottom-right, immediate (no confirmation).
                         stopPropagation keeps the click from opening the viewer
-                        or the log dialog. */}
+                        or the error dialog. */}
                     <ThumbDeleteBtn
                         className="sg-danger"
                         title="Delete this generation"
@@ -513,14 +546,24 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                 const noOutput = gen.status === 'completed' && !hasResults;
                 const failed = gen.status === 'failed' || noOutput;
                 const mediaKind = generationMediaKind(gen);
-                // Status by color alone: green = completed (with output),
-                // red = failed or output-less "completion", grey =
-                // pending/processing.
-                const statusColor = failed ? theme.danger : gen.status === 'completed' ? theme.success : theme.textDim;
-                // Click target: failed/error → the .log dialog (debugging);
-                // completed with results → the result viewer.
+                // Status by color: failed (incl. output-less "completion") is
+                // danger; a completed VIDEO entry uses the accent color of its
+                // VIDEO badge; completed images stay success; audio follows
+                // its badge warning color; pending/processing stays grey.
+                const statusColor = failed
+                    ? theme.danger
+                    : gen.status === 'completed'
+                      ? mediaKind === 'video'
+                          ? theme.accent
+                          : mediaKind === 'audio'
+                            ? theme.warning
+                            : theme.success
+                      : theme.textDim;
+                // Click target: failed/error → the generation ERROR dialog
+                // (whose View log action leads to the .log trail); completed
+                // with results → the result viewer.
                 const tooltip = failed
-                    ? `${gen.error ?? 'Completed with no output — treated as failed'} — click to view the log`
+                    ? `${gen.error ?? 'Completed with no output — treated as failed'} — click to view the error`
                     : gen.id;
                 return (
                     <QueueItemEl
@@ -534,37 +577,19 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                                   }
                                 : undefined
                         }
-                        onClick={failed ? () => onShowLog(gen.id) : hasResults ? () => onOpenViewer(gen.id) : undefined}
+                        onClick={failed ? () => onShowError(gen.id) : hasResults ? () => onOpenViewer(gen.id) : undefined}
                     >
-                        {/* Menu grip — placeholder for the per-generation
-                            actions menu (added later): clickable, but performs
-                            no action yet. The stopPropagation keeps its click
-                            from falling through to the row's open-viewer
-                            handler. */}
-                        <GenMenuGrip
-                            type="button"
-                            className="sg-hover"
-                            aria-label={`Generation ${gen.id} menu`}
-                            title="Menu (coming soon)"
-                            data-testid={`gen-menu-${gen.id}`}
-                            onClick={(e) => e.stopPropagation()}
-                        >
-                            <GenMenuBars aria-hidden>
-                                <GenMenuBar />
-                                <GenMenuBar />
-                                <GenMenuBar />
-                            </GenMenuBars>
-                        </GenMenuGrip>
-                        <GenDivider />
                         <QueueItemName title={tooltip} style={{ color: statusColor }}>
                             <GenNameText
                                 data-testid={`gen-rename-${gen.id}`}
-                                // Rename affordance: stop the row's open-viewer /
-                                // log handler from firing, and seed the edit view
-                                // with the currently displayed title (id fallback).
+                                // Non-failed: rename affordance (stop the row's
+                                // open-viewer handler and seed the edit view with
+                                // the current display title). Failed: the error
+                                // dialog — failed generations can never be renamed.
                                 onClick={(e) => {
                                     e.stopPropagation();
-                                    onRenameGeneration(gen.id, gen.title ?? gen.id);
+                                    if (failed) onShowError(gen.id);
+                                    else onRenameGeneration(gen.id, gen.title ?? gen.id);
                                 }}
                             >
                                 {gen.title ?? gen.id}
@@ -580,6 +605,28 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                             spawning / submitting / running are visible here. */}
                         <GenPhase gen={gen} />
                         <GenKindBadge kind={mediaKind} genId={gen.id} />
+                        {/* Settings grip — FAR RIGHT, after the phase/kind
+                            badges (the requested position). It stops the click
+                            from reaching the row's open-viewer/error handler
+                            and opens THIS generation's settings dialog. */}
+                        <GenDivider />
+                        <GenMenuGrip
+                            type="button"
+                            className="sg-hover"
+                            aria-label={`Generation ${gen.id} settings`}
+                            title="Generation settings"
+                            data-testid={`gen-settings-${gen.id}`}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenGenerationSettings(gen.id);
+                            }}
+                        >
+                            <GenMenuBars aria-hidden>
+                                <GenMenuBar />
+                                <GenMenuBar />
+                                <GenMenuBar />
+                            </GenMenuBars>
+                        </GenMenuGrip>
                     </QueueItemEl>
                 );
             })}

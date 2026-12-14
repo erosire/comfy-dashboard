@@ -57,7 +57,8 @@ function renderThumbs(isMobile: boolean): void {
         <GenerationsPane
             generations={generations}
             onOpenViewer={vi.fn()}
-            onShowLog={vi.fn()}
+            onShowError={vi.fn()}
+            onOpenGenerationSettings={vi.fn()}
             onRenameGeneration={vi.fn()}
             onDeleteGeneration={vi.fn()}
             view="thumbs"

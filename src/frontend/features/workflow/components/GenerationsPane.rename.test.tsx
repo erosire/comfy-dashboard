@@ -1,9 +1,10 @@
 // GenerationsPane — display-title rename affordance.
 //
 // The OUTPUT tab renders `title ?? id` (never the id unconditionally), keeps
-// the generated-time suffix, and clicking the NAME opens the rename edit view
-// with the CURRENT display title as its seed. The name click must NOT bubble
-// to the row/card open-viewer or failed-run log handler.
+// the generated-time suffix, and clicking a NON-FAILED name opens the rename
+// edit view with the CURRENT display title as its seed. Failed names route to
+// the generation ERROR dialog instead (failed generations cannot be renamed).
+// Either name click must NOT bubble to the row/card open-viewer/error handler.
 //
 // Both presentation modes are covered: the LIST row name and the THUMB card
 // overlay name are separate elements and can regress independently.
@@ -61,7 +62,8 @@ type Spies = ReturnType<typeof makeSpies>;
 function makeSpies() {
     return {
         onOpenViewer: vi.fn<(generationId: string) => void>(),
-        onShowLog: vi.fn<(generationId: string) => void>(),
+        onShowError: vi.fn<(generationId: string) => void>(),
+        onOpenGenerationSettings: vi.fn<(generationId: string) => void>(),
         onRenameGeneration: vi.fn<(generationId: string, currentTitle: string) => void>()
     };
 }
@@ -73,7 +75,8 @@ function renderPane(view: 'list' | 'thumbs'): Spies {
             <GenerationsPane
                 generations={[renamedGen, fallbackGen, failedGen]}
                 onOpenViewer={spies.onOpenViewer}
-                onShowLog={spies.onShowLog}
+                onShowError={spies.onShowError}
+                onOpenGenerationSettings={spies.onOpenGenerationSettings}
                 onRenameGeneration={spies.onRenameGeneration}
                 onDeleteGeneration={vi.fn()}
                 view={view}
@@ -109,7 +112,7 @@ describe.each(['list', 'thumbs'] as const)('GenerationsPane %s view — rename n
         expect(nameEl('gen-failed').textContent).toBe('Broken run');
     });
 
-    it('clicking the name seeds the rename with the current display title and does not open viewer/log', () => {
+    it('successful name clicks seed the rename; a failed name opens the error dialog instead', () => {
         const spies = renderPane(view);
 
         click(nameEl('gen-renamed'));
@@ -117,17 +120,19 @@ describe.each(['list', 'thumbs'] as const)('GenerationsPane %s view — rename n
         expect(spies.onRenameGeneration).toHaveBeenCalledWith('gen-renamed', 'Portrait sweep');
         // The row/card click handler must not fire through the name.
         expect(spies.onOpenViewer).not.toHaveBeenCalled();
-        expect(spies.onShowLog).not.toHaveBeenCalled();
+        expect(spies.onShowError).not.toHaveBeenCalled();
 
         // Fallback label seeds the id itself.
         click(nameEl('gen-fallback'));
         expect(spies.onRenameGeneration).toHaveBeenLastCalledWith('gen-fallback', 'gen-fallback');
         expect(spies.onOpenViewer).not.toHaveBeenCalled();
+        expect(spies.onShowError).not.toHaveBeenCalled();
 
-        // A failed row's name opens rename, not the .log dialog.
+        // A failed row's name opens the ERROR dialog (failed generations
+        // cannot be renamed) and never the rename editor.
         click(nameEl('gen-failed'));
-        expect(spies.onRenameGeneration).toHaveBeenLastCalledWith('gen-failed', 'Broken run');
-        expect(spies.onShowLog).not.toHaveBeenCalled();
-        expect(spies.onRenameGeneration).toHaveBeenCalledTimes(3);
+        expect(spies.onShowError).toHaveBeenLastCalledWith('gen-failed');
+        expect(spies.onRenameGeneration).toHaveBeenCalledTimes(2);
+        expect(spies.onOpenViewer).not.toHaveBeenCalled();
     });
 });

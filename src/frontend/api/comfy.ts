@@ -84,6 +84,15 @@ export type GenerationResultItem = {
     mimeType: string;
     size: number;
     nodeId: string;
+    /**
+     * User-assigned tags for this individual result item. ABSENT means "no
+     * tags" (older server records); an empty array means "cleared". Tags are
+     * per image/result, never per generation: a multi-result run tags each
+     * result independently. The server owns normalization (trim,
+     * case-insensitive dedupe preserving first spelling/order, max 16 tags,
+     * max 64 chars/tag); the update route replaces the whole set in one PUT.
+     */
+    tags?: string[];
 };
 
 /**
@@ -206,11 +215,11 @@ export type WorkflowRunRequest = {
     name?: string;
     /**
      * Optional naming PREFIX for the server-created generation. The SERVER
-     * owns the timestamp: it appends its existing `YYYYMMDD-HHMMSS` stamp, so
-     * the resulting label is `<namePrefix>_<timestamp>`. Ignored when an
-     * explicit `name` is supplied. The dashboard never generates a timestamp
-     * itself — the result viewer only sends the prefix ("Default", or the
-     * selected input workflow's name).
+     * owns the generation timestamp: it appends the generation-specific
+     * `DDHHMMSS` stamp, so the resulting label is `<namePrefix>_DDHHMMSS`.
+     * Ignored when an explicit `name` is supplied. The dashboard never
+     * generates a timestamp itself — the result viewer only sends the prefix
+     * ("Default", or the selected input workflow's name).
      */
     namePrefix?: string;
     /** Optional preference profile resolved server-side. */
@@ -337,7 +346,7 @@ export async function deleteWorkflow(
 //   { prompt?, sourceGenerationId?, gpu?, podUrl?, placement?, name?, namePrefix?, profile? }
 // JSON keys are camelCase (unlike the legacy cloud prompt body). The body is
 // forwarded unchanged — `namePrefix` reaches the server as-is and the server
-// appends its own timestamp.
+// appends its own generation-specific DDHHMMSS timestamp.
 export async function runWorkflow(
     baseUrl: string,
     workflowId: string,
@@ -433,6 +442,52 @@ export async function updateGeneration(
         throw new Error(message);
     }
     return (await response.json()) as { generation: GenerationEntry };
+}
+
+/**
+ * Response of the per-result tag update — the server echoes which generation
+ * result was tagged and the NORMALIZED set it persisted (trimmed, deduped
+ * case-insensitively, first spelling/order kept).
+ */
+export type GenerationResultTagsUpdate = {
+    generationId: string;
+    resultIndex: number;
+    tags: string[];
+};
+
+// Replace one result item's tag set — PUT
+// .../generate/{generateId}/result/{resultIndex}/tags with exactly `{ tags }`.
+//
+// The set is replaced WHOLE: `[]` clears the tags. The server trims, dedupes
+// case-insensitively (first spelling/order wins), caps the list at 16 tags and
+// each tag at 64 characters, and rejects invalid input with `{ error }` —
+// callers must surface that message and must not report success before this
+// request resolves. Only the tags change: the result asset (id, index, media)
+// is untouched, and `resultIndex` addresses the generation's `result` array.
+export async function updateGenerationResultTags(
+    baseUrl: string,
+    workflowId: string,
+    generateId: string,
+    resultIndex: number,
+    tags: string[]
+): Promise<GenerationResultTagsUpdate> {
+    const url =
+        `${baseUrl}/workflows/${encodeURIComponent(workflowId)}/generate/${encodeURIComponent(generateId)}` +
+        `/result/${resultIndex}/tags`;
+    const response = await fetch(url, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tags })
+    });
+    if (!response.ok) {
+        let message = `Failed to update result tags (HTTP ${response.status})`;
+        try {
+            const data = await response.json();
+            if (data?.error) message = data.error;
+        } catch { /* ignore */ }
+        throw new Error(message);
+    }
+    return (await response.json()) as GenerationResultTagsUpdate;
 }
 
 // Build the URL that serves a single generation result (image/video/audio)

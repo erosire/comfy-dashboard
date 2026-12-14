@@ -1,13 +1,15 @@
 // =============================================================================
-// Failed-generation log access tests
+// Failed-generation error/log access tests
 //
 // OUTPUT tab debugging flow:
 //   1. Clicking a FAILED (or output-less "completed") generation row/thumb
-//      opens its .log trail (onShowLog) — NOT the result viewer.
+//      opens the generation ERROR dialog (onShowError) — NOT the result viewer
+//      and NOT the rename editor.
 //   2. Clicking a completed row with results still opens the result viewer.
-//   3. Pending/processing rows stay inert (no log, no viewer yet).
+//   3. Pending/processing rows stay inert (no error, no viewer yet).
 //   4. The GenerationLogDialog renders the fetched log in a read-only text
-//      box, wires its Copy button, and dismisses from the backdrop.
+//      box, wires its Copy button, and dismisses from the backdrop (the error
+//      dialog's View log action leads here).
 //   5. Pending/processing generations render the SERVER-owned phase
 //      (preparing/spawning/submitting/running) in both views.
 // =============================================================================
@@ -71,13 +73,14 @@ const pendingGen = makeGen({ id: 'gen-pending', status: 'pending', completedDate
 
 function renderPane(
     view: 'list' | 'thumbs',
-    spies: { onOpenViewer: (id: string) => void; onShowLog: (id: string) => void }
+    spies: { onOpenViewer: (id: string) => void; onShowError: (id: string) => void }
 ) {
     render(
         <GenerationsPane
             generations={[failedGen, noOutputGen, okGen, pendingGen]}
             onOpenViewer={spies.onOpenViewer}
-            onShowLog={spies.onShowLog}
+            onShowError={spies.onShowError}
+            onOpenGenerationSettings={vi.fn()}
             onRenameGeneration={vi.fn()}
             onDeleteGeneration={vi.fn()}
             view={view}
@@ -87,32 +90,35 @@ function renderPane(
     );
 }
 
-describe('GenerationsPane — failed-generation click opens the log', () => {
+describe('GenerationsPane — failed-generation click opens the error dialog', () => {
     it.each(['list', 'thumbs'] as const)(
-        '%s view: failed/error generations open the log, results open the viewer, pending stays inert',
+        '%s view: failed/error generations open the error dialog, results open the viewer, pending stays inert',
         (view) => {
-            const spies = { onOpenViewer: vi.fn<(id: string) => void>(), onShowLog: vi.fn<(id: string) => void>() };
+            const spies = {
+                onOpenViewer: vi.fn<(id: string) => void>(),
+                onShowError: vi.fn<(id: string) => void>()
+            };
             renderPane(view, spies);
             const prefix = view === 'list' ? 'gen-item' : 'gen-thumb';
 
-            // Failed run → log dialog (even though it has no results).
+            // Failed run → error dialog (even though it has no results).
             click(container.querySelector(`[data-testid="${prefix}-${failedGen.id}"]`));
-            expect(spies.onShowLog).toHaveBeenCalledWith(failedGen.id);
+            expect(spies.onShowError).toHaveBeenCalledWith(failedGen.id);
             expect(spies.onOpenViewer).not.toHaveBeenCalled();
 
-            // Output-less "completed" run → also treated as failed → log.
+            // Output-less "completed" run → also treated as failed → error.
             click(container.querySelector(`[data-testid="${prefix}-${noOutputGen.id}"]`));
-            expect(spies.onShowLog).toHaveBeenCalledWith(noOutputGen.id);
+            expect(spies.onShowError).toHaveBeenCalledWith(noOutputGen.id);
             expect(spies.onOpenViewer).not.toHaveBeenCalled();
 
-            // Completed with results → result viewer, untouched by the log.
+            // Completed with results → result viewer, untouched by the error.
             click(container.querySelector(`[data-testid="${prefix}-${okGen.id}"]`));
             expect(spies.onOpenViewer).toHaveBeenCalledWith(okGen.id);
-            expect(spies.onShowLog).not.toHaveBeenCalledWith(okGen.id);
+            expect(spies.onShowError).not.toHaveBeenCalledWith(okGen.id);
 
             // Pending → inert.
             click(container.querySelector(`[data-testid="${prefix}-${pendingGen.id}"]`));
-            expect(spies.onShowLog).not.toHaveBeenCalledWith(pendingGen.id);
+            expect(spies.onShowError).not.toHaveBeenCalledWith(pendingGen.id);
             expect(spies.onOpenViewer).not.toHaveBeenCalledWith(pendingGen.id);
         }
     );
@@ -250,7 +256,8 @@ describe('GenerationsPane — server phase', () => {
                 <GenerationsPane
                     generations={[spawningGen, submittingGen, runningGen, pendingGen, okGen]}
                     onOpenViewer={vi.fn()}
-                    onShowLog={vi.fn()}
+                    onShowError={vi.fn()}
+                    onOpenGenerationSettings={vi.fn()}
                     onRenameGeneration={vi.fn()}
                     onDeleteGeneration={vi.fn()}
                     view={view}

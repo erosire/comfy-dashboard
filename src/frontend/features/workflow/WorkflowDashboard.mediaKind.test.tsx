@@ -92,7 +92,8 @@ describe('GenerationsPane — media-kind badge', () => {
             <GenerationsPane
                 generations={gens}
                 onOpenViewer={vi.fn()}
-                onShowLog={vi.fn()}
+                onShowError={vi.fn()}
+                onOpenGenerationSettings={vi.fn()}
                 onRenameGeneration={vi.fn()}
                 onDeleteGeneration={vi.fn()}
                 view={view}

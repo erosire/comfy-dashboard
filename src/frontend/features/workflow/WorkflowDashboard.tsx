@@ -26,7 +26,9 @@ import {
     DashboardHeaderControls,
     DeleteWorkflowDialog,
     FooterActions,
+    GenerationErrorDialog,
     GenerationLogDialog,
+    GenerationSettingsDialog,
     GpuSelectDialog,
     PreferencesDialog,
     RenameGenerationDialog,
@@ -46,6 +48,7 @@ import {
     useWorkflowEditor,
     getViewerInputTargetId,
     setViewerInputTargetId as rememberViewerInputTargetId,
+    type GenerationSettingsSave,
     type GenerationSnapshot,
     type OutputViewMode,
     type PodEntry,
@@ -81,6 +84,7 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             refreshGenerations,
             fetchGeneration,
             updateGeneration,
+            updateGenerationResultTags,
             deleteGeneration
         } = useDashboardStore();
 
@@ -397,6 +401,62 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             resetEditor: editor.resetEditor
         });
 
+        // ── OUTPUT-tab generation dialogs (settings / error) ──────────
+        //
+        // Both dialogs read the CURRENT summary from store state by id: a
+        // poll updates their props while open, and a deleted target simply
+        // stops rendering. Failed row/card/name clicks come from
+        // GenerationsPane as openGenerationError (never rename).
+
+        const [generationSettingsTarget, setGenerationSettingsTarget] = React.useState<string | null>(null);
+        const generationSettings = generationSettingsTarget
+            ? (store.generations.find((generation) => generation.id === generationSettingsTarget) ?? null)
+            : null;
+        const openGenerationSettings = React.useCallback((generationId: string) => {
+            setGenerationSettingsTarget(generationId);
+        }, []);
+        const closeGenerationSettings = React.useCallback(() => setGenerationSettingsTarget(null), []);
+
+        // Apply the title first, then each changed image-result tag set, in
+        // order and awaiting every request. Each store call mirrors its own
+        // successful server response into state before the next one runs; a
+        // later failure therefore leaves earlier successes visible and
+        // rethrows so GenerationSettingsDialog stays open with the message.
+        const saveGenerationSettings = React.useCallback(
+            async (changes: GenerationSettingsSave) => {
+                if (!editingWorkflowId || !generationSettingsTarget) return;
+                if (changes.title !== undefined) {
+                    await updateGeneration(editingWorkflowId, generationSettingsTarget, changes.title);
+                }
+                for (const tagChange of changes.tags) {
+                    await updateGenerationResultTags(
+                        editingWorkflowId,
+                        generationSettingsTarget,
+                        tagChange.resultIndex,
+                        tagChange.tags
+                    );
+                }
+            },
+            [editingWorkflowId, generationSettingsTarget, updateGeneration, updateGenerationResultTags]
+        );
+
+        const [generationErrorTarget, setGenerationErrorTarget] = React.useState<string | null>(null);
+        const generationError = generationErrorTarget
+            ? (store.generations.find((generation) => generation.id === generationErrorTarget) ?? null)
+            : null;
+        const openGenerationError = React.useCallback((generationId: string) => {
+            setGenerationErrorTarget(generationId);
+        }, []);
+        const closeGenerationError = React.useCallback(() => setGenerationErrorTarget(null), []);
+
+        // "View log" in the error dialog: close it and hand the id to the
+        // EXISTING log dialog, keeping Copy + retry/pod controls intact.
+        const viewGenerationErrorLog = React.useCallback(() => {
+            const generationId = generationErrorTarget;
+            setGenerationErrorTarget(null);
+            if (generationId) void generationLog.openGenerationLog(generationId);
+        }, [generationErrorTarget, generationLog.openGenerationLog]);
+
         // Viewer's Delete: quick-delete — the generation is removed
         // immediately (no confirmation dialog). The viewer snapshot was
         // captured when it opened, so the accepted delete also drops that
@@ -511,7 +571,8 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                             onClone={actions.handleClone}
                             generations={store.generations}
                             onOpenViewer={viewer.openViewer}
-                            onShowGenerationLog={generationLog.openGenerationLog}
+                            onShowGenerationError={openGenerationError}
+                            onOpenGenerationSettings={openGenerationSettings}
                             onRenameGeneration={actions.openGenerationRename}
                             onDeleteGeneration={actions.handleDeleteGeneration}
                             outputView={outputView}
@@ -566,6 +627,31 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                         onChange={actions.setGenerationRenameValue}
                         onSubmit={actions.submitGenerationRename}
                         onCancel={actions.cancelGenerationRename}
+                    />
+                )}
+
+                {/* Generation settings dialog — opened from the OUTPUT list
+                    row's far-right ||| grip. Keyed by id so switching targets
+                    reseeds the name/tag drafts; saving applies the title and
+                    only the changed per-image tag sets, awaiting the API. */}
+                {generationSettings && (
+                    <GenerationSettingsDialog
+                        key={generationSettings.id}
+                        generation={generationSettings}
+                        onSave={saveGenerationSettings}
+                        onClose={closeGenerationSettings}
+                    />
+                )}
+
+                {/* Failed-generation ERROR dialog — opened by a failed/error
+                    row, card or name click in BOTH views. Shows the terminal
+                    error (or the no-output fallback) with wrapping text, and
+                    its View log action leads to the existing log/retry dialog. */}
+                {generationError && (
+                    <GenerationErrorDialog
+                        generation={generationError}
+                        onViewLog={viewGenerationErrorLog}
+                        onClose={closeGenerationError}
                     />
                 )}
 
