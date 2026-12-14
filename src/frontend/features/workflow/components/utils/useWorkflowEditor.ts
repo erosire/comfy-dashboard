@@ -15,6 +15,7 @@
 import React from 'react';
 import type { Workflow, WorkflowMeta } from '../../../../api';
 import {
+    applySeedControls,
     applyWidgetEditsToRaw,
     parseWorkflowJson,
     renumberNodes,
@@ -289,6 +290,40 @@ export function useWorkflowEditor({
         );
     }, [rawJson, nodes, promptFields, promptFieldLabels, inputFields]);
 
+    // ── Serialize the run document (executes Control After Generate) ────
+    //
+    // "Control After Generate" is a UI-only ComfyUI widget: the pod never
+    // receives a mode, only the seed VALUE (@presource/comfy
+    // src/node/seed-control.ts holds the whole contract). So the client is the
+    // only place the modes can happen — and it has to happen HERE, at submit
+    // time, because that is the last moment before the document is snapshotted.
+    //
+    // Order matters: advance seeds on the TREE, commit the tree, then
+    // serialize THAT tree. The result is one number doing three jobs — the
+    // value the editor shows, the value widgets_values is saved with, and the
+    // value the pod executes — which is what makes a randomized seed
+    // copyable/auditable after a run. Serializing first and advancing after
+    // would submit the old seed (the original bug: "randomize" did nothing).
+    //
+    // Deliberately NOT used by Save or Clone: those snapshot the page exactly
+    // as the user left it and must never advance a seed behind their back.
+    // Reruns by sourceGenerationId do not pass through here either — the
+    // server replays the stored document, so the same seeds run again.
+    const serializeRunRaw = React.useCallback((): Record<string, unknown> | null => {
+        if (!rawJson) return null;
+        const { nodes: runNodes, changes } = applySeedControls(nodes);
+        // No seeds in "randomize/increment/decrement" (or all at a bound) —
+        // skip the setState so an ordinary run re-renders nothing.
+        if (changes.length > 0) setNodes(runNodes);
+        return writeInputFieldsToRaw(
+            writePromptFieldLabelsToRaw(
+                writePromptFieldsToRaw(applyWidgetEditsToRaw(rawJson, runNodes), promptFields),
+                promptFieldLabels
+            ),
+            inputFields
+        );
+    }, [rawJson, nodes, promptFields, promptFieldLabels, inputFields, setNodes]);
+
     // ── Save workflow edits ────────────────────────────────────────────
     // Persist the editor tree's widget edits back into the stored workflow
     // json (the tree — not rawJson — holds the user's edits).
@@ -345,6 +380,7 @@ export function useWorkflowEditor({
         handleDragLeave,
         handleCopyJson,
         serializeCurrentRaw,
+        serializeRunRaw,
         handleSave,
         resetEditor
     };

@@ -113,7 +113,11 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             generations: store.generations,
             // Every editor-driven run sends this lossless document as the
             // prompt payload; the server resolves preferences + converts it.
-            getCurrentRaw: editor.serializeCurrentRaw,
+            // Runs use the RUN serializer, not the Save/Clone one: it executes
+            // "Control After Generate" (randomize/increment/decrement) on the
+            // editor tree first, so the pod gets the advanced seed — see
+            // @presource/comfy seed-control.ts and editor.serializeRunRaw.
+            getCurrentRaw: editor.serializeRunRaw,
             // Immediate post-202 refresh so the accepted generation appears
             // before the next poll tick.
             refreshGenerations
