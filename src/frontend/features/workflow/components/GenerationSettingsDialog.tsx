@@ -29,6 +29,18 @@
 //   - The dialog closes only after every update resolves. On failure it stays
 //     open with an explicit error; updates that already succeeded were
 //     mirrored into store state by the caller, so nothing silently disappears.
+//
+// Restore semantics (implemented in the parent, awaited here):
+//   - The footer's far-LEFT Restore button replaces the current workflow's
+//     raw document with the settings target generation's stored snapshot
+//     (the same lossless prompt source Fork copies) — it never creates a new
+//     workflow. Save stays at the far right; Cancel is gone because the
+//     backdrop/Escape dismissal already covers it.
+//   - Restore is async and mutually exclusive with Save: both buttons are
+//     disabled while either runs, and each handler re-checks the busy flags so
+//     a queued click cannot start a second concurrent action.
+//   - The dialog closes only after a successful restore; a rejected restore
+//     keeps it open with an explicit restore error.
 
 import React from 'react';
 import { styledComponent } from '@presource/react';
@@ -149,16 +161,6 @@ const SettingsTitle = styledComponent('div', {
     marginBottom: 4
 });
 
-const SettingsIdentifier = styledComponent('div', {
-    fontSize: theme.fontSize.xs,
-    color: theme.textFaint,
-    fontFamily: theme.fontMono,
-    marginBottom: 12,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap'
-});
-
 const SettingsSection = styledComponent('div', {
     borderTop: `1px solid ${theme.border}`,
     paddingTop: 12,
@@ -271,9 +273,12 @@ const SettingsError = styledComponent('div', {
     wordBreak: 'break-word'
 });
 
+// Footer: Restore owns the FAR LEFT, Save the far right. `space-between`
+// spreads the two; the gap keeps a sane minimum separation on narrow panels.
 const SettingsActions = styledComponent('div', {
     display: 'flex',
-    justifyContent: 'flex-end',
+    justifyContent: 'space-between',
+    alignItems: 'center',
     gap: 8,
     marginTop: 16
 });
@@ -303,13 +308,20 @@ export type GenerationSettingsDialogProps = {
      * throw keeps the dialog open and shows the message.
      */
     onSave: (changes: GenerationSettingsSave) => Promise<void>;
-    /** Cancel / backdrop / Escape. */
+    /**
+     * Replaces the currently edited workflow's raw document with this
+     * generation's stored snapshot (prompt-tab selections reconciled by the
+     * editor hook). Awaited: a throw keeps the dialog open with the message.
+     */
+    onRestore: () => Promise<void>;
+    /** Backdrop / Escape dismissal. */
     onClose: () => void;
 };
 
 export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> = ({
     generation,
     onSave,
+    onRestore,
     onClose
 }) => {
     const failed = isFailedGeneration(generation);
@@ -329,7 +341,14 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
         return drafts;
     });
     const [saving, setSaving] = React.useState(false);
+    // Restore is a second async footer action. Both flags gate BOTH buttons so
+    // this dialog's Save PUTs and the parent's workflow PATCH can never
+    // interleave (the workflow editor keeps its own unrelated `saving` flag).
+    const [restoring, setRestoring] = React.useState(false);
     const [error, setError] = React.useState<string | null>(null);
+
+    // Shared busy gate: any in-flight footer action blocks the other one.
+    const busy = saving || restoring;
 
     // Move focus INTO the modal as soon as it mounts. Without this the opener
     // (the row's ||| grip) keeps focus outside the overlay, so a real Escape
@@ -342,6 +361,10 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
     }, []);
 
     const submit = React.useCallback(async () => {
+        // Re-check the busy gate inside the handler too: a disabled attribute
+        // stops pointer clicks, but a click that was already queued in the
+        // same frame still reaches this handler.
+        if (busy) return;
         // Title change — skipped entirely for failed entries (read-only) and
         // for blank/unchanged input (blank mirrors the rename dialog's
         // "cancel, keep the previous title" behavior).
@@ -393,7 +416,31 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
         } finally {
             setSaving(false);
         }
-    }, [failed, titleDraft, generation.id, generation.title, imageResults, tagDrafts, onSave, onClose]);
+    }, [busy, failed, titleDraft, generation.id, generation.title, imageResults, tagDrafts, onSave, onClose]);
+
+    // Restore — the parent fetches the generation snapshot and PATCHes the
+    // edited workflow's raw document, so this handler only owns the busy
+    // flag, dismissal and error text. Title/tag drafts are NOT involved: they
+    // stay untouched (the dialog closes on success, discarding them).
+    const restore = React.useCallback(async () => {
+        // Same in-handler busy gate as submit (see above).
+        if (busy) return;
+        setRestoring(true);
+        setError(null);
+        try {
+            await onRestore();
+            onClose();
+        } catch (err) {
+            // Keep the dialog open so the user sees why nothing was restored.
+            // The parent only PATCHes after fetch + parse + reconciliation
+            // succeed, so a rejection here means the workflow is unchanged.
+            setError(
+                `Failed to restore workflow: ${err instanceof Error ? err.message : String(err)}`
+            );
+        } finally {
+            setRestoring(false);
+        }
+    }, [busy, onRestore, onClose]);
 
     return (
         <SettingsOverlay
@@ -417,7 +464,6 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
                 onClick={(e) => e.stopPropagation()}
             >
                 <SettingsTitle>Generation Settings</SettingsTitle>
-                <SettingsIdentifier title={generation.id}>{generation.id}</SettingsIdentifier>
 
                 {/* Name — editable only for non-failed entries. */}
                 <SettingsFieldLabel htmlFor="generation-settings-name">Name</SettingsFieldLabel>
@@ -522,12 +568,23 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
                 )}
 
                 <SettingsActions>
-                    <Btn onClick={onClose} disabled={saving} data-testid="generation-settings-cancel">
-                        Cancel
+                    {/* Restore sits at the FAR LEFT: it rewrites the current
+                        workflow from this generation's stored document, so it
+                        is the most consequential footer action. It is NOT a
+                        fork — nothing new is created. */}
+                    <Btn
+                        onClick={() => void restore()}
+                        disabled={busy}
+                        data-testid="generation-settings-restore"
+                    >
+                        {restoring ? 'Restoring…' : 'Restore'}
                     </Btn>
+                    {/* Save stays at the far right (the primary action). The
+                        old Cancel button was removed: the backdrop and Escape
+                        still dismiss the modal (see the overlay handlers). */}
                     <BtnPrimary
                         onClick={() => void submit()}
-                        disabled={saving}
+                        disabled={busy}
                         data-testid="generation-settings-save"
                     >
                         {saving ? 'Saving…' : 'Save'}

@@ -15,6 +15,14 @@
 //      silent partial success.
 //   5. A failed generation's settings have no name editor; its partial image
 //      tags still save and no title request is sent.
+//   6. Restore fetches THIS generation's stored snapshot, PATCHes the CURRENT
+//      workflow's raw in place (no fork/create), reconciles the PROMPT tab
+//      against the restored tree (valid key + label survive, invalid ones are
+//      dropped), loads the restored structure, and never fires the generation
+//      settings Save APIs.
+//   7. A restore whose snapshot fetch/parse fails keeps the dialog open with
+//      the error and PATCHes nothing — an empty `{}` document can never wipe
+//      a valid workflow.
 // =============================================================================
 
 import React from 'react';
@@ -22,7 +30,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vite
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react-dom/test-utils';
 import { App } from '../../App';
-import { updateGeneration, updateGenerationResultTags } from '../../api';
+import { createWorkflow, fetchGeneration, updateGeneration, updateGenerationResultTags, updateWorkflow } from '../../api';
 
 const BASE_URL = 'http://api.example/v1/comfy';
 
@@ -53,7 +61,12 @@ const fixtures = vi.hoisted(() => {
                 properties: {},
                 inputs: [],
                 outputs: [{ name: 'image', type: 'IMAGE', links: [1], slot_index: 0 }],
-                widgets_values: ['']
+                // TWO widgets so this workflow can select a prompt key the
+                // restored snapshot no longer offers. Node 7 renumbers to 1
+                // (execution order), so widget 0 is registry-named `data_uri`
+                // (key "1:data_uri") and widget 1 has no registry name and
+                // falls back to "1:widget_1".
+                widgets_values: ['', 'current-only']
             },
             {
                 id: 901,
@@ -68,7 +81,63 @@ const fixtures = vi.hoisted(() => {
                 outputs: []
             }
         ],
-        links: [{ id: 1, origin_id: 7, origin_slot: 0, target_id: 901, target_slot: 0, type: 'IMAGE' }]
+        links: [{ id: 1, origin_id: 7, origin_slot: 0, target_id: 901, target_slot: 0, type: 'IMAGE' }],
+        // The CURRENT PROMPT-tab state. "1:data_uri" also resolves in the
+        // restored snapshot (it keeps a data_uri widget on the renumbered
+        // node 1) so it must survive together with its label; "1:widget_1"
+        // and its label have no matching widget there and must disappear.
+        extra: {
+            promptFields: ['1:data_uri', '1:widget_1'],
+            promptFieldLabels: { '1:data_uri': 'Prompt', '1:widget_1': 'Stale label' }
+        }
+    };
+
+    // The settings target generation's stored `prompt`: a DIFFERENT, valid v1
+    // document (a linked two-node graph with no `current-only` widget) — proof
+    // that the current raw is REPLACED by this snapshot and that renumbering
+    // gives its first node id 1, where `data_uri` resolves but `widget_1`
+    // does not. The link is required: the load pipeline (sortNodesDeep)
+    // discards nodes with no links at all, since ComfyUI never executes them.
+    const RESTORED_RAW: Record<string, unknown> = {
+        version: 1,
+        nodes: [
+            {
+                id: 42,
+                type: 'UniversalDataToImage',
+                pos: [10, 20],
+                size: [300, 120],
+                flags: {},
+                order: 0,
+                mode: 0,
+                properties: {},
+                inputs: [],
+                outputs: [{ name: 'image', type: 'IMAGE', links: [5], slot_index: 0 }],
+                widgets_values: ['data:image/png;base64,restored']
+            },
+            {
+                id: 43,
+                type: 'PreviewImage',
+                pos: [10, 160],
+                size: [300, 120],
+                flags: {},
+                order: 1,
+                mode: 0,
+                properties: {},
+                inputs: [{ name: 'images', type: 'IMAGE', link: 5 }],
+                outputs: []
+            }
+        ],
+        links: [{ id: 5, origin_id: 42, origin_slot: 0, target_id: 43, target_slot: 0, type: 'IMAGE' }]
+    };
+
+    // What the workflow PATCH must carry: the snapshot unchanged EXCEPT the
+    // reconciled prompt metadata — valid key + label kept, invalid pair gone.
+    const EXPECTED_RESTORED_RAW: Record<string, unknown> = {
+        ...RESTORED_RAW,
+        extra: {
+            promptFields: ['1:data_uri'],
+            promptFieldLabels: { '1:data_uri': 'Prompt' }
+        }
     };
 
     const WORKFLOW_DETAIL: import('../../api').Workflow = {
@@ -125,9 +194,12 @@ const fixtures = vi.hoisted(() => {
         FAILED_GENERATION_ID,
         WORKFLOW_META,
         WORKFLOW_DETAIL,
+        WORKFLOW_RAW,
         GENERATION,
         FAILED_GENERATION,
-        GENERATION_ENTRY
+        GENERATION_ENTRY,
+        RESTORED_RAW,
+        EXPECTED_RESTORED_RAW
     };
 });
 
@@ -141,6 +213,32 @@ vi.mock('../../api', async (importOriginal) => {
         fetchGenerations: vi.fn(async () => ({
             generations: [fixtures.GENERATION, fixtures.FAILED_GENERATION]
         })),
+        // Restore's snapshot source: the settings target generation's full
+        // entry, whose `prompt` is the lossless document PATCHed in place.
+        fetchGeneration: vi.fn(async (_baseUrl: string, _workflowId: string, generateId: string) => ({
+            generation: {
+                ...fixtures.GENERATION_ENTRY,
+                id: generateId,
+                prompt: fixtures.RESTORED_RAW
+            }
+        })),
+        // The PATCH echoes the body's raw, exactly as the server merges it, so
+        // the store mirror re-loads the restored document into the editor.
+        updateWorkflow: vi.fn(
+            async (
+                _baseUrl: string,
+                id: string,
+                body: { raw?: Record<string, unknown> }
+            ) => ({
+                workflow: {
+                    ...fixtures.WORKFLOW_DETAIL,
+                    id,
+                    raw: body.raw ?? fixtures.WORKFLOW_RAW
+                }
+            })
+        ),
+        // Restore must never create a workflow (that is Fork's behavior).
+        createWorkflow: vi.fn(async () => ({ workflow: fixtures.WORKFLOW_META })),
         updateGeneration: vi.fn(
             async (_baseUrl: string, _workflowId: string, generateId: string, body: { title: string }) => ({
                 generation: { ...fixtures.GENERATION_ENTRY, id: generateId, title: body.title }
@@ -352,8 +450,9 @@ describe('WorkflowDashboard generation settings', () => {
 
         // The FIRST server echo is already in app state: reopening shows the
         // normalized tag; the failed second result keeps its original empty
-        // set. No retry/no extra API call happened on close.
-        click(byTestId('generation-settings-cancel'));
+        // set. No retry/no extra API call happened on close (backdrop click —
+        // Cancel no longer exists).
+        click(byTestId('generation-settings-dialog'));
         expect(byTestId('generation-settings-dialog')).toBeNull();
         click(byTestId(`gen-settings-${fixtures.GENERATION_ID}`));
         expect(inputByTestId('generation-tag-input-0').value).toBe('ServerFirst');
@@ -405,5 +504,87 @@ describe('WorkflowDashboard generation settings', () => {
             [BASE_URL, fixtures.WORKFLOW_ID, fixtures.FAILED_GENERATION_ID, 0, ['salvaged']]
         ]);
         expect(byTestId('generation-settings-dialog')).toBeNull();
+    });
+});
+
+describe('WorkflowDashboard generation settings — restore', () => {
+    it('replaces the current workflow raw with the target generation snapshot and reconciles the PROMPT tab', async () => {
+        await openResultsAndSettings(fixtures.GENERATION_ID);
+
+        // Pre-state: the current workflow's PROMPT tab holds BOTH keys —
+        // "1:data_uri" (also present in the restored snapshot) and
+        // "1:widget_1" (absent there).
+        click(byTestId('tab-prompt'));
+        expect(byTestId('prompt-field-1:data_uri')).toBeTruthy();
+        expect(inputByTestId('prompt-field-label-1:data_uri').value).toBe('Prompt');
+        expect(byTestId('prompt-field-1:widget_1')).toBeTruthy();
+        expect(inputByTestId('prompt-field-label-1:widget_1').value).toBe('Stale label');
+        click(byTestId('tab-results'));
+
+        await clickAndFlush(byTestId('generation-settings-restore'));
+
+        // The RIGHT generation snapshot was fetched, for the selected workflow.
+        expect(vi.mocked(fetchGeneration).mock.calls).toEqual([
+            [BASE_URL, fixtures.WORKFLOW_ID, fixtures.GENERATION_ID]
+        ]);
+        // The CURRENT workflow is PATCHed in place with the stored snapshot
+        // plus the reconciled prompt metadata — no workflow is created/forked.
+        expect(vi.mocked(updateWorkflow).mock.calls).toEqual([
+            [`${BASE_URL}/workflows`, fixtures.WORKFLOW_ID, { raw: fixtures.EXPECTED_RESTORED_RAW }]
+        ]);
+        expect(vi.mocked(createWorkflow)).not.toHaveBeenCalled();
+        // Restore never triggers the generation settings Save APIs.
+        expect(vi.mocked(updateGeneration)).not.toHaveBeenCalled();
+        expect(vi.mocked(updateGenerationResultTags)).not.toHaveBeenCalled();
+
+        // Success dismisses the settings modal, like the Save flow.
+        expect(byTestId('generation-settings-dialog')).toBeNull();
+
+        // The restored structure loaded: the PROMPT tab is active with only
+        // the valid key, keeping the current label; the invalid key and its
+        // label are gone from state, counts and rendering.
+        expect(byTestId('tab-prompt')!.getAttribute('aria-selected')).toBe('true');
+        expect(inputByTestId('prompt-field-label-1:data_uri').value).toBe('Prompt');
+        expect(byTestId('prompt-field-1:widget_1')).toBeNull();
+        expect(container.querySelectorAll('[data-testid^="prompt-field-1:"]').length).toBe(1);
+    });
+
+    it('keeps the dialog open with the restore error when the snapshot fetch fails, patching nothing', async () => {
+        vi.mocked(fetchGeneration).mockRejectedValueOnce(new Error('generation unavailable'));
+
+        await openResultsAndSettings(fixtures.GENERATION_ID);
+        await clickAndFlush(byTestId('generation-settings-restore'));
+
+        expect(byTestId('generation-settings-error')!.textContent).toBe(
+            'Failed to restore workflow: generation unavailable'
+        );
+        expect(byTestId('generation-settings-dialog')).toBeTruthy();
+        expect(vi.mocked(updateWorkflow)).not.toHaveBeenCalled();
+        expect(vi.mocked(createWorkflow)).not.toHaveBeenCalled();
+        expect(vi.mocked(updateGeneration)).not.toHaveBeenCalled();
+        expect(vi.mocked(updateGenerationResultTags)).not.toHaveBeenCalled();
+    });
+
+    it('refuses an empty stored document instead of wiping the workflow', async () => {
+        // `{}` parses to zero nodes — restoring it would replace a valid graph
+        // with nothing, so the guard must surface an error and PATCH nothing.
+        vi.mocked(fetchGeneration).mockResolvedValueOnce({
+            generation: { ...fixtures.GENERATION_ENTRY, prompt: {} }
+        });
+
+        await openResultsAndSettings(fixtures.GENERATION_ID);
+        await clickAndFlush(byTestId('generation-settings-restore'));
+
+        expect(byTestId('generation-settings-error')!.textContent).toBe(
+            'Failed to restore workflow: The stored workflow document contains no nodes to restore.'
+        );
+        expect(byTestId('generation-settings-dialog')).toBeTruthy();
+        expect(vi.mocked(updateWorkflow)).not.toHaveBeenCalled();
+        // The editor still holds the original workflow: dismissing the modal
+        // shows the untouched PROMPT selection (both original keys).
+        click(byTestId('generation-settings-dialog'));
+        click(byTestId('tab-prompt'));
+        expect(byTestId('prompt-field-1:data_uri')).toBeTruthy();
+        expect(byTestId('prompt-field-1:widget_1')).toBeTruthy();
     });
 });

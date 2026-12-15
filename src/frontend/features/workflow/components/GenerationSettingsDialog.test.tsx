@@ -1,17 +1,22 @@
 // GenerationSettingsDialog — the OUTPUT-tab per-generation settings modal.
 //
-// Pins the editable surface and its save contract:
+// Pins the editable surface and its save/restore contract:
 //   - completed entries expose the name input seeded with `title ?? id` and
 //     ONE tag input per IMAGE result (video/audio results are not tag-editable);
 //   - failed entries (and output-less "completed" entries) never render the
 //     name input — failed generations cannot be renamed — but their partial
 //     image results stay taggable;
+//   - the footer holds Restore at the FAR LEFT and Save at the far right; the
+//     old Cancel button and the id line under the title are gone;
 //   - Save submits ONLY changed fields: trimmed title (blank/unchanged is
 //     skipped) and one tag set per changed result index;
 //   - tag input is normalized to the server contract for early feedback
 //     (trim, case-insensitive dedupe, 16-tag and 64-char caps) and validation
 //     errors keep the dialog open without calling onSave;
 //   - an awaited onSave rejection keeps the dialog open with the error text;
+//   - Restore awaits onRestore and closes on success; a rejection keeps the
+//     dialog open with the restore error; Restore/Save are mutually exclusive
+//     while either is in flight;
 //   - run details read straight off the GenerationSummary.
 
 import React from 'react';
@@ -69,14 +74,20 @@ function makeGen(overrides: Partial<GenerationSummary> = {}): GenerationSummary 
 function render(
     generation: GenerationSummary,
     onSave: (changes: GenerationSettingsSave) => Promise<void> = vi.fn(async () => undefined),
-    onClose: () => void = vi.fn()
+    onClose: () => void = vi.fn(),
+    onRestore: () => Promise<void> = vi.fn(async () => undefined)
 ) {
     act(() =>
         root.render(
-            <GenerationSettingsDialog generation={generation} onSave={onSave} onClose={onClose} />
+            <GenerationSettingsDialog
+                generation={generation}
+                onSave={onSave}
+                onRestore={onRestore}
+                onClose={onClose}
+            />
         )
     );
-    return { onSave, onClose };
+    return { onSave, onClose, onRestore };
 }
 
 function byTestId(testId: string): HTMLElement | null {
@@ -324,40 +335,145 @@ describe('GenerationSettingsDialog — focus and dismissal', () => {
         expect(document.activeElement).not.toBe(inputByTestId('generation-settings-name'));
     });
 
-    it('cancels from Cancel, the backdrop and Escape; inside clicks do not dismiss', () => {
+    it('dismisses from the backdrop and Escape; inside clicks do not dismiss', () => {
         const first = render(makeGen());
-        act(() => {
-            byTestId('generation-settings-cancel')!.dispatchEvent(
-                new MouseEvent('click', { bubbles: true })
-            );
-        });
-        expect(first.onClose).toHaveBeenCalledTimes(1);
-        expect(first.onSave).not.toHaveBeenCalled();
-
-        const second = render(makeGen());
         act(() => {
             byTestId('generation-settings-dialog')!.dispatchEvent(
                 new MouseEvent('click', { bubbles: true })
             );
         });
-        expect(second.onClose).toHaveBeenCalledTimes(1);
+        expect(first.onClose).toHaveBeenCalledTimes(1);
 
         // Escape is dispatched from the ACTUALLY FOCUSED element (the panel),
         // not synthetically on the overlay — this is the regression the focus
         // fix guards.
-        const third = render(makeGen());
+        const second = render(makeGen());
         const focused = document.activeElement as HTMLElement;
         expect(byTestId('generation-settings-dialog')!.contains(focused)).toBe(true);
         act(() => {
             focused.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         });
-        expect(third.onClose).toHaveBeenCalledTimes(1);
+        expect(second.onClose).toHaveBeenCalledTimes(1);
 
-        const fourth = render(makeGen());
+        const third = render(makeGen());
         const panel = byTestId('generation-settings-panel')!;
         act(() => {
             panel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         });
-        expect(fourth.onClose).not.toHaveBeenCalled();
+        expect(third.onClose).not.toHaveBeenCalled();
+    });
+});
+
+describe('GenerationSettingsDialog — restore and footer', () => {
+    it('renders Restore at the far left and Save at the far right, without Cancel or the id line', () => {
+        render(makeGen());
+
+        const save = byTestId('generation-settings-save')!;
+        const actions = save.parentElement!;
+        expect(actions.firstElementChild!.getAttribute('data-testid')).toBe(
+            'generation-settings-restore'
+        );
+        expect(actions.lastElementChild!.getAttribute('data-testid')).toBe(
+            'generation-settings-save'
+        );
+        // Cancel is gone; dismissal lives on the backdrop/Escape only.
+        expect(byTestId('generation-settings-cancel')).toBeNull();
+        // The redundant identifier line under the title is gone…
+        expect(container.textContent).not.toContain('gen-settings');
+        // …while the editable Name field and the rest of settings survive.
+        expect(inputByTestId('generation-settings-name').value).toBe('Old label');
+        expect(byTestId('generation-detail-status')!.textContent).toBe('completed');
+    });
+
+    it('awaits onRestore and closes on success without touching onSave', async () => {
+        const { onRestore, onSave, onClose } = render(makeGen());
+
+        await clickAndFlush(byTestId('generation-settings-restore'));
+
+        expect(onRestore).toHaveBeenCalledTimes(1);
+        expect(onSave).not.toHaveBeenCalled();
+        expect(onClose).toHaveBeenCalledTimes(1);
+        // No validation/submit side effects fired either.
+        expect(byTestId('generation-settings-error')).toBeNull();
+    });
+
+    it('shows the restoring busy state, blocks Save, then closes when it resolves', async () => {
+        let resolveRestore!: () => void;
+        const onRestore = vi.fn(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveRestore = resolve;
+                })
+        );
+        const { onSave, onClose } = render(makeGen(), undefined, undefined, onRestore);
+
+        await clickAndFlush(byTestId('generation-settings-restore'));
+
+        // Both footer actions are gated while the workflow PATCH is in flight.
+        const restoreBtn = byTestId('generation-settings-restore') as HTMLButtonElement;
+        const saveBtn = byTestId('generation-settings-save') as HTMLButtonElement;
+        expect(restoreBtn.textContent).toBe('Restoring…');
+        expect(restoreBtn.disabled).toBe(true);
+        expect(saveBtn.disabled).toBe(true);
+        expect(onClose).not.toHaveBeenCalled();
+
+        // A Save click during restore must not start the generation PUTs.
+        typeInto(inputByTestId('generation-tag-input-0'), 'changed');
+        await clickAndFlush(saveBtn);
+        expect(onSave).not.toHaveBeenCalled();
+
+        await act(async () => {
+            resolveRestore();
+            await Promise.resolve();
+        });
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the dialog open with the restore error and re-enables both actions', async () => {
+        const onRestore = vi.fn(async () => {
+            throw new Error('snapshot unreadable');
+        });
+        const { onSave, onClose } = render(makeGen(), undefined, undefined, onRestore);
+
+        await clickAndFlush(byTestId('generation-settings-restore'));
+
+        expect(byTestId('generation-settings-error')!.textContent).toBe(
+            'Failed to restore workflow: snapshot unreadable'
+        );
+        expect(onClose).not.toHaveBeenCalled();
+        expect(onSave).not.toHaveBeenCalled();
+        expect((byTestId('generation-settings-restore') as HTMLButtonElement).textContent).toBe(
+            'Restore'
+        );
+        expect((byTestId('generation-settings-restore') as HTMLButtonElement).disabled).toBe(false);
+        expect((byTestId('generation-settings-save') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    it('blocks Restore while a Save is in flight', async () => {
+        let resolveSave!: () => void;
+        const onSave = vi.fn(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveSave = resolve;
+                })
+        );
+        const { onRestore, onClose } = render(makeGen(), onSave);
+
+        typeInto(inputByTestId('generation-tag-input-0'), 'changed');
+        await clickAndFlush(byTestId('generation-settings-save'));
+
+        const saveBtn = byTestId('generation-settings-save') as HTMLButtonElement;
+        const restoreBtn = byTestId('generation-settings-restore') as HTMLButtonElement;
+        expect(saveBtn.textContent).toBe('Saving…');
+        expect(restoreBtn.disabled).toBe(true);
+
+        await clickAndFlush(restoreBtn);
+        expect(onRestore).not.toHaveBeenCalled();
+
+        await act(async () => {
+            resolveSave();
+            await Promise.resolve();
+        });
+        expect(onClose).toHaveBeenCalledTimes(1);
     });
 });

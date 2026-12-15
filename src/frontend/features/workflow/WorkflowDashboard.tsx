@@ -160,20 +160,35 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             viewerSnapshotCacheRef.current.clear();
         }, [editingWorkflowId]);
 
-        const getViewerGenerationSnapshot = React.useCallback(
-            async (generationId: string): Promise<GenerationSnapshot | null> => {
-                const cached = viewerSnapshotCacheRef.current.get(generationId);
+        const getGenerationSnapshot = React.useCallback(
+            async (workflowId: string, generationId: string): Promise<GenerationSnapshot | null> => {
+                // The cache is scoped to one workflow at a time (cleared when
+                // editingWorkflowId changes below), but the key still includes
+                // the workflow id so an explicit target can never read another
+                // workflow's snapshot.
+                const cacheKey = `${workflowId}:${generationId}`;
+                const cached = viewerSnapshotCacheRef.current.get(cacheKey);
                 if (cached) return cached;
-                if (!editingWorkflowId) return null;
-                const full = await fetchGeneration(editingWorkflowId, generationId);
+                const full = await fetchGeneration(workflowId, generationId);
                 // The stored prompt IS the original workflow json — a lossless
-                // document copied byte-for-byte by "Fork". Reruns do
-                // NOT read it; they send sourceGenerationId to the server.
+                // document copied byte-for-byte by "Fork" and PATCHed in place
+                // by the generation-settings "Restore". Reruns do NOT read it;
+                // they send sourceGenerationId to the server.
                 const snapshot: GenerationSnapshot = full.prompt;
-                viewerSnapshotCacheRef.current.set(generationId, snapshot);
+                viewerSnapshotCacheRef.current.set(cacheKey, snapshot);
                 return snapshot;
             },
-            [editingWorkflowId, fetchGeneration]
+            [fetchGeneration]
+        );
+
+        // Fork's entry point: the viewed generation belongs to the CURRENTLY
+        // selected workflow, which may be null (nothing selected → no fetch).
+        const getViewerGenerationSnapshot = React.useCallback(
+            async (generationId: string): Promise<GenerationSnapshot | null> => {
+                if (!editingWorkflowId) return null;
+                return getGenerationSnapshot(editingWorkflowId, generationId);
+            },
+            [editingWorkflowId, getGenerationSnapshot]
         );
 
         // ── Viewer Input-target selection ────────────────────────────
@@ -444,6 +459,31 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             [editingWorkflowId, generationSettingsTarget, updateGeneration, updateGenerationResultTags]
         );
 
+        // Restore: replace the CURRENT workflow's raw document with the
+        // settings target generation's stored snapshot — the same lossless
+        // source Fork copies, but PATCHed in place (no new workflow). Both
+        // identities are captured BEFORE the fetch resolves, so a slow response
+        // can never retarget a newly selected workflow or generation. The
+        // editor hook owns parse + prompt-tab reconciliation + the PATCH; a
+        // throw reaches the dialog, which stays open with the restore error.
+        const restoreGenerationSettings = React.useCallback(async () => {
+            const targetWorkflowId = editingWorkflowId;
+            const targetGenerationId = generationSettingsTarget;
+            if (!targetWorkflowId || !targetGenerationId) {
+                throw new Error('No workflow or generation selected to restore.');
+            }
+            const snapshot = await getGenerationSnapshot(targetWorkflowId, targetGenerationId);
+            if (!snapshot) {
+                throw new Error('The generation has no stored workflow document to restore.');
+            }
+            await editor.handleRestoreFromSnapshot(targetWorkflowId, snapshot);
+        }, [
+            editingWorkflowId,
+            generationSettingsTarget,
+            getGenerationSnapshot,
+            editor.handleRestoreFromSnapshot
+        ]);
+
         const [generationErrorTarget, setGenerationErrorTarget] = React.useState<string | null>(null);
         const generationError = generationErrorTarget
             ? (store.generations.find((generation) => generation.id === generationErrorTarget) ?? null)
@@ -637,12 +677,15 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                 {/* Generation settings dialog — opened from the OUTPUT list
                     row's far-right ||| grip. Keyed by id so switching targets
                     reseeds the name/tag drafts; saving applies the title and
-                    only the changed per-image tag sets, awaiting the API. */}
+                    only the changed per-image tag sets, awaiting the API.
+                    Restore (footer far left) awaits the same kind of API work
+                    but rewrites the edited workflow's raw from the snapshot. */}
                 {generationSettings && (
                     <GenerationSettingsDialog
                         key={generationSettings.id}
                         generation={generationSettings}
                         onSave={saveGenerationSettings}
+                        onRestore={restoreGenerationSettings}
                         onClose={closeGenerationSettings}
                     />
                 )}
