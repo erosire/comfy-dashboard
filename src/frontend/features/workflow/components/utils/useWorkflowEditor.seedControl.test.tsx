@@ -9,11 +9,19 @@
 //     so the number the pod receives is also the number the editor shows.
 //
 // Every assertion is an exact value. Fixture KSampler seed is 41:
-//   increment → 42, then 43 on the next run (slot 1 keeps the mode string);
+//   increment → 42, then 43 on the next run (slot 1 keeps the mode string —
+//   increment/decrement are deliberately NOT pinned, see seed-control.ts);
 //   keep / fixed → 41 and untouched node identity;
-//   randomize → pinned by stubbing the platform CSPRNG seed-control.ts reads
-//   (globalThis.crypto.getRandomValues): unit pairs [0, 12345<<6] and
-//   [0, 67890<<6] produce seeds 12345 and 67890 exactly.
+//   randomize → a ONE-SHOT that ends in `keep` (seed-control.ts LOCK RULE):
+//   the pass that rolls the seed also rewrites slot 1 to 'keep', so the run
+//   document it returns is a fixed point and an immediate second Generate
+//   re-submits the SAME seed. Pinned by stubbing the platform CSPRNG that
+//   seed-control.ts reads (globalThis.crypto.getRandomValues): the unit pair
+//   [0, 12345<<6] produces seed 12345 exactly.
+//
+// The lock is PER DOCUMENT: the hook never mutates rawJson, so a freshly
+// loaded `randomize` document randomizes once again (unit [0, 67890<<6] →
+// seed 67890) — nothing about the consumed mode is stored globally.
 //
 // A KSampler whose seed input is wired to a real producer node is skipped:
 // the pod receives the producer's output, so advancing the dead widget would
@@ -196,6 +204,19 @@ function mount(params: UseWorkflowEditorParams): void {
     });
 }
 
+// Tear the current hook instance down and mount a brand-new one on a fresh
+// root. Used to prove the randomize lock lives in the committed tree and the
+// serialized document — not in any module-level state: a second instance that
+// loads the SAME `randomize` raw (rawJson is never mutated) randomizes again.
+function remountFresh(params: UseWorkflowEditorParams): void {
+    act(() => root.unmount());
+    container.remove();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    mount(params);
+}
+
 // Call a serializer inside act so any setNodes commit is flushed before the
 // test reads the hook state. Both serializers return null only when no
 // workflow is loaded — that exact null case has its own test below.
@@ -233,7 +254,9 @@ function treeKSampler(nodes: UINode[]): UINode {
  * high = words[0] >>> 5 (27 bits), low = words[1] >>> 6 (26 bits),
  * unit = (high * 2^26 + low) / 2^53. KSampler's declared max
  * (0xffffffffffffffff) collapses to 2^53-1, so span = 2^53 and the produced
- * seed is exactly high * 2^26 + low. Each call consumes the next words pair.
+ * seed is exactly high * 2^26 + low. Each randomized pass consumes one pair;
+ * a pass beyond the supplied pairs throws (destructuring undefined), so a
+ * one-pair stub also proves that only one random draw happened.
  */
 function stubCryptoUnits(units: ReadonlyArray<readonly [number, number]>): void {
     let call = 0;
@@ -308,22 +331,57 @@ describe('useWorkflowEditor — serializeRunRaw executes Control After Generate'
         expect(treeKSampler(editor!.nodes).widgets[0].value).toBe(41);
     });
 
-    it('randomize submits and stores the exact CSPRNG value, a new one per run', () => {
-        // Pair 1: high=0, low=12345 → seed 12345. Pair 2: high=0, low=67890
-        // → seed 67890. 12345 << 6 = 790080, 67890 << 6 = 4344960.
-        stubCryptoUnits([
-            [0, 12345 * 64],
-            [0, 67890 * 64]
-        ]);
+    it('randomize submits and stores the exact CSPRNG value, then locks the mode to keep', () => {
+        // ONE stub pair: high=0, low=12345 → unit 12345/2^26 → seed exactly
+        // 12345. 12345 << 6 = 790080. A second CSPRNG draw would exhaust the
+        // array and throw, so a green locked run proves randomize fired once.
+        stubCryptoUnits([[0, 12345 * 64]]);
         mount(paramsFor(workflowWith(seedWorkflowRaw('randomize'))));
 
         const first = serializeRun();
-        expect(rawKSamplerWidgets(first)).toEqual([12345, 'randomize', 20, 8, 'euler', 'normal', 1]);
+        // The run document is the fixed point the LOCK RULE promises: slot 0
+        // is the rolled seed and slot 1 — 'randomize' in the loaded raw — has
+        // been rewritten to 'keep' by the same pass (seed-control.ts
+        // applySeedControls, the `pinControl` block).
+        expect(rawKSamplerWidgets(first)).toEqual([12345, 'keep', 20, 8, 'euler', 'normal', 1]);
+        // The committed tree shows exactly what was submitted.
         expect(treeKSampler(editor!.nodes).widgets[0].value).toBe(12345);
+        expect(treeKSampler(editor!.nodes).widgets[1].value).toBe('keep');
 
+        // Second Generate: the tree now reads "<seed> + keep", so the SAME
+        // seed is submitted again — the "new random seed per run" contract is
+        // obsolete.
+        const lockedNodes = editor!.nodes;
         const second = serializeRun();
-        expect(rawKSamplerWidgets(second)).toEqual([67890, 'randomize', 20, 8, 'euler', 'normal', 1]);
+        expect(rawKSamplerWidgets(second)).toEqual([12345, 'keep', 20, 8, 'euler', 'normal', 1]);
+        // A keep-only pass reports zero changes, so setNodes is skipped and the
+        // committed tree keeps its identity.
+        expect(editor!.nodes).toBe(lockedNodes);
+        expect(treeKSampler(editor!.nodes).widgets[0].value).toBe(12345);
+        expect(treeKSampler(editor!.nodes).widgets[1].value).toBe('keep');
+    });
+
+    it('locks per document: a freshly loaded randomize document rolls its own seed', () => {
+        // Instance A randomizes once and locks; its single stub pair proves no
+        // second draw even though Generate runs twice.
+        stubCryptoUnits([[0, 12345 * 64]]);
+        mount(paramsFor(workflowWith(seedWorkflowRaw('randomize'))));
+
+        expect(rawKSamplerWidgets(serializeRun())).toEqual([12345, 'keep', 20, 8, 'euler', 'normal', 1]);
+        expect(rawKSamplerWidgets(serializeRun())).toEqual([12345, 'keep', 20, 8, 'euler', 'normal', 1]);
+
+        // useWorkflowEditor never mutates rawJson (asserted by the increment
+        // test), so a brand-new editor instance loading the SAME `randomize`
+        // document is a separate randomize→keep pass: the lock is committed
+        // into each document's own tree, never into module state. 67890 << 6
+        // = 4344960 → seed exactly 67890.
+        stubCryptoUnits([[0, 67890 * 64]]);
+        remountFresh(paramsFor(workflowWith(seedWorkflowRaw('randomize'))));
+
+        const freshRun = serializeRun();
+        expect(rawKSamplerWidgets(freshRun)).toEqual([67890, 'keep', 20, 8, 'euler', 'normal', 1]);
         expect(treeKSampler(editor!.nodes).widgets[0].value).toBe(67890);
+        expect(treeKSampler(editor!.nodes).widgets[1].value).toBe('keep');
     });
 
     it('returns exactly null when no workflow is loaded', () => {

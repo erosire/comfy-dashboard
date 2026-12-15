@@ -80,7 +80,9 @@ export function writeInputFieldsToRaw(raw: Record<string, unknown>, fields: Set<
  * getCurrentRaw — so without this step a randomize/increment workflow fed
  * from the result viewer would keep re-submitting the seed stored in its
  * json. Same rule as every other submit path: the seed is advanced BEFORE
- * the document reaches the server, never after.
+ * the document reaches the server, never after, and a randomize seed is
+ * submitted together with its mode pinned to `keep` so this document stays a
+ * fixed point (restoring a generation from its image resubmits it as-is).
  *
  * Returns null when the workflow has no (resolvable) Input markings, so
  * the caller can surface "this workflow has no Inputs" instead of running

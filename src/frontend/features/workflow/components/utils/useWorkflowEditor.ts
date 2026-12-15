@@ -305,6 +305,12 @@ export function useWorkflowEditor({
     // copyable/auditable after a run. Serializing first and advancing after
     // would submit the old seed (the original bug: "randomize" did nothing).
     //
+    // applySeedControls also PINS a randomize mode to `keep` in the same pass,
+    // so the payload is a fixed point: the generation being stored can later be
+    // restored from its image and resubmitted as-is to reproduce that image
+    // (a still-`randomize` document would roll a fresh seed instead). After one
+    // Generate the card reads "<the seed that ran> + keep".
+    //
     // Deliberately NOT used by Save or Clone: those snapshot the page exactly
     // as the user left it and must never advance a seed behind their back.
     // Reruns by sourceGenerationId do not pass through here either — the
@@ -312,8 +318,9 @@ export function useWorkflowEditor({
     const serializeRunRaw = React.useCallback((): Record<string, unknown> | null => {
         if (!rawJson) return null;
         const { nodes: runNodes, changes } = applySeedControls(nodes);
-        // No seeds in "randomize/increment/decrement" (or all at a bound) —
-        // skip the setState so an ordinary run re-renders nothing.
+        // No seeds in "randomize/increment/decrement" (or all at a bound, or
+        // already pinned) — skip the setState so an ordinary run re-renders
+        // nothing. A randomize pin alone still counts as a change.
         if (changes.length > 0) setNodes(runNodes);
         return writeInputFieldsToRaw(
             writePromptFieldLabelsToRaw(

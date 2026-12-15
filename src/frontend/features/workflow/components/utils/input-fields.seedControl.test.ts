@@ -15,12 +15,24 @@
 // editor tree exists). The data URI is fed into the CLIPTextEncode `text`
 // widget (key "1:text" after renumbering) — never into the seed.
 //
+// LOCK RULE (seed-control.ts:45-58, applySeedControls:477-516): a `randomize`
+// pass generates the seed AND rewrites that node's control-mode widget to
+// exactly `'keep'` in the SAME tree it returns. buildWorkflowWithInputs writes
+// that tree back with applyWidgetEditsToRaw (workflow-serialize.ts:34-39 writes
+// every widget value by index), so the RETURNED document carries
+// `<generated seed>, 'keep'` — the fixed point a generation restored from its
+// image needs — while the INPUT `raw` argument keeps `'randomize'` untouched.
+// `increment` / `decrement` are NOT pinned, and `keep` / `fixed` are left
+// byte-identical (seed-control.ts:488-492).
+//
 // Every assertion is an exact value:
-//   increment → KSampler [42, ...]; keep/fixed → [41, ...]; decrement → [40, ...];
+//   increment → KSampler [42, 'increment', ...]; keep/fixed → [41, <mode>, ...];
+//   decrement → [40, 'decrement', ...];
 //   randomize → pinned by stubbing the platform CSPRNG seed-control.ts reads
 //   (globalThis.crypto.getRandomValues): unit pairs [0, 12345<<6] and
 //   [0, 67890<<6] produce the exact seeds 12345 and 67890 — one fresh value
-//   per call, even though both calls start from the same raw document.
+//   per call, even though both calls start from the same raw document, and the
+//   control slot in each RETURNED document is exactly 'keep'.
 // =============================================================================
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -199,7 +211,9 @@ describe('buildWorkflowWithInputs executes Control After Generate on the run doc
         const doc = buildWorkflowWithInputs(raw, DATA_URI)!;
 
         // Exact KSampler widgets_values: only slot 0 (seed) advanced; the
-        // control string and every other widget keep their stored values.
+        // control string and every other widget keep their stored values —
+        // `increment` is deliberately NOT pinned to `keep` (seed-control.ts:
+        // 56-58), unlike randomize.
         expect(ksamplerWidgets(doc)).toEqual([42, 'increment', 20, 8, 'euler', 'normal', 1]);
         // The injected data URI is in the marked string widget, not the seed.
         expect(clipWidgets(doc)).toEqual([DATA_URI]);
@@ -239,6 +253,9 @@ describe('buildWorkflowWithInputs executes Control After Generate on the run doc
 
         const doc = buildWorkflowWithInputs(raw, DATA_URI)!;
 
+        // Not pinned either: the control slot stays `'decrement'` so the
+        // caller's tree keeps walking the seed across runs (seed-control.ts:
+        // 56-58).
         expect(ksamplerWidgets(doc)).toEqual([40, 'decrement', 20, 8, 'euler', 'normal', 1]);
         expect(clipWidgets(doc)).toEqual([DATA_URI]);
         expect(raw).toEqual(before);
@@ -246,7 +263,7 @@ describe('buildWorkflowWithInputs executes Control After Generate on the run doc
 
     // ── 4. randomize (pinned CSPRNG) ───────────────────────────────────
 
-    it('randomize: submits the exact CSPRNG seed and a new exact seed on the next call', () => {
+    it('randomize: submits the exact CSPRNG seed, pins the control to keep, and randomizes again on the next call', () => {
         // Pair 1 → high 0, low 12345 ⇒ seed 12345.
         // Pair 2 → high 0, low 67890 ⇒ seed 67890.
         // 12345 << 6 = 790080, 67890 << 6 = 4344960.
@@ -258,24 +275,66 @@ describe('buildWorkflowWithInputs executes Control After Generate on the run doc
         markTextInput(raw);
         const before = dataClone(raw);
 
-        // First call: exactly the first stubbed unit survives as the seed.
+        // First call: exactly the first stubbed unit survives as the seed, and
+        // the control slot the document submits is the LOCKED `'keep'`
+        // (seed-control.ts:477-516) — never the stored `'randomize'`.
         const first = buildWorkflowWithInputs(raw, DATA_URI)!;
-        expect(ksamplerWidgets(first)).toEqual([12345, 'randomize', 20, 8, 'euler', 'normal', 1]);
+        expect(ksamplerWidgets(first)).toEqual([12345, 'keep', 20, 8, 'euler', 'normal', 1]);
         expect(clipWidgets(first)).toEqual([DATA_URI]);
 
         // Second call over the SAME raw document (the viewer re-feeds a run
-        // per viewed media): a different stubbed unit yields a different
-        // exact seed — proving each call executes randomize instead of
-        // re-submitting the stored 41.
+        // per viewed media): the stored document still says `'randomize'`, so
+        // a different stubbed unit yields a different exact seed — proving each
+        // call executes randomize instead of re-submitting the stored 41 (a
+        // `keep`-pinned document would have replayed 12345 here) — and this
+        // document is pinned to `'keep'` too.
         const second = buildWorkflowWithInputs(raw, DATA_URI)!;
-        expect(ksamplerWidgets(second)).toEqual([67890, 'randomize', 20, 8, 'euler', 'normal', 1]);
+        expect(ksamplerWidgets(second)).toEqual([67890, 'keep', 20, 8, 'euler', 'normal', 1]);
         expect(clipWidgets(second)).toEqual([DATA_URI]);
 
-        // Neither run mutated the stored workflow.
+        // Neither run mutated the stored workflow — its control slot still
+        // reads `'randomize'`, which is why the second call randomized at all.
+        expect(ksamplerWidgets(raw)).toEqual([41, 'randomize', 20, 8, 'euler', 'normal', 1]);
         expect(raw).toEqual(before);
     });
 
-    // ── 5. no Input markings ───────────────────────────────────────────
+    // ── 5. randomize → returned document is a fixed point ──────────────
+
+    it('randomize: the returned document is a fixed point — keep is pinned twice and the raw argument never changes', () => {
+        // Exactly two pairs for exactly two randomize passes. A third pass
+        // would read units[2] === undefined and throw inside the stub, so this
+        // also proves the resubmission below consumes NO randomness at all.
+        stubCryptoUnits([
+            [0, 12345 * 64],
+            [0, 67890 * 64]
+        ]);
+        const raw = makeWorkflow('randomize');
+        markTextInput(raw);
+        const before = dataClone(raw);
+
+        // Both calls start from the SAME untouched raw (`'randomize'` stored),
+        // so both generate a fresh seed and both pin the control to `'keep'`.
+        const first = buildWorkflowWithInputs(raw, DATA_URI)!;
+        const second = buildWorkflowWithInputs(raw, DATA_URI)!;
+        expect(ksamplerWidgets(first)).toEqual([12345, 'keep', 20, 8, 'euler', 'normal', 1]);
+        expect(ksamplerWidgets(second)).toEqual([67890, 'keep', 20, 8, 'euler', 'normal', 1]);
+
+        // Fixed point at the widget level: feeding the FIRST output back in as
+        // `raw` (what "restore the json from an image then run it" does) keeps
+        // the exact seed 12345 — the pinned `'keep'` never advances it, and the
+        // stub above is not consumed a third time because it cannot be.
+        const resubmitted = buildWorkflowWithInputs(first, DATA_URI)!;
+        expect(ksamplerWidgets(resubmitted)).toEqual([12345, 'keep', 20, 8, 'euler', 'normal', 1]);
+        expect(clipWidgets(resubmitted)).toEqual([DATA_URI]);
+
+        // The caller's stored document survived all three builds byte-identical
+        // (deep-equal to the clone taken before the first call), so the lock is
+        // applied to COPIES only.
+        expect(raw).toEqual(before);
+        expect(ksamplerWidgets(raw)).toEqual([41, 'randomize', 20, 8, 'euler', 'normal', 1]);
+    });
+
+    // ── 6. no Input markings ───────────────────────────────────────────
 
     it('returns exactly null when extra.inputFields is absent', () => {
         const raw = makeWorkflow('increment');
