@@ -21,6 +21,7 @@
 // booleans) are skipped — a base64 stream is not a valid value for them.
 
 import {
+    applySeedControls,
     applyWidgetEditsToRaw,
     parseWorkflowJson,
     renumberNodes,
@@ -72,6 +73,15 @@ export function writeInputFieldsToRaw(raw: Record<string, unknown>, fields: Set<
  * (`data_uri`) consumes as its base64 data stream. Marked widgets with
  * non-string values are left untouched.
  *
+ * The result is a RUN document, so it also executes "Control After
+ * Generate" (applySeedControls) before being written back: this copy never
+ * passes through useWorkflowEditor.serializeRunRaw — the viewer sends it as
+ * an explicit `prompt` payload, which usePods.resolveIntent prefers over
+ * getCurrentRaw — so without this step a randomize/increment workflow fed
+ * from the result viewer would keep re-submitting the seed stored in its
+ * json. Same rule as every other submit path: the seed is advanced BEFORE
+ * the document reaches the server, never after.
+ *
  * Returns null when the workflow has no (resolvable) Input markings, so
  * the caller can surface "this workflow has no Inputs" instead of running
  * an unmodified document.
@@ -101,9 +111,16 @@ export function buildWorkflowWithInputs(
     walk(nodes);
     if (injected === 0) return null;
 
+    // Advance seeds on the TREE, then write that tree back (see the function
+    // comment): the document we hand to the run carries the seed the pod will
+    // actually use. `nodes` is already a freshly renumbered copy of `raw`, so
+    // this cannot touch the stored workflow. Nothing to advance (keep/fixed,
+    // or every seed connected to a producer) returns the same array.
+    const runNodes = applySeedControls(nodes).nodes;
+
     // Write the mutated tree back into a clone of the original document —
     // everything else (positions, links, groups, definitions) untouched.
-    return applyWidgetEditsToRaw(raw, nodes);
+    return applyWidgetEditsToRaw(raw, runNodes);
 }
 
 /**
