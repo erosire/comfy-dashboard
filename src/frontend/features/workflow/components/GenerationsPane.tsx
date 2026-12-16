@@ -3,9 +3,9 @@
 //
 // Two presentation modes (toggled from the footer while on this tab):
 //
-//   LIST  — one SINGLE row per generation: [ id (time) | phase | kind | ||| ]
-//           the settings grip sits at the FAR RIGHT, after the kind badge.
-//           LIST rows carry no delete control.
+//   LIST  — one SINGLE row per generation: [ X | id (time) | phase | kind | ||| ]
+//           the [X] delete control sits at the LEFT edge and the settings
+//           grip sits at the FAR RIGHT, after the kind badge.
 //   THUMBS — an ordered masonry grid (4 columns, 2 on mobile) with one
 //           card per generation: the first result item's media streams
 //           straight from the server (no base64 payloads through React),
@@ -52,8 +52,8 @@
 //     fires. THUMBS cards do not carry the grip.
 //   - Delete removes a generation immediately — no confirmation dialog
 //     (quick-deleting is the point). It is offered in THUMBS (the labeled
-//     button at the card's bottom-right) and in the result viewer; LIST
-//     rows have no delete control at all.
+//     button at the card's bottom-right), in LIST ([X] at the row's left
+//     edge), and in the result viewer.
 // No relative timestamps, no status badges, no result counts (almost
 // every generation is 1 item) — the tooltip keeps a glanceable hint (the
 // error's first text plus the click affordance); the full trail lives in
@@ -146,6 +146,25 @@ const GenDivider = styled('span')({
     width: 1,
     alignSelf: 'stretch',
     backgroundColor: theme.border,
+    flex: '0 0 auto'
+});
+
+// GenDeleteBtn — compact [X] delete control at the LEFT edge of a LIST row.
+// Clicking deletes the generation IMMEDIATELY (no confirmation dialog —
+// quick-deleting is the point); BtnDanger supplies the destructive styling
+// and the global .sg-danger hover treatment. stopPropagation keeps the click
+// from reaching the row's open-viewer/error handler.
+const GenDeleteBtn = styled(BtnDanger)({
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 20,
+    height: 20,
+    padding: 0,
+    borderRadius: theme.radiusSm,
+    fontSize: theme.fontSize.xs,
+    fontWeight: 700,
+    lineHeight: 1,
     flex: '0 0 auto'
 });
 
@@ -579,6 +598,22 @@ export const GenerationsPane: React.FC<GenerationsPaneProps> = ({
                         }
                         onClick={failed ? () => onShowError(gen.id) : hasResults ? () => onOpenViewer(gen.id) : undefined}
                     >
+                        {/* Delete — LEFT edge, immediate (no confirmation).
+                            stopPropagation keeps the click from opening the
+                            viewer or the error dialog. */}
+                        <GenDeleteBtn
+                            type="button"
+                            className="sg-danger"
+                            title="Delete this generation"
+                            aria-label={`Delete generation ${gen.id}`}
+                            data-testid={`gen-delete-${gen.id}`}
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteGeneration(gen.id);
+                            }}
+                        >
+                            X
+                        </GenDeleteBtn>
                         <QueueItemName title={tooltip} style={{ color: statusColor }}>
                             <GenNameText
                                 data-testid={`gen-rename-${gen.id}`}
