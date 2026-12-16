@@ -108,3 +108,72 @@ describe('WorkflowSidebar selected-workflow scroll', () => {
         expect(scrollIntoView.mock.instances[0]).toBe(selectedItem);
     });
 });
+
+describe('WorkflowSidebar top-level navigation', () => {
+    it('renders accessible Gallery and Workflows icon buttons above the Workflows heading', () => {
+        const onOpenGallery = vi.fn();
+        const onOpenWorkflows = vi.fn();
+        act(() => {
+            root.render(
+                <WorkflowSidebar
+                    workflows={[makeWorkflow('wf-1')]}
+                    selectedId={null}
+                    searchText=""
+                    onSearchChange={vi.fn()}
+                    onSelect={vi.fn()}
+                    activePage="gallery"
+                    onOpenGallery={onOpenGallery}
+                    onOpenWorkflows={onOpenWorkflows}
+                />
+            );
+        });
+
+        const nav = container.querySelector('[data-testid="sidebar-nav"]')!;
+        const heading = container.querySelector('[data-testid="workflow-sidebar-heading"]')!;
+        expect(nav).not.toBeNull();
+        expect(heading).not.toBeNull();
+        // Navigation is the first child of the panel, immediately above the heading.
+        expect(nav.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+        const gallery = container.querySelector<HTMLButtonElement>('[data-testid="sidebar-nav-gallery"]')!;
+        const workflows = container.querySelector<HTMLButtonElement>('[data-testid="sidebar-nav-workflows"]')!;
+        expect(gallery.getAttribute('aria-label')).toBe('Gallery');
+        expect(gallery.getAttribute('title')).toBe('Open Gallery');
+        expect(gallery.getAttribute('aria-current')).toBe('page');
+        expect(gallery.getAttribute('data-active')).toBe('true');
+        expect(gallery.querySelector('svg[data-icon="gallery"]')).not.toBeNull();
+        expect(workflows.getAttribute('aria-label')).toBe('Workflows');
+        expect(workflows.getAttribute('title')).toBe('Back to Workflows');
+        expect(workflows.getAttribute('aria-current')).toBeNull();
+        expect(workflows.getAttribute('data-active')).toBe('false');
+        expect(workflows.querySelector('svg[data-icon="workflows"]')).not.toBeNull();
+
+        act(() => gallery.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        expect(onOpenGallery).toHaveBeenCalledTimes(1);
+        act(() => workflows.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        expect(onOpenWorkflows).toHaveBeenCalledTimes(1);
+    });
+
+    it('marks Workflows active on the default editor page and keeps it clickable', () => {
+        const onOpenWorkflows = vi.fn();
+        act(() => {
+            root.render(
+                <WorkflowSidebar
+                    workflows={[]}
+                    selectedId={null}
+                    searchText=""
+                    onSearchChange={vi.fn()}
+                    onSelect={vi.fn()}
+                    onOpenWorkflows={onOpenWorkflows}
+                />
+            );
+        });
+
+        const workflows = container.querySelector<HTMLButtonElement>('[data-testid="sidebar-nav-workflows"]')!;
+        expect(workflows.getAttribute('aria-current')).toBe('page');
+        expect(workflows.getAttribute('data-active')).toBe('true');
+        expect(workflows.getAttribute('title')).toBe('Show Workflows');
+        act(() => workflows.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        expect(onOpenWorkflows).toHaveBeenCalledTimes(1);
+    });
+});

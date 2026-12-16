@@ -11,8 +11,8 @@
 // clipboard holds an image, convert it to a data URI and write it into the
 // field (replacing the value) via onChange so the parent state updates.
 // Mobile soft keyboards do not deliver clipboard images to a plain textarea,
-// so the Data URI field additionally exposes the explicit paste/image-picker
-// actions in WidgetValueEditor (see utils/image-input.ts).
+// so the Data URI field additionally exposes the shared gallery asset picker
+// action in WidgetValueEditor (see utils/image-input.ts).
 //
 // Extracted verbatim from the original CloudTab.tsx.
 

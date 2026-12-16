@@ -20,6 +20,87 @@ const SidebarPanel = styled('div')({
     overflow: 'hidden'
 });
 
+// Local stroke glyphs for the top-level navigation (the shared icon package
+// has no gallery/image glyph; Workflows uses a simple stacked-rows glyph).
+// Both SVGs are decorative — their buttons carry aria-label + title.
+const GalleryNavGlyph: React.FC = () => (
+    <svg
+        data-icon="gallery"
+        width={16}
+        height={16}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        focusable="false"
+    >
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+        <circle cx="8.5" cy="8.5" r="1.5" />
+        <path d="m21 15-5-5L5 21" />
+    </svg>
+);
+
+const WorkflowsNavGlyph: React.FC = () => (
+    <svg
+        data-icon="workflows"
+        width={16}
+        height={16}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        focusable="false"
+    >
+        <rect x="3" y="4" width="18" height="4" rx="1" ry="1" />
+        <rect x="3" y="10" width="18" height="4" rx="1" ry="1" />
+        <rect x="3" y="16" width="18" height="4" rx="1" ry="1" />
+    </svg>
+);
+
+// Top-level page navigation sits ABOVE the "Workflows" heading: Gallery opens
+// the asset viewer page and Workflows returns to the workflow editor page.
+// Active state uses the dashboard's accent ring/soft fill convention.
+const SidebarNav = styled('div')({
+    display: 'flex',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    padding: '8px 10px',
+    borderBottom: `1px solid ${theme.border}`,
+    flex: '0 0 auto'
+});
+
+const SidebarNavButton = styled('button', {
+    shouldForwardProp: (prop) => prop !== 'active'
+})<{ active: boolean }>(({ active }) => ({
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 30,
+    height: 28,
+    padding: 0,
+    borderRadius: theme.radiusSm,
+    border: `1px solid ${active ? theme.accentRing : theme.border}`,
+    backgroundColor: active ? theme.accentSoft : theme.surface3,
+    color: active ? theme.accent : theme.textDim,
+    cursor: 'pointer',
+    transition: `background-color ${theme.transition}, border-color ${theme.transition}, color ${theme.transition}`,
+    '&:hover': {
+        color: theme.text,
+        borderColor: theme.accent
+    },
+    '&:focus-visible': {
+        outline: `2px solid ${theme.accentRing}`,
+        outlineOffset: 1
+    }
+}));
+
 const SidebarHeader = styled('div')({
     padding: '10px 12px 6px',
     fontSize: theme.fontSize.sm,
@@ -111,6 +192,12 @@ export type WorkflowSidebarProps = {
     searchText: string;
     onSearchChange: (value: string) => void;
     onSelect: (workflow: WorkflowMeta) => void;
+    /** Top-level page currently shown by WorkflowDashboard (no router). */
+    activePage?: 'workflows' | 'gallery';
+    /** Opens the top-level Gallery asset-viewer page. */
+    onOpenGallery?: () => void;
+    /** Returns to the workflow editor page. */
+    onOpenWorkflows?: () => void;
 };
 
 export const WorkflowSidebar: React.FC<WorkflowSidebarProps> = ({
@@ -118,7 +205,10 @@ export const WorkflowSidebar: React.FC<WorkflowSidebarProps> = ({
     selectedId,
     searchText,
     onSearchChange,
-    onSelect
+    onSelect,
+    activePage = 'workflows',
+    onOpenGallery,
+    onOpenWorkflows
 }) => {
     const sidebarScrollRef = React.useRef<HTMLDivElement>(null);
     // The ref follows the active row so the startup effect can target the
@@ -156,7 +246,34 @@ export const WorkflowSidebar: React.FC<WorkflowSidebarProps> = ({
 
     return (
         <SidebarPanel>
-            <SidebarHeader>
+            {/* Icon navigation area sits immediately above the Workflows heading. */}
+            <SidebarNav data-testid="sidebar-nav">
+                <SidebarNavButton
+                    type="button"
+                    active={activePage === 'gallery'}
+                    aria-label="Gallery"
+                    aria-current={activePage === 'gallery' ? 'page' : undefined}
+                    title="Open Gallery"
+                    onClick={() => onOpenGallery?.()}
+                    data-testid="sidebar-nav-gallery"
+                    data-active={activePage === 'gallery' ? 'true' : 'false'}
+                >
+                    <GalleryNavGlyph />
+                </SidebarNavButton>
+                <SidebarNavButton
+                    type="button"
+                    active={activePage === 'workflows'}
+                    aria-label="Workflows"
+                    aria-current={activePage === 'workflows' ? 'page' : undefined}
+                    title={activePage === 'gallery' ? 'Back to Workflows' : 'Show Workflows'}
+                    onClick={() => onOpenWorkflows?.()}
+                    data-testid="sidebar-nav-workflows"
+                    data-active={activePage === 'workflows' ? 'true' : 'false'}
+                >
+                    <WorkflowsNavGlyph />
+                </SidebarNavButton>
+            </SidebarNav>
+            <SidebarHeader data-testid="workflow-sidebar-heading">
                 <span>
                     Workflows <SidebarCount>({workflows.length})</SidebarCount>
                 </span>

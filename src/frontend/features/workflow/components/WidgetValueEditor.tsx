@@ -28,17 +28,16 @@ import {
 } from '@presource/comfy';
 import type { UINode, UIWidget } from '@presource/comfy';
 import { fetchChatHistory, saveChatHistory, streamChatSample, type ChatHistoryMessage } from '../../../api';
+import { AssetPickerDialog } from '../../gallery';
 import { CopyableTextarea } from './CopyableTextarea';
 import { DataUriImagePreview } from './DataUriPreview';
 import { GenerateTextDialog, type GenerateToFieldRequest } from './GenerateTextDialog';
 import { Badge } from './ui';
 import {
-    blobToDataUri,
     clampWidgetNumber,
     displayValue,
     formatByteSize,
     parseBase64DataUri,
-    readClipboardImageDataUri,
     widgetControlTitle
 } from './utils';
 
@@ -235,83 +234,68 @@ const FieldStreamStatus = styled('div')({
     pointerEvents: 'none' as const
 });
 
+// Inline picture glyph for the Data URI asset trigger (local convention —
+// @rightless/icons has no image/gallery glyph). Decorative: the button owns
+// the accessible name via aria-label/title.
+const ImageAssetGlyph: React.FC = () => (
+    <svg
+        data-icon="image"
+        width={12}
+        height={12}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        focusable="false"
+    >
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+        <circle cx="8.5" cy="8.5" r="1.5" />
+        <path d="m21 15-5-5L5 21" />
+    </svg>
+);
+
 /**
- * Explicit image entry points for the Data URI field.
+ * Gallery asset selector action for the Data URI field.
  *
- * Ctrl/Cmd+V on a copied image still runs through AutoGrowTextarea's paste
- * handler. Touch keyboards never deliver clipboard images to a plain
- * <textarea> (Chrome Android inserts nothing unless AndroidMediaInsertion is
- * enabled; iOS Safari does not paste images into text inputs), so the field
- * also needs a touch route:
- *
- *   paste — reads the async clipboard. Images are exposed there on desktop
- *           and Android Chrome (permission prompt); a copied data: URI text is
- *           accepted verbatim instead.
- *   img   — opens the platform image picker (gallery / camera), which is the
- *           reliable route on iOS and also works without any permission.
- *
- * A paste that finds no readable image falls through to the picker so the tap
- * never becomes a silent no-op.
+ * Native Ctrl/Cmd+V image paste still runs through AutoGrowTextarea's paste
+ * handler, and the CopyableTextarea corner text-paste control is untouched.
+ * The old explicit async-clipboard "paste" button and file-picker "img" path
+ * are gone: this single icon-only button opens AssetPickerDialog, which posts
+ * to the global image asset list and copies the selected asset's bytes as a
+ * complete inline `data:<mime>;base64,<payload>` string through onDataUri —
+ * never an asset route, stored file: value or URL.
  */
 const DataUriImageActions: React.FC<{
     onDataUri: (dataUri: string) => void;
+    /** Comfy API root used by the asset picker for listing + byte fetching. */
+    baseUrl: string;
     testId?: string;
-}> = ({ onDataUri, testId }) => {
-    const fileInputRef = React.useRef<HTMLInputElement | null>(null);
-
-    const handlePaste = async () => {
-        try {
-            const dataUri = await readClipboardImageDataUri();
-            if (dataUri !== null) {
-                onDataUri(dataUri);
-                return;
-            }
-        } catch {
-            // No async read API, an insecure context, or a refused clipboard
-            // permission — the file picker is the fallback that still works.
-        }
-        fileInputRef.current?.click();
-    };
-
-    const handleFile = (event: React.ChangeEvent<HTMLInputElement>) => {
-        const file = event.target.files?.[0];
-        // Reset so choosing the same file again still fires a change event.
-        event.target.value = '';
-        if (file === undefined) return;
-        void blobToDataUri(file).then(onDataUri, () => undefined);
-    };
+}> = ({ onDataUri, baseUrl, testId }) => {
+    const [pickerOpen, setPickerOpen] = React.useState(false);
+    const pickerPrefix = testId ? `${testId}-asset-picker` : 'asset-picker';
 
     return (
         <>
             <DataUriAction
                 type="button"
-                onClick={() => void handlePaste()}
-                title={
-                    'Paste an image or data URI from the clipboard — ' +
-                    'opens the image picker when the clipboard cannot be read'
-                }
-                aria-label="Paste image from clipboard"
-                data-testid={testId ? `${testId}-paste` : undefined}
+                onClick={() => setPickerOpen(true)}
+                title="Choose a gallery image asset — its bytes are copied into this field as a data URI"
+                aria-label="Choose image asset"
+                data-testid={testId ? `${testId}-asset` : undefined}
             >
-                paste
+                <ImageAssetGlyph />
             </DataUriAction>
-            <DataUriAction
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                title="Choose an image file — its bytes become a data URI"
-                aria-label="Choose an image file"
-                data-testid={testId ? `${testId}-image` : undefined}
-            >
-                img
-            </DataUriAction>
-            <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={handleFile}
-                data-testid={testId ? `${testId}-file` : undefined}
-            />
+            {pickerOpen && (
+                <AssetPickerDialog
+                    baseUrl={baseUrl}
+                    onSelect={onDataUri}
+                    onClose={() => setPickerOpen(false)}
+                    testIdPrefix={pickerPrefix}
+                />
+            )}
         </>
     );
 };
@@ -333,11 +317,13 @@ const Base64DataUriValue: React.FC<{
     node: UINode;
     widget: UIWidget;
     updateNodeWidget: (nodeId: string, widgetIdx: number, rawValue: string) => void;
+    /** Comfy API root for the raw-mode asset picker. */
+    assetBaseUrl: string;
     placeholder?: string;
     /** Minimum visible rows for the raw-payload textarea (PROMPT tab: 4). */
     minRows?: number;
     testId?: string;
-}> = ({ text, node, widget, updateNodeWidget, placeholder, minRows, testId }) => {
+}> = ({ text, node, widget, updateNodeWidget, assetBaseUrl, placeholder, minRows, testId }) => {
     const [showRaw, setShowRaw] = React.useState(false);
     const parsed = parseBase64DataUri(text);
 
@@ -364,6 +350,7 @@ const Base64DataUriValue: React.FC<{
                 />
                 <DataUriImageActions
                     onDataUri={(dataUri) => updateNodeWidget(node.id, widget.index, dataUri)}
+                    baseUrl={assetBaseUrl}
                     testId={testId}
                 />
                 <DataUriAction
@@ -1087,6 +1074,9 @@ export const WidgetValueEditor: React.FC<{
 }> = ({ node, widget, updateNodeWidget, minRows, previewDataUri, testId, workflowId, historyBaseUrl }) => {
     const def = comfyNodeRegistry[node.classType]?.widgets[widget.index];
     const title = widgetControlTitle(def);
+    // API root for the data_uri asset picker: the plumbed historyBaseUrl
+    // (same Comfy API base as chat history), falling back to resolveBaseUrl().
+    const assetBaseUrl = historyBaseUrl ?? resolveBaseUrl();
 
     // One dialog state per rendered free-text widget. The dialog is local to
     // this field, so choosing a block always targets the same node/widget pair
@@ -1353,6 +1343,7 @@ export const WidgetValueEditor: React.FC<{
                     node={node}
                     widget={widget}
                     updateNodeWidget={updateNodeWidget}
+                    assetBaseUrl={assetBaseUrl}
                     placeholder={def?.placeholder}
                     minRows={minRows}
                     testId={testId}
@@ -1372,12 +1363,13 @@ export const WidgetValueEditor: React.FC<{
     };
 
     // The Data URI widget is the one STRING field whose value IS an image
-    // payload. Desktop paste still runs through AutoGrowTextarea; the two
-    // explicit actions give touch devices a route (see DataUriImageActions).
-    // Eligible free-text values also get the wand generation action in the
-    // CopyableTextarea bottom-right corner (copy keeps top-right); the dialog is
-    // seeded with this field's current text. When the workflow and its history
-    // are available, an assistant-revision selector overlays the bottom-left.
+    // payload. Native Ctrl/Cmd+V paste still runs through AutoGrowTextarea;
+    // the image icon action opens the shared asset picker (see
+    // DataUriImageActions). Eligible free-text values also get the wand
+    // generation action in the CopyableTextarea bottom-right corner (copy keeps
+    // top-right); the dialog is seeded with this field's current text. When the
+    // workflow and its history are available, an assistant-revision selector
+    // overlays the bottom-left.
     return (
         <>
             {dataUriPreview}
@@ -1442,6 +1434,7 @@ export const WidgetValueEditor: React.FC<{
             {def?.name === 'data_uri' && (
                 <DataUriImageActions
                     onDataUri={(dataUri) => updateNodeWidget(node.id, widget.index, dataUri)}
+                    baseUrl={assetBaseUrl}
                     testId={testId}
                 />
             )}

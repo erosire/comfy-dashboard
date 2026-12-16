@@ -21,6 +21,15 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react-dom/test-utils';
 import { FIELD_STREAM_WRITE_INTERVAL_MS, WidgetValueEditor } from './components';
 import type { UINode, UIWidget } from '@presource/comfy';
+import { generationResultUrl, listResultAssets } from '../../api';
+
+vi.mock('../../api', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../../api')>();
+    return {
+        ...actual,
+        listResultAssets: vi.fn()
+    };
+});
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -120,7 +129,11 @@ const Harness: React.FC<{
     spy: (...args: unknown[]) => void;
     /** Saved workflow id — enables the per-chatbox history integration. */
     workflowId?: string;
-}> = ({ classType, widgetIndex, initial, spy, workflowId }) => {
+    /** Explicit Comfy API root for the asset picker (tests pin the URL). */
+    historyBaseUrl?: string;
+    /** Prefix for widget test ids (base64 summary / asset picker). */
+    testId?: string;
+}> = ({ classType, widgetIndex, initial, spy, workflowId, historyBaseUrl, testId }) => {
     const [value, setValue] = React.useState<unknown>(initial);
     const widget: UIWidget = { value, index: widgetIndex };
     const node = { id: '7', classType, widgets: [widget] } as unknown as UINode;
@@ -133,6 +146,8 @@ const Harness: React.FC<{
                 setValue(raw);
             }}
             workflowId={workflowId}
+            historyBaseUrl={historyBaseUrl}
+            testId={testId}
         />
     );
 };
@@ -686,26 +701,44 @@ describe('WidgetValueEditor — Power Lora Loader (rgthree) lora entries', () =>
     });
 });
 
-// ── Data URI image entry points (mobile) ─────────────────────────────────
+// ── Data URI image entry points (native paste + gallery asset picker) ───
 //
-// A phone cannot paste a clipboard image into a plain <textarea>: Chrome
-// Android's keyboard clipboard inserts nothing unless AndroidMediaInsertion
-// is enabled, and iOS Safari does not paste images into text inputs. The
-// Data URI field therefore accepts images through three routes:
-//   - the paste event (desktop; items AND files shapes),
-//   - the explicit "paste" action (async Clipboard API: desktop/Android), and
-//   - the "img" picker (gallery/camera: the reliable iOS route).
+// Native Ctrl/Cmd+V on a copied image still runs through AutoGrowTextarea's
+// paste handler (items AND files clipboard shapes), and the CopyableTextarea
+// corner text-paste control stays in place. The old explicit async-clipboard
+// "paste" button and hidden file-picker "img" path are gone; the Data URI
+// field's single icon-only image button opens the shared gallery asset picker
+// (image-only global result list), which writes a complete inline base64 data
+// URI through updateNodeWidget and never commits an asset route/URL.
 
 describe('WidgetValueEditor — Data URI image entry points', () => {
-    afterEach(() => {
-        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const BASE = 'http://dashboard.example/v1/comfy';
+    const listMock = vi.mocked(listResultAssets);
+    const listedImage = {
+        workflowId: 'wf-1',
+        generationId: 'gen-1',
+        resultIndex: 0,
+        title: 'Portrait',
+        createdDate: '2026-08-01T10:20:30.000Z',
+        result: {
+            type: 'image' as const,
+            url: '/v1/comfy/root-relative-image.png',
+            mimeType: 'image/png',
+            size: 3,
+            nodeId: '7',
+            tags: ['portrait']
+        }
+    };
+
+    beforeEach(() => {
+        listMock.mockReset();
     });
 
-    /** Buttons are matched by their text label (Harness passes no test ids). */
-    const findButton = (label: string): HTMLButtonElement | undefined =>
-        Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
-            (button) => button.textContent === label
-        );
+    afterEach(() => {
+        Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+    });
 
     /** Dispatch a native paste event carrying the supplied clipboard payload. */
     function firePaste(target: HTMLElement, clipboardData: { items?: unknown[]; files?: unknown[] }): Event {
@@ -736,11 +769,217 @@ describe('WidgetValueEditor — Data URI image entry points', () => {
         });
     }
 
-    function stubClipboardRead(
-        read: () => Promise<Array<{ types: string[]; getType: (type: string) => Promise<Blob> }>>
-    ): void {
-        Object.defineProperty(navigator, 'clipboard', { value: { read }, configurable: true });
-    }
+    it('renders one accessible icon-only asset button and no text paste/img or file picker', () => {
+        render(
+            <Harness
+                classType="UniversalDataToImage"
+                widgetIndex={0}
+                initial=""
+                spy={vi.fn()}
+                historyBaseUrl={BASE}
+                testId="w"
+            />
+        );
+
+        const trigger = container.querySelector<HTMLButtonElement>('[data-testid="w-asset"]')!;
+        expect(trigger).not.toBeNull();
+        expect(trigger.textContent).toBe('');
+        expect(trigger.getAttribute('aria-label')).toBe('Choose image asset');
+        expect(trigger.getAttribute('title')).toBe(
+            'Choose a gallery image asset — its bytes are copied into this field as a data URI'
+        );
+        const glyph = trigger.querySelector('svg[data-icon="image"]')!;
+        expect(glyph).not.toBeNull();
+        expect(glyph.getAttribute('aria-hidden')).toBe('true');
+        expect(glyph.getAttribute('focusable')).toBe('false');
+
+        // Obsolete explicit actions/file input are gone.
+        const buttonTexts = Array.from(container.querySelectorAll('button')).map(
+            (button) => button.textContent
+        );
+        expect(buttonTexts).not.toContain('paste');
+        expect(buttonTexts).not.toContain('img');
+        expect(container.querySelector('input[type="file"]')).toBeNull();
+
+        // The CopyableTextarea corner text-paste control remains intact on the
+        // empty field (paste glyph, same accessible name).
+        const copyCorner = container.querySelector<HTMLButtonElement>('[data-testid="w-copy"]')!;
+        expect(copyCorner.getAttribute('aria-label')).toBe('Paste text');
+        expect(copyCorner.querySelector('svg[data-icon="paste"]')).not.toBeNull();
+
+        // Raw base64 mode exposes the same icon-only trigger, no file input.
+        render(
+            <Harness
+                key="raw"
+                classType="UniversalDataToImage"
+                widgetIndex={0}
+                initial="data:image/png;base64,QUJD"
+                spy={vi.fn()}
+                historyBaseUrl={BASE}
+                testId="raw"
+            />
+        );
+        const rawButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+            (button) => button.textContent === 'raw'
+        )!;
+        act(() => rawButton.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        expect(container.querySelector('[data-testid="raw-asset"]')).not.toBeNull();
+        expect(container.querySelector('input[type="file"]')).toBeNull();
+
+        // Non-Data-URI string widgets keep no asset action.
+        const { node, widget } = makeNode('TotallyUnknownNode', '', 0);
+        render(<WidgetValueEditor node={node} widget={widget} updateNodeWidget={() => undefined} />);
+        expect(container.querySelector('[aria-label="Choose image asset"]')).toBeNull();
+        expect(container.querySelector('input[type="file"]')).toBeNull();
+    });
+
+    it('copies the selected asset bytes into the widget as an exact full data URI, never the asset URL', async () => {
+        listMock.mockResolvedValueOnce({
+            results: [listedImage],
+            total: 1,
+            limit: 100,
+            offset: 0
+        });
+        const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response('ABC', { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="UniversalDataToImage"
+                widgetIndex={0}
+                initial=""
+                spy={spy}
+                historyBaseUrl={BASE}
+                testId="w"
+            />
+        );
+
+        const trigger = container.querySelector<HTMLButtonElement>('[data-testid="w-asset"]')!;
+        act(() => trigger.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await flushAsync();
+
+        expect(listMock.mock.calls).toEqual([[BASE, { type: 'image' }]]);
+        expect(container.querySelector('[data-testid="w-asset-picker-dialog"]')).not.toBeNull();
+        const pickCard = container.querySelector<HTMLElement>(
+            '[data-testid="w-asset-picker-card-wf-1:gen-1:0"]'
+        )!;
+        expect(pickCard).not.toBeNull();
+        act(() => pickCard.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await flushAsync();
+
+        const expectedMediaUrl = generationResultUrl(BASE, 'wf-1', 'gen-1', 0);
+        expect(fetchMock.mock.calls).toEqual([[expectedMediaUrl]]);
+        expect(fetchMock.mock.calls[0][0]).not.toBe('/v1/comfy/root-relative-image.png');
+        expect(spy.mock.calls).toEqual([['7', 0, 'data:image/png;base64,QUJD']]);
+        expect(container.querySelector('[data-testid="w-asset-picker-dialog"]')).toBeNull();
+        // Compact base64 summary shows the short data URI verbatim; no asset
+        // route/URL was committed anywhere.
+        expect(container.querySelector('[data-testid="w-datauri"]')?.textContent).toBe(
+            'data:image/png;base64,QUJD'
+        );
+        expect(container.textContent).not.toContain('/v1/comfy/root-relative-image.png');
+    });
+
+    it('leaves the old field value intact and shows an actionable error on fetch failure', async () => {
+        listMock.mockResolvedValueOnce({
+            results: [listedImage],
+            total: 1,
+            limit: 100,
+            offset: 0
+        });
+        vi.stubGlobal('fetch', vi.fn(async () => new Response('missing', { status: 404 })));
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="UniversalDataToImage"
+                widgetIndex={0}
+                initial="https://old.example/image.png"
+                spy={spy}
+                historyBaseUrl={BASE}
+                testId="w"
+            />
+        );
+
+        act(() =>
+            container
+                .querySelector<HTMLButtonElement>('[data-testid="w-asset"]')!
+                .dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        );
+        await flushAsync();
+        act(() =>
+            container
+                .querySelector<HTMLElement>('[data-testid="w-asset-picker-card-wf-1:gen-1:0"]')!
+                .dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        );
+        await flushAsync();
+
+        expect(spy).not.toHaveBeenCalled();
+        expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
+            'https://old.example/image.png'
+        );
+        expect(container.querySelector('[data-testid="w-asset-picker-dialog"]')).not.toBeNull();
+        expect(
+            container.querySelector('[data-testid="w-asset-picker-copy-error"]')?.textContent
+        ).toBe(
+            'Failed to copy asset: Failed to fetch media bytes (HTTP 404). The field was not changed; try again or choose another asset.'
+        );
+    });
+
+    it('leaves the old field value intact and shows an actionable error on encoding failure', async () => {
+        listMock.mockResolvedValueOnce({
+            results: [listedImage],
+            total: 1,
+            limit: 100,
+            offset: 0
+        });
+        vi.stubGlobal('fetch', vi.fn(async () => new Response('ABC', { status: 200 })));
+        const btoaSpy = vi.spyOn(globalThis, 'btoa').mockImplementation(() => {
+            throw new Error('encode failed');
+        });
+        const spy = vi.fn();
+        render(
+            <Harness
+                classType="UniversalDataToImage"
+                widgetIndex={0}
+                initial="data:image/png;base64,T0xE"
+                spy={spy}
+                historyBaseUrl={BASE}
+                testId="w"
+            />
+        );
+
+        // Compact base64 view: open raw mode where the asset trigger lives.
+        const rawButton = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+            (button) => button.textContent === 'raw'
+        )!;
+        act(() => rawButton.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        act(() =>
+            container
+                .querySelector<HTMLButtonElement>('[data-testid="w-asset"]')!
+                .dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        );
+        await flushAsync();
+        act(() =>
+            container
+                .querySelector<HTMLElement>('[data-testid="w-asset-picker-card-wf-1:gen-1:0"]')!
+                .dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        );
+        await flushAsync();
+
+        expect(btoaSpy).toHaveBeenCalled();
+        expect(spy).not.toHaveBeenCalled();
+        // Old inline payload stays intact in raw mode.
+        expect(container.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
+            'data:image/png;base64,T0xE'
+        );
+        expect(container.querySelector('[data-testid="w-asset-picker-dialog"]')).not.toBeNull();
+        expect(
+            container.querySelector('[data-testid="w-asset-picker-copy-error"]')?.textContent
+        ).toBe(
+            'Failed to copy asset: encode failed. The field was not changed; try again or choose another asset.'
+        );
+        btoaSpy.mockRestore();
+    });
 
     it('pastes an image exposed only through clipboardData.files (mobile/WebKit shape)', async () => {
         const spy = vi.fn();
@@ -790,79 +1029,6 @@ describe('WidgetValueEditor — Data URI image entry points', () => {
         // through to the browser's normal text paste instead of being eaten.
         expect(event.defaultPrevented).toBe(false);
         expect(container.querySelector('textarea')).toBe(textarea);
-    });
-
-    it('reads an image from the async clipboard through the paste action', async () => {
-        const spy = vi.fn();
-        stubClipboardRead(async () => [
-            {
-                types: ['image/png'],
-                getType: async () => new File(['ABC'], 'clipboard.png', { type: 'image/png' })
-            }
-        ]);
-        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
-
-        act(() => findButton('paste')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-        await flushAsync();
-
-        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
-    });
-
-    it('accepts a copied data URI text through the paste action', async () => {
-        const spy = vi.fn();
-        stubClipboardRead(async () => [
-            {
-                types: ['text/plain'],
-                getType: async () => new Blob(['data:image/png;base64,QUJD'], { type: 'text/plain' })
-            }
-        ]);
-        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
-
-        act(() => findButton('paste')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-        await flushAsync();
-
-        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
-    });
-
-    it('falls back to the image picker when the clipboard cannot be read', async () => {
-        stubClipboardRead(async () => {
-            throw new Error('Clipboard read blocked');
-        });
-        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={() => undefined} />);
-
-        const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
-        const openPicker = vi.fn();
-        fileInput.addEventListener('click', openPicker);
-
-        act(() => findButton('paste')!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-        await flushAsync();
-
-        expect(openPicker).toHaveBeenCalledTimes(1);
-    });
-
-    it('converts an image chosen from the picker into a data URI', async () => {
-        const spy = vi.fn();
-        render(<Harness classType="UniversalDataToImage" widgetIndex={0} initial="" spy={spy} />);
-
-        const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
-        Object.defineProperty(fileInput, 'files', {
-            value: [new File(['ABC'], 'picked.png', { type: 'image/png' })],
-            configurable: true
-        });
-
-        act(() => fileInput.dispatchEvent(new Event('change', { bubbles: true })));
-        await flushAsync();
-
-        expect(spy).toHaveBeenCalledWith('7', 0, 'data:image/png;base64,QUJD');
-    });
-
-    it('keeps the image actions off non-Data-URI string widgets', () => {
-        const { node, widget } = makeNode('TotallyUnknownNode', '', 0);
-        render(<WidgetValueEditor node={node} widget={widget} updateNodeWidget={() => undefined} />);
-
-        expect(container.querySelector('input[type="file"]')).toBeNull();
-        expect(findButton('paste')).toBeUndefined();
-        expect(findButton('img')).toBeUndefined();
     });
 });
 

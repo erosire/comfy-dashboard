@@ -1,23 +1,15 @@
 // ── Image → data URI entry points ──────────────────────────────────────
 //
-// The paste event is the desktop path: Ctrl/Cmd+V on a copied image hands the
-// bitmap to AutoGrowTextarea through clipboardData, which turns it into the
-// `data:<mime>;base64,...` value the UniversalDataToImage/AudioVideo nodes
-// consume.
+// The native paste event is the textarea path: Ctrl/Cmd+V on a copied image
+// hands the bitmap to AutoGrowTextarea through clipboardData, which turns it
+// into the `data:<mime>;base64,...` value the UniversalDataToImage/AudioVideo
+// nodes consume. The explicit Data URI asset picker (WidgetValueEditor →
+// AssetPickerDialog) is the touch/gallery route and writes the same value
+// shape through fetchMediaAsDataUri.
 //
-// Touch devices do not route clipboard images through a plain <textarea>:
-// Chrome on Android inserts nothing when an image is tapped in the keyboard's
-// clipboard panel (its AndroidMediaInsertion feature is off by default), and
-// iOS Safari does not paste images into text inputs. The Data URI field
-// therefore also exposes two explicit actions:
-//   - "paste": reads the async clipboard, which exposes images on desktop and
-//     Android Chrome (with a permission prompt);
-//   - "img":   opens the platform image picker (gallery / camera), the
-//     reliable route on iOS and a no-prompt fallback everywhere else.
-//
-// Both funnel through blobToDataUri so every route produces the same value
-// shape, and clipboardImageFiles covers both clipboard shapes (items and
-// files) because engines disagree about which one carries an image.
+// Both routes funnel through blobToDataUri/consistent base64 encoding, and
+// clipboardImageFiles covers both clipboard shapes (items and files) because
+// engines disagree about which one carries an image.
 
 /** Clipboard payload subset shared by paste and drop events. */
 export type ClipboardImagePayload = {
@@ -83,59 +75,4 @@ export function blobToDataUri(blob: Blob): Promise<string> {
         };
         reader.readAsDataURL(blob);
     });
-}
-
-/** True for the text form of a data URI pasted/copied from elsewhere. */
-export function isDataUriText(text: string): boolean {
-    const trimmed = text.trim();
-    return trimmed.startsWith('data:') && trimmed.indexOf(',') !== -1;
-}
-
-/**
- * Best-effort clipboard image/data-URI read through the async Clipboard API.
- *
- * Resolves the first image as a data URI, or the first `text/plain` flavour
- * that is itself a data URI. Returns null when the clipboard holds neither or
- * has no read API. A present API that rejects (insecure context, refused
- * permission) throws — callers fall back to the image picker.
- */
-export async function readClipboardImageDataUri(): Promise<string | null> {
-    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard;
-    if (clipboard === undefined || clipboard === null) return null;
-
-    const readItems = clipboard.read;
-    if (typeof readItems === 'function') {
-        const items = await readItems.call(clipboard);
-
-        // Images first — clipboard entries can carry an image plus its HTML /
-        // plain-text alternative; the bitmap is the payload the node wants.
-        for (const item of items) {
-            const mime = item.types.find((type) => isImageMime(type));
-            if (mime === undefined) continue;
-
-            return blobToDataUri(await item.getType(mime));
-        }
-
-        // A copied data URI (base64 text) is accepted verbatim.
-        for (const item of items) {
-            if (!item.types.includes('text/plain')) continue;
-
-            const text = await (await item.getType('text/plain')).text();
-            if (isDataUriText(text)) return text.trim();
-        }
-
-        // read() reports every clipboard flavour — no second readText() call,
-        // which on iOS would raise a second permission prompt.
-        return null;
-    }
-
-    // Browsers without Clipboard.read() can still surface a copied data URI
-    // through readText().
-    const readText = clipboard.readText;
-    if (typeof readText === 'function') {
-        const text = await readText.call(clipboard);
-        if (isDataUriText(text)) return text.trim();
-    }
-
-    return null;
 }

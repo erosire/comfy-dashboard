@@ -13,7 +13,12 @@
 // =============================================================================
 
 import { describe, it, expect } from 'vitest';
-import { parseWorkflowJson, renumberNodes, sortNodesDeep } from '@presource/comfy';
+import {
+    applyWidgetEditsToRaw,
+    parseWorkflowJson,
+    renumberNodes,
+    sortNodesDeep
+} from '@presource/comfy';
 import {
     buildWorkflowWithInputs,
     collectPromptWidgets,
@@ -188,5 +193,32 @@ describe('input-fields', () => {
         const raw = makeWorkflow(feeder);
         raw.extra = { inputFields: [firstWidgetKey(raw)] };
         expect(buildWorkflowWithInputs(raw, DATA_URI)).toBeNull();
+    });
+
+    // A Data URI field selected from the gallery is stored as a verbatim
+    // string: Save/Clone serialization writes the full inline base64 payload
+    // into widgets_values with no dependency on any asset serving route or
+    // stored URL (the source asset can be deleted later without changing the
+    // saved workflow JSON).
+    it('serializes a selected asset data URI inline with no source URL dependency', () => {
+        const raw = makeWorkflow(makeUniversalDataInputNode(''));
+        const nodes = renumberNodes(sortNodesDeep(parseWorkflowJson(raw)));
+        const feeder = nodes.find((node) => node.classType === 'UniversalDataToImage')!;
+        // Simulate the widget state written by the asset picker's updateNodeWidget.
+        feeder.widgets[0].value = DATA_URI;
+
+        const serialized = applyWidgetEditsToRaw(raw, nodes);
+        const feederRaw = (serialized.nodes as Record<string, unknown>[]).find(
+            (node) => node.type === 'UniversalDataToImage'
+        )!;
+        expect(feederRaw.widgets_values).toEqual([DATA_URI]);
+
+        const json = JSON.stringify(serialized);
+        expect(json).toContain('"data:image/png;base64,aGVsbG8="');
+        expect(json).not.toContain('/results');
+        expect(json).not.toContain('/result/');
+        expect(json).not.toContain('/v1/comfy');
+        expect(json).not.toContain('http://');
+        expect(json).not.toContain('https://');
     });
 });

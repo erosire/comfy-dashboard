@@ -6,8 +6,13 @@
 // multi-step spawn/snapshot/submit sequence.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runWorkflow, updateGeneration, updateGenerationResultTags } from './comfy';
-import type { GenerationEntry } from './comfy';
+import {
+    runWorkflow,
+    listResultAssets,
+    updateGeneration,
+    updateGenerationResultTags
+} from './comfy';
+import type { GenerationEntry, ResultAsset } from './comfy';
 
 beforeEach(() => {
     vi.stubGlobal('fetch', vi.fn());
@@ -284,5 +289,141 @@ describe('updateGenerationResultTags', () => {
         await expect(
             updateGenerationResultTags('http://dashboard.example/v1/comfy', 'wf-1', 'gen-1', 0, ['a'])
         ).rejects.toThrow('Failed to update result tags (HTTP 500)');
+    });
+});
+
+// ── Global result asset list ───────────────────────────────────────────
+//
+// GET <baseUrl>/results is the one source for both the Gallery page and the
+// Data URI asset picker. Missing criteria produce the bare endpoint URL (the
+// server then returns all results, including untagged assets); supplied
+// criteria are URL-encoded through URLSearchParams. Structured `{ error }`
+// bodies and non-JSON failures both become readable Errors.
+describe('listResultAssets', () => {
+    const asset: ResultAsset = {
+        workflowId: 'workflow 1',
+        generationId: 'generation 1',
+        resultIndex: 2,
+        title: 'Sunset',
+        createdDate: '2026-08-01T00:00:00.000Z',
+        result: {
+            type: 'image',
+            url: '/media/result.png',
+            mimeType: 'image/png',
+            size: 3,
+            nodeId: '7',
+            tags: ['portrait', 'night']
+        }
+    };
+
+    const response = { results: [asset], total: 1, limit: 100, offset: 0 };
+
+    it('lists all result assets from the bare /results URL when unfiltered', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify(response), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        const result = await listResultAssets('http://dashboard.example/v1/comfy');
+
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            ['http://dashboard.example/v1/comfy/results']
+        ]);
+        expect(result).toEqual(response);
+    });
+
+    it('omits whitespace-only criteria so the unfiltered endpoint stays bare', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify(response), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        await listResultAssets('http://dashboard.example/v1/comfy', {
+            tags: ['', '   '],
+            q: '   '
+        });
+
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            ['http://dashboard.example/v1/comfy/results']
+        ]);
+    });
+
+    it('fully encodes tags, text, type, limit and offset in the query string', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify(response), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        const result = await listResultAssets('http://dashboard.example/v1/comfy', {
+            tags: ['night sky', 'a&b'],
+            q: 'cat & dog?',
+            type: 'image',
+            limit: 50,
+            offset: 25
+        });
+
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            [
+                'http://dashboard.example/v1/comfy/results?tags=night+sky%2Ca%26b&q=cat+%26+dog%3F&type=image&limit=50&offset=25'
+            ]
+        ]);
+        expect(result).toEqual(response);
+    });
+
+    it('forwards an optional abort signal to fetch', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify(response), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+        const controller = new AbortController();
+
+        await listResultAssets('http://dashboard.example/v1/comfy', {
+            type: 'image',
+            signal: controller.signal
+        });
+
+        expect(vi.mocked(fetch).mock.calls).toEqual([
+            [
+                'http://dashboard.example/v1/comfy/results?type=image',
+                { signal: controller.signal }
+            ]
+        ]);
+    });
+
+    it('throws the structured server error message', async () => {
+        vi.mocked(fetch).mockResolvedValue(
+            new Response(JSON.stringify({ error: 'invalid tags filter' }), {
+                status: 400,
+                headers: { 'content-type': 'application/json' }
+            })
+        );
+
+        await expect(
+            listResultAssets('http://dashboard.example/v1/comfy', { tags: ['bad'] })
+        ).rejects.toThrow('invalid tags filter');
+    });
+
+    it('falls back to a readable status error for non-JSON error bodies', async () => {
+        vi.mocked(fetch).mockResolvedValue(new Response('upstream exploded', { status: 503 }));
+
+        await expect(listResultAssets('http://dashboard.example/v1/comfy')).rejects.toThrow(
+            'Failed to list result assets (HTTP 503)'
+        );
+    });
+
+    it('turns a non-JSON success body into a readable error instead of a SyntaxError', async () => {
+        vi.mocked(fetch).mockResolvedValue(new Response('<html>not json</html>', { status: 200 }));
+
+        await expect(listResultAssets('http://dashboard.example/v1/comfy')).rejects.toThrow(
+            'Failed to list result assets: server returned invalid JSON (HTTP 200)'
+        );
     });
 });

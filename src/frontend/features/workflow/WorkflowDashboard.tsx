@@ -22,6 +22,7 @@ import { formatBuildStamp, formatComfyDashboardUiLabel } from '../../build-label
 import { ComfyDashboard } from '../../components';
 import { resolveBaseUrl } from '../../config';
 import { useDashboardStore } from '../../context';
+import { GalleryPage } from '../gallery';
 import {
     DashboardHeaderControls,
     DeleteWorkflowDialog,
@@ -516,6 +517,16 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             [actions.handleDeleteGeneration, viewer.removeGeneration]
         );
 
+        // ── Top-level page state (workflows editor vs Gallery) ────────
+        // The dashboard has no router: local page state flips between the
+        // workflow editor and the Gallery asset browser. Workflow-scoped tabs
+        // and FooterActions stay editor-only; Gallery mounts its own content
+        // and hides the generation footer controls instead of showing broken
+        // actions there.
+        const [activePage, setActivePage] = React.useState<'workflows' | 'gallery'>('workflows');
+        const openGallery = React.useCallback(() => setActivePage('gallery'), []);
+        const openWorkflows = React.useCallback(() => setActivePage('workflows'), []);
+
         // ── Sidebar & search ──────────────────────────────────────────
 
         // Mobile breakpoint — matches ComfyDashboard's (max-width: 767px).
@@ -547,6 +558,8 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
 
         const handleLoadWorkflow = React.useCallback(
             (wf: WorkflowMeta) => {
+                // Selecting a workflow always returns to the Workflows page.
+                setActivePage('workflows');
                 selectWorkflow(wf.id);
             },
             [selectWorkflow]
@@ -571,11 +584,13 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                             // injected by vite.config.ts `define` (declared
                             // ambient in src/vite-env.d.ts).
                             title={
-                                isEditingSaved && store.selectedWorkflow
-                                    ? store.selectedWorkflow.name
-                                    : APP_TITLE
+                                activePage === 'gallery'
+                                    ? 'Gallery'
+                                    : isEditingSaved && store.selectedWorkflow
+                                      ? store.selectedWorkflow.name
+                                      : APP_TITLE
                             }
-                            titleClickable={isEditingSaved}
+                            titleClickable={activePage !== 'gallery' && isEditingSaved}
                             onTitleClick={actions.openRename}
                             loadWarning={store.loadWarning}
                             onPreferencesClick={openPreferences}
@@ -588,57 +603,69 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                             searchText={searchText}
                             onSearchChange={handleSearchChange}
                             onSelect={handleLoadWorkflow}
+                            activePage={activePage}
+                            onOpenGallery={openGallery}
+                            onOpenWorkflows={openWorkflows}
                         />
                     }
                     content={
-                        <WorkflowEditorContent
-                            nodes={editor.nodes}
-                            dragOver={editor.dragOver}
-                            onDrop={editor.handleDrop}
-                            onDragOver={editor.handleDragOver}
-                            onDragLeave={editor.handleDragLeave}
-                            isEditingSaved={isEditingSaved}
-                            selectedWorkflowName={store.selectedWorkflow?.name}
-                            workflowId={editingWorkflowId ?? undefined}
-                            historyBaseUrl={baseUrl}
-                            isMobile={isMobile}
-                            contentTab={editor.contentTab}
-                            onSelectTab={editor.setContentTab}
-                            promptFields={editor.promptFields}
-                            promptEntries={editor.promptEntries}
-                            promptFieldLabels={editor.promptFieldLabels}
-                            inputFields={editor.inputFields}
-                            updateNodeWidget={editor.updateNodeWidget}
-                            toggleNodeBypass={editor.toggleNodeBypass}
-                            togglePromptField={editor.togglePromptField}
-                            updatePromptFieldLabel={editor.updatePromptFieldLabel}
-                            toggleInputField={editor.toggleInputField}
-                            onCopyJson={editor.handleCopyJson}
-                            onClone={actions.handleClone}
-                            generations={store.generations}
-                            onOpenViewer={viewer.openViewer}
-                            onShowGenerationError={openGenerationError}
-                            onOpenGenerationSettings={openGenerationSettings}
-                            onRenameGeneration={actions.openGenerationRename}
-                            onDeleteGeneration={actions.handleDeleteGeneration}
-                            outputView={outputView}
-                            getResultMediaUrl={getResultMediaUrl}
-                            saving={editor.saving}
-                            onSave={editor.handleSave}
-                            onDelete={actions.handleDelete}
-                        />
+                        activePage === 'gallery' ? (
+                            <GalleryPage
+                                baseUrl={store.config.baseUrl}
+                                workflows={store.workflows}
+                            />
+                        ) : (
+                            <WorkflowEditorContent
+                                nodes={editor.nodes}
+                                dragOver={editor.dragOver}
+                                onDrop={editor.handleDrop}
+                                onDragOver={editor.handleDragOver}
+                                onDragLeave={editor.handleDragLeave}
+                                isEditingSaved={isEditingSaved}
+                                selectedWorkflowName={store.selectedWorkflow?.name}
+                                workflowId={editingWorkflowId ?? undefined}
+                                historyBaseUrl={baseUrl}
+                                isMobile={isMobile}
+                                contentTab={editor.contentTab}
+                                onSelectTab={editor.setContentTab}
+                                promptFields={editor.promptFields}
+                                promptEntries={editor.promptEntries}
+                                promptFieldLabels={editor.promptFieldLabels}
+                                inputFields={editor.inputFields}
+                                updateNodeWidget={editor.updateNodeWidget}
+                                toggleNodeBypass={editor.toggleNodeBypass}
+                                togglePromptField={editor.togglePromptField}
+                                updatePromptFieldLabel={editor.updatePromptFieldLabel}
+                                toggleInputField={editor.toggleInputField}
+                                onCopyJson={editor.handleCopyJson}
+                                onClone={actions.handleClone}
+                                generations={store.generations}
+                                onOpenViewer={viewer.openViewer}
+                                onShowGenerationError={openGenerationError}
+                                onOpenGenerationSettings={openGenerationSettings}
+                                onRenameGeneration={actions.openGenerationRename}
+                                onDeleteGeneration={actions.handleDeleteGeneration}
+                                outputView={outputView}
+                                getResultMediaUrl={getResultMediaUrl}
+                                saving={editor.saving}
+                                onSave={editor.handleSave}
+                                onDelete={actions.handleDelete}
+                            />
+                        )
                     }
                     footer={
-                        <FooterActions
-                            pods={pods}
-                            nodeCount={editor.nodes.length}
-                            onPodGenerate={handlePodGenerate}
-                            onGenerate={() => setGpuPickerTarget('footer')}
-                            onAutoGenerate={handleAutoGenerate}
-                            contentTab={editor.contentTab}
-                            outputView={outputView}
-                            onOutputViewChange={setOutputView}
-                        />
+                        activePage === 'gallery' ? null : (
+                            <FooterActions
+                                pods={pods}
+                                nodeCount={editor.nodes.length}
+                                onPodGenerate={handlePodGenerate}
+                                onGenerate={() => setGpuPickerTarget('footer')}
+                                onAutoGenerate={handleAutoGenerate}
+                                contentTab={editor.contentTab}
+                                outputView={outputView}
+                                onOutputViewChange={setOutputView}
+                            />
+                        )
                     }
                 />
 

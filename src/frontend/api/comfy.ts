@@ -29,6 +29,9 @@
 // Generation result media (streamable binary — <img src> / <video src> ready):
 //   GET    /v1/comfy/workflows/:id/generate/:generate_id/result/:index → raw bytes (image/*, video/*)
 //
+// Global result asset search (gallery, asset picker):
+//   GET    /v1/comfy/results?tags=&q=&type=&limit=&offset= → { results, total, limit, offset }
+//
 // Generation log (the run's timestamped event trail, for debugging):
 //   GET    /v1/comfy/workflows/:id/generate/:generate_id/log           → { log: string }
 
@@ -504,6 +507,121 @@ export function generationResultUrl(
     index: number
 ): string {
     return `${baseUrl}/workflows/${encodeURIComponent(workflowId)}/generate/${encodeURIComponent(generateId)}/result/${index}`;
+}
+
+// ── Global result assets ───────────────────────────────────────────────
+//
+// The Gallery page and the Data URI asset picker both list generated result
+// items through GET <baseUrl>/results. Each entry carries its owning workflow
+// and generation identities plus display metadata; `result.url` is a
+// root-relative serving path and MUST NOT be stored in a widget or naively
+// joined onto a baseUrl that already ends in `/v1/comfy`. Media streams are
+// addressed with generationResultUrl(baseUrl, workflowId, generationId,
+// resultIndex) instead.
+
+export type ResultAssetType = GenerationResultItem['type'];
+
+/** One generated result asset returned by GET <baseUrl>/results. */
+export type ResultAsset = {
+    workflowId: string;
+    generationId: string;
+    resultIndex: number;
+    title?: string;
+    createdDate: string;
+    result: {
+        type: ResultAssetType;
+        /** Root-relative serving path — display metadata only, never archived in a widget. */
+        url: string;
+        mimeType: string;
+        size: number;
+        nodeId: string;
+        tags: string[];
+    };
+};
+
+export type ResultAssetListOptions = {
+    /** Tags are AND-combined server-side; joined with commas in the query string. */
+    tags?: string[];
+    /** Free-text query; case-insensitive server-side. */
+    q?: string;
+    /** Restrict to one media kind (the Data URI picker sends 'image'). */
+    type?: ResultAssetType;
+    /** Page size (server default 100, max 200). */
+    limit?: number;
+    /** Page offset (server default 0). */
+    offset?: number;
+    /** Optional abort signal for callers superseding an in-flight search. */
+    signal?: AbortSignal;
+};
+
+export type ResultAssetListResponse = {
+    results: ResultAsset[];
+    /** Filtered total before pagination. */
+    total: number;
+    limit: number;
+    offset: number;
+};
+
+// List generated result assets (optionally filtered). Missing filters request
+// the unfiltered collection and produce the bare `<baseUrl>/results` URL; all
+// supplied criteria are encoded through URLSearchParams. Errors surface the
+// server's structured `{ error }` message, fall back to the HTTP status for
+// non-JSON error bodies, and turn an unreadable success body into a readable
+// error instead of an uncaught SyntaxError.
+export async function listResultAssets(
+    baseUrl: string,
+    options: ResultAssetListOptions = {}
+): Promise<ResultAssetListResponse> {
+    const params = new URLSearchParams();
+    const tags = (options.tags ?? []).map((tag) => tag.trim()).filter((tag) => tag.length > 0);
+    if (tags.length > 0) params.set('tags', tags.join(','));
+    const query = options.q?.trim();
+    if (query) params.set('q', query);
+    if (options.type) params.set('type', options.type);
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    if (options.offset !== undefined) params.set('offset', String(options.offset));
+
+    const queryString = params.toString();
+    const url = queryString.length > 0 ? `${baseUrl}/results?${queryString}` : `${baseUrl}/results`;
+    const response =
+        options.signal !== undefined ? await fetch(url, { signal: options.signal }) : await fetch(url);
+    if (!response.ok) {
+        let message = `Failed to list result assets (HTTP ${response.status})`;
+        try {
+            const data = await response.json();
+            if (typeof data?.error === 'string' && data.error.length > 0) {
+                message = data.error;
+            }
+        } catch {
+            // Non-JSON error body (proxy/HTML/text) — keep the status fallback.
+        }
+        throw new Error(message);
+    }
+
+    let data: unknown;
+    try {
+        data = await response.json();
+    } catch {
+        throw new Error(
+            `Failed to list result assets: server returned invalid JSON (HTTP ${response.status})`
+        );
+    }
+    if (data === null || typeof data !== 'object') {
+        throw new Error('Failed to list result assets: invalid response shape');
+    }
+    const payload = data as Partial<ResultAssetListResponse>;
+    const results = Array.isArray(payload.results) ? payload.results : [];
+    return {
+        results,
+        total: typeof payload.total === 'number' ? payload.total : results.length,
+        limit:
+            typeof payload.limit === 'number'
+                ? payload.limit
+                : typeof options.limit === 'number'
+                  ? options.limit
+                  : results.length,
+        offset: typeof payload.offset === 'number' ? payload.offset : (options.offset ?? 0)
+    };
 }
 
 // Fetch a generation's .log event trail — the timestamped line-per-event
