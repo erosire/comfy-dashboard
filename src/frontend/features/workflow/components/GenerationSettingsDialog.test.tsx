@@ -409,7 +409,7 @@ describe('GenerationSettingsDialog — restore and footer', () => {
 
         await clickAndFlush(byTestId('generation-settings-restore'));
 
-        // Both footer actions are gated while the workflow PATCH is in flight.
+        // Both footer actions are gated while the restore fetch is in flight.
         const restoreBtn = byTestId('generation-settings-restore') as HTMLButtonElement;
         const saveBtn = byTestId('generation-settings-save') as HTMLButtonElement;
         expect(restoreBtn.textContent).toBe('Restoring…');

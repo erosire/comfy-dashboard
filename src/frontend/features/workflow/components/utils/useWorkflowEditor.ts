@@ -9,6 +9,8 @@
 //   - selectedWorkflow → parse → restore prompt fields (+ content tab)
 //   - drop a .json file → parse + auto-save with the filename as the name
 //   - Save → widget edits + prompt field selection persisted into the json
+//   - Restore → apply a generation's stored snapshot to the editor state ONLY
+//     (no backend write; the user persists it with the normal Save)
 //   - Copy → modern Clipboard API with a textarea/execCommand fallback
 //   - resetEditor → wipe everything (used after a successful Delete)
 
@@ -94,6 +96,37 @@ export function useWorkflowEditor({
     const [inputFields, setInputFields] = React.useState<Set<string>>(new Set());
     const [saving, setSaving] = React.useState(false);
 
+    // ── Apply a document to the editor state ──────────────────────────
+    //
+    // The ONE client-side path from a workflow document to all derived editor
+    // state: the raw JSON that backs the tree, the parsed/sorted/renumbered
+    // tree, the PROMPT selection + display labels, the Input markings and the
+    // active content tab. The selectedWorkflow loader and restore (which
+    // supplies the restored document in place of selectedWorkflow.raw) share
+    // it, so a restored document lands in exactly the state a normal load of
+    // that document would produce.
+    //
+    // It never contacts the API: persistence stays with handleSave, the single
+    // writer for the stored workflow json.
+    const applyDocument = React.useCallback(
+        (raw: Record<string, unknown>) => {
+            const parsed = parseEditorNodes(raw);
+            setRawJson(raw);
+            setNodes(parsed);
+            // Restore the saved PROMPT field selection; with fields present
+            // the PROMPT tab becomes the active view.
+            const fields = readSavedPromptFields(raw, parsed);
+            setPromptFields(fields);
+            // Restore display-only PROMPT labels independently of field
+            // selection so a temporarily removed field keeps its rename.
+            setPromptFieldLabels(readSavedPromptFieldLabels(raw, parsed));
+            // Restore the saved Input markings alongside.
+            setInputFields(readSavedInputFields(raw, parsed));
+            setContentTab(fields.size > 0 ? 'prompt' : 'json');
+        },
+        [setNodes]
+    );
+
     // When selectedWorkflow changes, parse its raw JSON into nodes.
     //
     // Pods are intentionally NOT reset here: a pod is an independent Beam
@@ -103,22 +136,20 @@ export function useWorkflowEditor({
     // reused to queue a generation on any other workflow.
     React.useEffect(() => {
         if (selectedWorkflow && selectedWorkflow.raw) {
-            const parsed = parseEditorNodes(selectedWorkflow.raw);
-            setRawJson(selectedWorkflow.raw);
-            setNodes(parsed);
+            applyDocument(selectedWorkflow.raw);
             setFileName(`${selectedWorkflow.name}.json`);
-            // Restore the saved PROMPT field selection; with fields present
-            // the PROMPT tab becomes the active view.
-            const fields = readSavedPromptFields(selectedWorkflow.raw, parsed);
-            setPromptFields(fields);
-            // Restore display-only PROMPT labels independently of field
-            // selection so a temporarily removed field keeps its rename.
-            setPromptFieldLabels(readSavedPromptFieldLabels(selectedWorkflow.raw, parsed));
-            // Restore the saved Input markings alongside.
-            setInputFields(readSavedInputFields(selectedWorkflow.raw, parsed));
-            setContentTab(fields.size > 0 ? 'prompt' : 'json');
         }
-    }, [selectedWorkflow, setNodes]);
+    }, [selectedWorkflow, applyDocument]);
+
+    // Latest editingWorkflowId, readable AFTER an await: the prop captured by
+    // an async callback is stale once the user selects another workflow. The
+    // restore snapshot arrives asynchronously, so it checks this ref before
+    // touching the editor state (the dashboard captured the target workflow id
+    // when the Restore click started).
+    const editingWorkflowIdRef = React.useRef(editingWorkflowId);
+    React.useEffect(() => {
+        editingWorkflowIdRef.current = editingWorkflowId;
+    }, [editingWorkflowId]);
 
     // ── Auto-save workflow on drop ──────────────────────────────────
 
@@ -361,40 +392,53 @@ export function useWorkflowEditor({
         }
     }, [editingWorkflowId, serializeCurrentRaw, saving, updateWorkflow]);
 
-    // ── Restore the edited workflow from a generation snapshot ────────
+    // ── Restore the editor from a generation snapshot (UI ONLY) ────────
     //
     // A generation's stored `prompt` IS the lossless editor document that was
     // submitted (the same source Fork copies VERBATIM — see
-    // WorkflowDashboard's handleViewerForkWorkflow). Restore is the in-place
-    // sibling: it overwrites the CURRENT workflow's raw document instead of
-    // creating a new workflow.
+    // WorkflowDashboard's handleViewerForkWorkflow). Restore APPLIES that
+    // document to the editor's in-memory state; it writes NOTHING to the
+    // backend. The user reviews the restored graph and persists it with the
+    // workflow's normal Save (handleSave below) — the single writer.
     //
-    // Prompt-tab reconciliation: the tab's selection belongs to the workflow
-    // being edited, so the CURRENT selection/labels are carried across and
-    // only those whose `<nodeId>:<apiInputName>` key still resolves in the
-    // restored tree survive. Invalid keys disappear from the in-memory state
-    // (the store mirror re-runs the loader, which re-reads the persisted sets
-    // — so tab counts and rendered entries shrink with them), and the filtered
-    // sets are written into a CLONED restored document. The snapshot's own
-    // `extra.promptFields` / `extra.promptFieldLabels` are therefore replaced,
-    // never adopted: selection is deliberately not copied from the snapshot.
+    // State transitions (all local, via applyDocument):
+    //   rawJson      ← the stored snapshot with the reconciled prompt metadata
+    //                  written into a CLONE (the snapshot itself is untouched)
+    //   nodes        ← parse → sort → renumber of that document (same pipeline
+    //                  as a normal load; unlinked nodes are dropped as always)
+    //   promptFields ← CURRENT selection filtered to keys that still resolve
+    //                  in the restored tree (invalid keys vanish from state,
+    //                  tab counts and rendered entries on the same render)
+    //   promptFieldLabels ← CURRENT labels filtered the same way (valid but
+    //                  temporarily unselected widgets keep their rename)
+    //   inputFields  ← saved Input markings of the RESTORED document (the
+    //                  loader-derived value; no new merge behavior)
+    //   contentTab   ← 'prompt' when fields remain, else 'json' (loader rule)
+    //   fileName is unchanged: the workflow identity (and name) did not change.
     //
-    // Everything else in the restored graph — widget values, links, groups,
-    // position — is PATCHed exactly as stored (no re-serialization round
-    // trip). Other metadata (Input markings etc.) is read back by the existing
-    // loader pruning after the store mirrors the PATCH response; no new merge
-    // behavior is invented for it.
+    // Prompt-tab reconciliation never adopts the snapshot's own
+    // `extra.promptFields` / `extra.promptFieldLabels`: those keys are replaced
+    // by the filtered CURRENT sets (empty sets delete the stored keys). Other
+    // workflow metadata is left exactly as the snapshot stored it.
     //
-    // `targetWorkflowId` is captured by the CALLER before the snapshot fetch
-    // resolves, so an async completion can never patch whichever workflow the
-    // user selected afterwards. context/store.tsx's updateWorkflow reinforces
-    // this: it only replaces selectedWorkflow when the id is still selected.
+    // The store's selectedWorkflow is NOT touched, so nothing re-runs the load
+    // effect over stale data: the restored state persists until Save (whose
+    // mirrored PATCH response re-loads the same document) or until the user
+    // selects another workflow.
     const handleRestoreFromSnapshot = React.useCallback(
-        async (targetWorkflowId: string, snapshot: Record<string, unknown>): Promise<void> => {
+        (targetWorkflowId: string, snapshot: Record<string, unknown>): void => {
+            // The snapshot fetch is async; refuse to apply it onto a workflow
+            // the user selected after clicking Restore. Reconciliation below
+            // intentionally uses the selection captured at click time.
+            if (editingWorkflowIdRef.current !== targetWorkflowId) {
+                throw new Error(
+                    'The selected workflow changed before the snapshot arrived; nothing was restored.'
+                );
+            }
             // Narrow validity guard, consistent with parseWorkflowJson: that
             // parser returns [] for `{}` or any arbitrary non-workflow object,
-            // and PATCHing such a document would replace a valid workflow with
-            // an empty graph. Reject BEFORE touching the workflow.
+            // and applying such a document would replace a valid editor state
+            // with an empty graph. Reject BEFORE touching any state.
             if (!isObject(snapshot)) {
                 throw new Error('The generation has no stored workflow document to restore.');
             }
@@ -410,7 +454,7 @@ export function useWorkflowEditor({
                 // Zero nodes means this document would load as an EMPTY
                 // editor (the load pipeline drops unlinked nodes, and a
                 // non-workflow object yields none at all), so it is just as
-                // destructive as `{}`. Refuse instead of wiping the workflow.
+                // destructive as `{}`. Refuse instead of wiping the editor.
                 throw new Error('The stored workflow document contains no nodes to restore.');
             }
 
@@ -435,11 +479,11 @@ export function useWorkflowEditor({
                 restoredLabels
             );
 
-            // Only reached after fetch + guard + parse + reconciliation all
-            // succeeded, so a failure can never half-patch the workflow.
-            await updateWorkflow(targetWorkflowId, { raw: restoredRaw });
+            // UI-only application; applyDocument re-derives every piece of
+            // state from restoredRaw exactly like a normal workflow load.
+            applyDocument(restoredRaw);
         },
-        [promptFields, promptFieldLabels, updateWorkflow]
+        [applyDocument, promptFields, promptFieldLabels]
     );
 
     // ── Reset (after Delete) ─────────────────────────────────────────

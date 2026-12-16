@@ -30,17 +30,22 @@
 //     open with an explicit error; updates that already succeeded were
 //     mirrored into store state by the caller, so nothing silently disappears.
 //
-// Restore semantics (implemented in the parent, awaited here):
-//   - The footer's far-LEFT Restore button replaces the current workflow's
-//     raw document with the settings target generation's stored snapshot
-//     (the same lossless prompt source Fork copies) — it never creates a new
-//     workflow. Save stays at the far right; Cancel is gone because the
-//     backdrop/Escape dismissal already covers it.
+// Restore semantics (snapshot fetch orchestrated in the parent, awaited here):
+//   - The footer's far-LEFT Restore button APPLIES the settings target
+//     generation's stored snapshot to the workflow editor state — the same
+//     lossless prompt source Fork copies. It is UI-only: nothing is written to
+//     the backend, and no new workflow is created. The user reviews the
+//     restored graph and persists it with the workflow editor's own Save.
+//   - Save in THIS footer stays scoped to the generation name/tags; it is
+//     never turned into a workflow persistence operation.
+//   - Save stays at the far right; Cancel is gone because the backdrop/Escape
+//     dismissal already covers it.
 //   - Restore is async and mutually exclusive with Save: both buttons are
 //     disabled while either runs, and each handler re-checks the busy flags so
 //     a queued click cannot start a second concurrent action.
-//   - The dialog closes only after a successful restore; a rejected restore
-//     keeps it open with an explicit restore error.
+//   - The dialog closes only after a successful restore (so the user can use
+//     the workflow editor); a rejected restore keeps it open with an explicit
+//     restore error.
 
 import React from 'react';
 import { styledComponent } from '@presource/react';
@@ -309,9 +314,10 @@ export type GenerationSettingsDialogProps = {
      */
     onSave: (changes: GenerationSettingsSave) => Promise<void>;
     /**
-     * Replaces the currently edited workflow's raw document with this
-     * generation's stored snapshot (prompt-tab selections reconciled by the
-     * editor hook). Awaited: a throw keeps the dialog open with the message.
+     * Applies this generation's stored snapshot to the workflow editor's
+     * in-memory state (prompt-tab selections reconciled by the editor hook).
+     * UI-only — it performs no backend write; awaited for the fetch and to
+     * surface a failure, which keeps the dialog open with the message.
      */
     onRestore: () => Promise<void>;
     /** Backdrop / Escape dismissal. */
@@ -342,8 +348,9 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
     });
     const [saving, setSaving] = React.useState(false);
     // Restore is a second async footer action. Both flags gate BOTH buttons so
-    // this dialog's Save PUTs and the parent's workflow PATCH can never
-    // interleave (the workflow editor keeps its own unrelated `saving` flag).
+    // this dialog's Save PUTs and the parent's restore (a snapshot fetch + a
+    // purely local editor-state update) can never interleave (the workflow
+    // editor keeps its own unrelated `saving` flag).
     const [restoring, setRestoring] = React.useState(false);
     const [error, setError] = React.useState<string | null>(null);
 
@@ -418,10 +425,11 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
         }
     }, [busy, failed, titleDraft, generation.id, generation.title, imageResults, tagDrafts, onSave, onClose]);
 
-    // Restore — the parent fetches the generation snapshot and PATCHes the
-    // edited workflow's raw document, so this handler only owns the busy
-    // flag, dismissal and error text. Title/tag drafts are NOT involved: they
-    // stay untouched (the dialog closes on success, discarding them).
+    // Restore — the parent fetches the generation snapshot and applies it to
+    // the workflow editor's in-memory state (no backend write), so this
+    // handler only owns the busy flag, dismissal and error text. Title/tag
+    // drafts are NOT involved: they stay untouched (the dialog closes on
+    // success, discarding them).
     const restore = React.useCallback(async () => {
         // Same in-handler busy gate as submit (see above).
         if (busy) return;
@@ -432,8 +440,9 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
             onClose();
         } catch (err) {
             // Keep the dialog open so the user sees why nothing was restored.
-            // The parent only PATCHes after fetch + parse + reconciliation
-            // succeed, so a rejection here means the workflow is unchanged.
+            // The parent throws only from the snapshot fetch (the editor hook
+            // validates/parses before it touches any state), so a rejection
+            // here means the editor was left exactly as it was.
             setError(
                 `Failed to restore workflow: ${err instanceof Error ? err.message : String(err)}`
             );
@@ -568,10 +577,11 @@ export const GenerationSettingsDialog: React.FC<GenerationSettingsDialogProps> =
                 )}
 
                 <SettingsActions>
-                    {/* Restore sits at the FAR LEFT: it rewrites the current
-                        workflow from this generation's stored document, so it
-                        is the most consequential footer action. It is NOT a
-                        fork — nothing new is created. */}
+                    {/* Restore sits at the FAR LEFT: it applies this
+                        generation's stored document to the workflow editor's
+                        in-memory state so the user can review it and persist
+                        it with the workflow's own Save. It is NOT a fork and
+                        it performs no write. */}
                     <Btn
                         onClick={() => void restore()}
                         disabled={busy}

@@ -15,14 +15,16 @@
 //      silent partial success.
 //   5. A failed generation's settings have no name editor; its partial image
 //      tags still save and no title request is sent.
-//   6. Restore fetches THIS generation's stored snapshot, PATCHes the CURRENT
-//      workflow's raw in place (no fork/create), reconciles the PROMPT tab
-//      against the restored tree (valid key + label survive, invalid ones are
-//      dropped), loads the restored structure, and never fires the generation
-//      settings Save APIs.
+//   6. Restore fetches THIS generation's stored snapshot and applies it to the
+//      EDITOR UI ONLY (no backend write): the restored three-node graph is
+//      visible, the PROMPT tab keeps valid current key + label and drops the
+//      invalid ones, and no workflow/generation mutation API runs. The
+//      workflow's own Save is then the FIRST writer and sends exactly the
+//      restored raw (snapshot + reconciled prompt metadata) through
+//      updateWorkflow.
 //   7. A restore whose snapshot fetch/parse fails keeps the dialog open with
-//      the error and PATCHes nothing — an empty `{}` document can never wipe
-//      a valid workflow.
+//      the error, runs no mutation, and leaves the prior editor UI untouched —
+//      an empty `{}` document can never wipe the editor.
 // =============================================================================
 
 import React from 'react';
@@ -93,11 +95,14 @@ const fixtures = vi.hoisted(() => {
     };
 
     // The settings target generation's stored `prompt`: a DIFFERENT, valid v1
-    // document (a linked two-node graph with no `current-only` widget) — proof
-    // that the current raw is REPLACED by this snapshot and that renumbering
-    // gives its first node id 1, where `data_uri` resolves but `widget_1`
-    // does not. The link is required: the load pipeline (sortNodesDeep)
-    // discards nodes with no links at all, since ComfyUI never executes them.
+    // document (a linked THREE-node chain — UDI → ImageScale → PreviewImage —
+    // with no `current-only` widget). Proof that the current raw is REPLACED in
+    // the editor and that renumbering gives its first node id 1, where
+    // `data_uri` resolves but `widget_1` does not. The extra node makes the
+    // restored structure visible in the JSON tab (cloud-node-3) where the
+    // current workflow only has two. Links are required: the load pipeline
+    // (sortNodesDeep) discards nodes with no links at all, since ComfyUI never
+    // executes them.
     const RESTORED_RAW: Record<string, unknown> = {
         version: 1,
         nodes: [
@@ -116,22 +121,40 @@ const fixtures = vi.hoisted(() => {
             },
             {
                 id: 43,
-                type: 'PreviewImage',
+                type: 'ImageScale',
                 pos: [10, 160],
                 size: [300, 120],
                 flags: {},
                 order: 1,
                 mode: 0,
                 properties: {},
-                inputs: [{ name: 'images', type: 'IMAGE', link: 5 }],
+                inputs: [{ name: 'image', type: 'IMAGE', link: 5 }],
+                outputs: [{ name: 'IMAGE', type: 'IMAGE', links: [6], slot_index: 0 }],
+                widgets_values: ['nearest-exact', 512, 512, 'disabled']
+            },
+            {
+                id: 44,
+                type: 'PreviewImage',
+                pos: [10, 300],
+                size: [300, 120],
+                flags: {},
+                order: 2,
+                mode: 0,
+                properties: {},
+                inputs: [{ name: 'images', type: 'IMAGE', link: 6 }],
                 outputs: []
             }
         ],
-        links: [{ id: 5, origin_id: 42, origin_slot: 0, target_id: 43, target_slot: 0, type: 'IMAGE' }]
+        links: [
+            { id: 5, origin_id: 42, origin_slot: 0, target_id: 43, target_slot: 0, type: 'IMAGE' },
+            { id: 6, origin_id: 43, origin_slot: 0, target_id: 44, target_slot: 0, type: 'IMAGE' }
+        ]
     };
 
-    // What the workflow PATCH must carry: the snapshot unchanged EXCEPT the
-    // reconciled prompt metadata — valid key + label kept, invalid pair gone.
+    // What the workflow's own Save must write once the restored document is on
+    // the page: the snapshot unchanged (widgets/modes round-trip identically)
+    // EXCEPT the reconciled prompt metadata — valid key + label kept, invalid
+    // pair gone. Restore itself never sends this; Save does.
     const EXPECTED_RESTORED_RAW: Record<string, unknown> = {
         ...RESTORED_RAW,
         extra: {
@@ -214,7 +237,7 @@ vi.mock('../../api', async (importOriginal) => {
             generations: [fixtures.GENERATION, fixtures.FAILED_GENERATION]
         })),
         // Restore's snapshot source: the settings target generation's full
-        // entry, whose `prompt` is the lossless document PATCHed in place.
+        // entry, whose `prompt` is the lossless document applied to the editor.
         fetchGeneration: vi.fn(async (_baseUrl: string, _workflowId: string, generateId: string) => ({
             generation: {
                 ...fixtures.GENERATION_ENTRY,
@@ -222,8 +245,8 @@ vi.mock('../../api', async (importOriginal) => {
                 prompt: fixtures.RESTORED_RAW
             }
         })),
-        // The PATCH echoes the body's raw, exactly as the server merges it, so
-        // the store mirror re-loads the restored document into the editor.
+        // The workflow Save echoes the body's raw, exactly as the server
+        // merges it, so the store mirror re-loads the saved document.
         updateWorkflow: vi.fn(
             async (
                 _baseUrl: string,
@@ -507,18 +530,29 @@ describe('WorkflowDashboard generation settings', () => {
     });
 });
 
+// The workflow editor's OWN Save (WorkflowActionBar) — distinct from the
+// settings modal's Save (generation name/tags). Identified by its title.
+function saveWorkflowButton(): HTMLElement | null {
+    return container.querySelector<HTMLElement>('button[title="Save changes to the workflow"]');
+}
+
 describe('WorkflowDashboard generation settings — restore', () => {
-    it('replaces the current workflow raw with the target generation snapshot and reconciles the PROMPT tab', async () => {
+    it('applies the target generation snapshot to the editor UI only; the workflow Save persists it', async () => {
         await openResultsAndSettings(fixtures.GENERATION_ID);
 
         // Pre-state: the current workflow's PROMPT tab holds BOTH keys —
         // "1:data_uri" (also present in the restored snapshot) and
-        // "1:widget_1" (absent there).
+        // "1:widget_1" (absent there) — and the JSON tab has only its two
+        // nodes (the restored snapshot has three).
         click(byTestId('tab-prompt'));
         expect(byTestId('prompt-field-1:data_uri')).toBeTruthy();
         expect(inputByTestId('prompt-field-label-1:data_uri').value).toBe('Prompt');
         expect(byTestId('prompt-field-1:widget_1')).toBeTruthy();
         expect(inputByTestId('prompt-field-label-1:widget_1').value).toBe('Stale label');
+        click(byTestId('tab-json'));
+        expect(byTestId('cloud-node-1')).toBeTruthy();
+        expect(byTestId('cloud-node-2')).toBeTruthy();
+        expect(byTestId('cloud-node-3')).toBeNull();
         click(byTestId('tab-results'));
 
         await clickAndFlush(byTestId('generation-settings-restore'));
@@ -527,29 +561,49 @@ describe('WorkflowDashboard generation settings — restore', () => {
         expect(vi.mocked(fetchGeneration).mock.calls).toEqual([
             [BASE_URL, fixtures.WORKFLOW_ID, fixtures.GENERATION_ID]
         ]);
-        // The CURRENT workflow is PATCHed in place with the stored snapshot
-        // plus the reconciled prompt metadata — no workflow is created/forked.
-        expect(vi.mocked(updateWorkflow).mock.calls).toEqual([
-            [`${BASE_URL}/workflows`, fixtures.WORKFLOW_ID, { raw: fixtures.EXPECTED_RESTORED_RAW }]
-        ]);
+        // Restore is UI-ONLY: no workflow or generation mutation ran, even
+        // after the action fully settled and the modal dismissed.
+        expect(vi.mocked(updateWorkflow)).not.toHaveBeenCalled();
         expect(vi.mocked(createWorkflow)).not.toHaveBeenCalled();
-        // Restore never triggers the generation settings Save APIs.
         expect(vi.mocked(updateGeneration)).not.toHaveBeenCalled();
         expect(vi.mocked(updateGenerationResultTags)).not.toHaveBeenCalled();
 
-        // Success dismisses the settings modal, like the Save flow.
+        // Success dismisses the settings modal so the user can review the
+        // restored editor and use its Save.
         expect(byTestId('generation-settings-dialog')).toBeNull();
 
-        // The restored structure loaded: the PROMPT tab is active with only
-        // the valid key, keeping the current label; the invalid key and its
-        // label are gone from state, counts and rendering.
+        // Restored PROMPT state: the tab is active with ONLY the valid key,
+        // keeping the current label; the invalid key and its label are gone
+        // from state, counts and rendering.
         expect(byTestId('tab-prompt')!.getAttribute('aria-selected')).toBe('true');
         expect(inputByTestId('prompt-field-label-1:data_uri').value).toBe('Prompt');
         expect(byTestId('prompt-field-1:widget_1')).toBeNull();
         expect(container.querySelectorAll('[data-testid^="prompt-field-1:"]').length).toBe(1);
+
+        // The restored GRAPH loaded in the editor: the JSON tab now renders
+        // the snapshot's three-node chain (cloud-node-3 did not exist before).
+        click(byTestId('tab-json'));
+        expect(byTestId('cloud-node-1')).toBeTruthy();
+        expect(byTestId('cloud-node-2')).toBeTruthy();
+        expect(byTestId('cloud-node-3')).toBeTruthy();
+        // Still nothing persisted at this point.
+        expect(vi.mocked(updateWorkflow)).not.toHaveBeenCalled();
+
+        // The workflow's OWN Save is the FIRST (and only) writer: it
+        // serializes the restored graph + reconciled prompt metadata and sends
+        // exactly the expected restored raw.
+        await clickAndFlush(saveWorkflowButton());
+        expect(vi.mocked(updateWorkflow).mock.calls).toEqual([
+            [`${BASE_URL}/workflows`, fixtures.WORKFLOW_ID, { raw: fixtures.EXPECTED_RESTORED_RAW }]
+        ]);
+        // Saving the workflow never turns into a generation-settings write or
+        // a create.
+        expect(vi.mocked(updateGeneration)).not.toHaveBeenCalled();
+        expect(vi.mocked(updateGenerationResultTags)).not.toHaveBeenCalled();
+        expect(vi.mocked(createWorkflow)).not.toHaveBeenCalled();
     });
 
-    it('keeps the dialog open with the restore error when the snapshot fetch fails, patching nothing', async () => {
+    it('keeps the dialog open with the restore error when the snapshot fetch fails, changing nothing', async () => {
         vi.mocked(fetchGeneration).mockRejectedValueOnce(new Error('generation unavailable'));
 
         await openResultsAndSettings(fixtures.GENERATION_ID);
@@ -563,11 +617,20 @@ describe('WorkflowDashboard generation settings — restore', () => {
         expect(vi.mocked(createWorkflow)).not.toHaveBeenCalled();
         expect(vi.mocked(updateGeneration)).not.toHaveBeenCalled();
         expect(vi.mocked(updateGenerationResultTags)).not.toHaveBeenCalled();
+
+        // The prior editor UI is intact: dismissing shows the original
+        // two-node graph and both original PROMPT keys/labels.
+        click(byTestId('generation-settings-dialog'));
+        click(byTestId('tab-json'));
+        expect(byTestId('cloud-node-3')).toBeNull();
+        click(byTestId('tab-prompt'));
+        expect(inputByTestId('prompt-field-label-1:data_uri').value).toBe('Prompt');
+        expect(inputByTestId('prompt-field-label-1:widget_1').value).toBe('Stale label');
     });
 
-    it('refuses an empty stored document instead of wiping the workflow', async () => {
+    it('refuses an empty stored document instead of wiping the editor', async () => {
         // `{}` parses to zero nodes — restoring it would replace a valid graph
-        // with nothing, so the guard must surface an error and PATCH nothing.
+        // with nothing, so the guard must surface an error and change nothing.
         vi.mocked(fetchGeneration).mockResolvedValueOnce({
             generation: { ...fixtures.GENERATION_ENTRY, prompt: {} }
         });
