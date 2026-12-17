@@ -185,6 +185,11 @@ function reconcilePodQueue(
 
 export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCurrentRaw, refreshGenerations }: UsePodsParams) {
     const [pods, setPods] = React.useState<PodEntry[]>([]);
+    // Latest selected workflow id for async target safety: a run accepted for
+    // another workflow (Gallery viewer asset from workflow B while editor A is
+    // selected) must never refresh/overwrite the selected workflow's list.
+    const editingWorkflowIdRef = React.useRef(editingWorkflowId);
+    editingWorkflowIdRef.current = editingWorkflowId;
     // GPU choices are server configuration, so the picker reads this state
     // from GET /v1/comfy/cloud instead of importing or duplicating secrets.
     const [availableGpus, setAvailableGpus] = React.useState<string[]>([]);
@@ -349,9 +354,9 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCur
     // and generation list are refreshed from server answers, and progress is
     // rendered from the polled generation `phase`/status.
     const submitRun = React.useCallback(
-        async (request: WorkflowRunRequest): Promise<GenerationEntry | null> => {
-            if (!editingWorkflowId) return null;
-            const generation = await runWorkflow(baseUrl, editingWorkflowId, request);
+        async (request: WorkflowRunRequest, targetWorkflowId: string | null): Promise<GenerationEntry | null> => {
+            if (!targetWorkflowId) return null;
+            const generation = await runWorkflow(baseUrl, targetWorkflowId, request);
             console.log(
                 `[Generate] Server accepted run ${generation.id} ` +
                     `(phase=${generation.phase ?? 'unknown'}, pod=${generation.podUrl ?? 'pending'})`
@@ -359,25 +364,32 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCur
             // Server-owned state changed: pull the pod registry (spawn/reuse)
             // and the generation list immediately, then let the polls continue.
             refreshPods().catch(() => undefined);
-            refreshGenerations?.(editingWorkflowId).catch(() => undefined);
+            // The store's generations list belongs to the CURRENTLY selected
+            // workflow: only refresh when the run's target is still selected.
+            if (editingWorkflowIdRef.current === targetWorkflowId) {
+                refreshGenerations?.(targetWorkflowId).catch(() => undefined);
+            }
             return generation;
         },
-        [baseUrl, editingWorkflowId, refreshPods, refreshGenerations]
+        [baseUrl, refreshPods, refreshGenerations]
     );
 
     // ── New / GPU pick: spawn a fresh pod on the chosen GPU ─────────
     // gpu: the GPU key chosen from the API-backed dialog — sent to the run
     // endpoint, whose server walks that GPU's spawner server list. The pod
     // button appears when the server lists the pod, not before.
+    // `workflowId` is an optional explicit run target (Gallery/Preview asset
+    // source); omitted callers keep today's selected-editor-workflow behavior.
     const handleGenerate = React.useCallback(
-        async (gpu: string, intent?: RunIntent) => {
+        async (gpu: string, intent?: RunIntent, workflowId?: string) => {
+            const runWorkflowId = workflowId ?? editingWorkflowId;
             // Editor-driven runs need a loaded workflow; source reruns and
             // explicit document payloads carry their own document.
-            if (!editingWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
+            if (!runWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
             const documentIntent = resolveIntent(intent);
             if (!documentIntent) return;
             try {
-                await submitRun({ ...documentIntent, gpu, placement: 'new' });
+                await submitRun({ ...documentIntent, gpu, placement: 'new' }, runWorkflowId);
             } catch (err: any) {
                 alert(`Failed to generate: ${err.message ?? String(err)}`);
             }
@@ -389,13 +401,14 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCur
     // Never blocked while running — the server queues each accepted run
     // behind the others on the pod and tracks it in its own queue.
     const handlePodGenerate = React.useCallback(
-        async (pod: PodEntry, intent?: RunIntent) => {
-            if (!editingWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
+        async (pod: PodEntry, intent?: RunIntent, workflowId?: string) => {
+            const runWorkflowId = workflowId ?? editingWorkflowId;
+            if (!runWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
             if (!pod.pod_url || pod.status !== 'ready') return;
             const documentIntent = resolveIntent(intent);
             if (!documentIntent) return;
             try {
-                await submitRun({ ...documentIntent, podUrl: pod.pod_url, placement: 'reuse' });
+                await submitRun({ ...documentIntent, podUrl: pod.pod_url, placement: 'reuse' }, runWorkflowId);
             } catch (err: any) {
                 alert(`Failed to generate: ${err.message ?? String(err)}`);
             }
@@ -408,12 +421,13 @@ export function usePods({ baseUrl, nodes, editingWorkflowId, generations, getCur
     // server picks the least-loaded (or spawns) pod. The button's visibility
     // is a separate presentation concern owned by the callers.
     const handleAutoGenerate = React.useCallback(
-        async (intent?: RunIntent) => {
-            if (!editingWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
+        async (intent?: RunIntent, workflowId?: string) => {
+            const runWorkflowId = workflowId ?? editingWorkflowId;
+            if (!runWorkflowId || (!intent?.sourceGenerationId && !intent?.prompt && nodes.length === 0)) return;
             const documentIntent = resolveIntent(intent);
             if (!documentIntent) return;
             try {
-                await submitRun({ ...documentIntent, placement: 'auto' });
+                await submitRun({ ...documentIntent, placement: 'auto' }, runWorkflowId);
             } catch (err: any) {
                 alert(`Failed to generate: ${err.message ?? String(err)}`);
             }

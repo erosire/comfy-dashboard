@@ -32,6 +32,10 @@ export type UseResultViewerParams = {
 export function useResultViewer({ selectedId, generations, baseUrl }: UseResultViewerParams) {
     const [viewerOpen, setViewerOpen] = React.useState(false);
     const [viewerGens, setViewerGens] = React.useState<GenerationSummary[]>([]);
+    // Snapshot the source workflow at open time. Preview actions and media
+    // URLs stay pinned to the workflow the entries came from even if the
+    // editor selection changes while the modal is open.
+    const [viewerWorkflowId, setViewerWorkflowId] = React.useState<string | null>(null);
     const [viewerIndex, setViewerIndex] = React.useState(0);
 
     // Flattened display-metadata list across all snapshot generations —
@@ -40,11 +44,16 @@ export function useResultViewer({ selectedId, generations, baseUrl }: UseResultV
         const flat: ViewerEntry[] = [];
         for (const gen of viewerGens) {
             (gen.resultItems ?? []).forEach((item, resultIndex) => {
-                flat.push({ ...item, generationId: gen.id, resultIndex });
+                flat.push({
+                    ...item,
+                    workflowId: viewerWorkflowId ?? undefined,
+                    generationId: gen.id,
+                    resultIndex
+                });
             });
         }
         return flat;
-    }, [viewerGens]);
+    }, [viewerGens, viewerWorkflowId]);
 
     // Currently displayed item.
     const viewerCurrent: ViewerEntry | undefined = viewerEntries[viewerIndex];
@@ -52,9 +61,14 @@ export function useResultViewer({ selectedId, generations, baseUrl }: UseResultV
     // URL streaming the current item's bytes — dropped straight into
     // <img src>/<video src>.
     const viewerMediaUrl = React.useMemo(() => {
-        if (!viewerOpen || !viewerCurrent || !selectedId) return null;
-        return generationResultUrl(baseUrl, selectedId, viewerCurrent.generationId, viewerCurrent.resultIndex);
-    }, [viewerOpen, viewerCurrent, selectedId, baseUrl]);
+        if (!viewerOpen || !viewerCurrent || !viewerWorkflowId) return null;
+        return generationResultUrl(
+            baseUrl,
+            viewerWorkflowId,
+            viewerCurrent.generationId,
+            viewerCurrent.resultIndex
+        );
+    }, [viewerOpen, viewerCurrent, viewerWorkflowId, baseUrl]);
 
     const openViewer = React.useCallback(
         (startGenerationId: string) => {
@@ -66,6 +80,7 @@ export function useResultViewer({ selectedId, generations, baseUrl }: UseResultV
             // Global index of the clicked generation's first result item.
             const startIndex = gens.slice(0, startPos).reduce((sum, g) => sum + (g.resultItems?.length ?? 0), 0);
             setViewerGens(gens);
+            setViewerWorkflowId(selectedId);
             setViewerIndex(startIndex);
             setViewerOpen(true);
         },
@@ -75,6 +90,7 @@ export function useResultViewer({ selectedId, generations, baseUrl }: UseResultV
     const closeViewer = React.useCallback(() => {
         setViewerOpen(false);
         setViewerGens([]);
+        setViewerWorkflowId(null);
         setViewerIndex(0);
     }, []);
 

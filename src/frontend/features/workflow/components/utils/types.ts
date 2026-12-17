@@ -57,8 +57,32 @@ export type RunState =
  * index within that generation's result array. The media itself streams
  * from GET .../generate/{generationId}/result/{resultIndex}, which the
  * viewer points <img>/<video> straight at.
+ *
+ * `workflowId` is optional for backwards compatibility with component tests
+ * that render a bare entry. The real Preview (selected workflow) and Gallery
+ * (per-asset owner workflow) viewers populate it so every action can address
+ * the exact source workflow even when it differs from the editor selection.
  */
-export type ViewerEntry = GenerationResultMeta & { generationId: string; resultIndex: number };
+export type ViewerEntry = GenerationResultMeta & {
+    workflowId?: string;
+    generationId: string;
+    resultIndex: number;
+};
+
+/**
+ * Target-neutral identity for source-asset actions (Preview + Gallery).
+ * Actions capture one of these synchronously when the user clicks, so an
+ * in-flight Fork/run/delete can never drift onto a navigated-to asset or a
+ * different currently selected editor workflow.
+ */
+export type ViewerAssetTarget = {
+    workflowId: string;
+    generationId: string;
+    resultIndex: number;
+    type: GenerationResultMeta['type'];
+    mimeType: string;
+    title?: string;
+};
 
 // NOTE: BoundaryLink moved to @presource/comfy (workflow-parser.ts) — it is
 // only used by the workflow parser's subgraph boundary rewriting.

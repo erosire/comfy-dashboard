@@ -115,6 +115,18 @@ export type ResultViewerProps = {
     onDeleteGeneration?: (generationId: string) => void;
     /** True while an action resolves (disables the action buttons). */
     actionBusy?: boolean;
+    /**
+     * Opt-in desktop Delete (Gallery has no separate desktop OUTPUT row/card
+     * delete). Defaults false so Workflows Preview keeps its existing
+     * desktop chrome unchanged; still uses the same quick-delete callback.
+     */
+    desktopDelete?: boolean;
+    /**
+     * Optional per-entry metadata block (Gallery retains its title/workflow/
+     * date/tag presentation inside the reused universal viewer). Omitted by
+     * Workflows Preview, so its layout is unchanged.
+     */
+    entryInfo?: React.ReactNode;
 };
 
 // Mobile Delete dock — anchored bottom-right. The rerun bar (below) yields
@@ -125,6 +137,53 @@ const ViewerMobileDeleteDock = styledComponent('div', {
     right: 12,
     bottom: 20,
     zIndex: 1
+});
+
+// Desktop Delete dock (Gallery opt-in) — mirror of the mobile dock.
+const ViewerDesktopDeleteDock = styledComponent('div', {
+    position: 'absolute',
+    right: 20,
+    bottom: 20,
+    zIndex: 1
+});
+
+// Gallery entry metadata panels — desktop centered along the top, mobile
+// beneath the close button and away from the action cluster.
+const ViewerInfoPanelDesktop = styledComponent('div', {
+    position: 'absolute',
+    top: 12,
+    left: '50%',
+    transform: 'translateX(-50%)',
+    zIndex: 1,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    maxWidth: '48vw',
+    minWidth: 0,
+    padding: '6px 10px',
+    boxSizing: 'border-box',
+    borderRadius: theme.radiusMd,
+    border: '1px solid rgba(255,255,255,0.25)',
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    color: '#fff'
+});
+
+const ViewerInfoPanelMobile = styledComponent('div', {
+    position: 'absolute',
+    top: 60,
+    left: 12,
+    right: 60,
+    zIndex: 1,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    minWidth: 0,
+    padding: '6px 10px',
+    boxSizing: 'border-box',
+    borderRadius: theme.radiusMd,
+    border: '1px solid rgba(255,255,255,0.25)',
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    color: '#fff'
 });
 
 // Intrinsic-dimension label — bottom-left INSIDE the click-stopped
@@ -173,7 +232,9 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
     inputTargetId = null,
     onInputTargetChange,
     onDeleteGeneration,
-    actionBusy = false
+    actionBusy = false,
+    desktopDelete = false,
+    entryInfo
 }) => {
     const rootRef = React.useRef<HTMLDivElement>(null);
     // Touch-start point for swipe navigation (null while no gesture is live).
@@ -188,7 +249,11 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
     // entry change (generation/result or URL), then filled by the element's
     // own load/metadata event — never computed or fetched server-side.
     const [intrinsicSize, setIntrinsicSize] = React.useState<{ width: number; height: number } | null>(null);
-    const currentEntryKey = current ? `${current.generationId}:${current.resultIndex}` : null;
+    // Include the owning workflow in the entry key: Gallery results can hold
+    // the same generationId/resultIndex pair under two different workflows.
+    const currentEntryKey = current
+        ? `${current.workflowId ?? ''}:${current.generationId}:${current.resultIndex}`
+        : null;
     React.useEffect(() => {
         // Reset before the next media has loaded: showing the PREVIOUS item's
         // dimensions over freshly navigated media would be wrong.
@@ -353,7 +418,7 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 {mediaUrl && current?.type === 'image' ? (
                     <img
                         // Remount per item so the new media loads cleanly.
-                        key={`${current.generationId}:${current.resultIndex}`}
+                        key={`${current.workflowId ?? ''}:${current.generationId}:${current.resultIndex}`}
                         src={mediaUrl}
                         alt={`Result ${currentIndex + 1}`}
                         draggable={false}
@@ -377,7 +442,7 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 ) : mediaUrl && current?.type === 'video' ? (
                     <video
                         // Remount per item so the new media loads cleanly.
-                        key={`${current.generationId}:${current.resultIndex}`}
+                        key={`${current.workflowId ?? ''}:${current.generationId}:${current.resultIndex}`}
                         src={mediaUrl}
                         controls
                         autoPlay
@@ -407,7 +472,7 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 ) : mediaUrl && current?.type === 'audio' ? (
                     <audio
                         // Remount per item so the new media loads cleanly.
-                        key={`${current.generationId}:${current.resultIndex}`}
+                        key={`${current.workflowId ?? ''}:${current.generationId}:${current.resultIndex}`}
                         src={mediaUrl}
                         controls
                         autoPlay
@@ -513,6 +578,28 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                     ESC to close · arrows to navigate
                 </div>
             )}
+
+            {/* Optional per-entry metadata (Gallery title/workflow/date/tags).
+                Kept click-stopped (and mobile-reveal aware) so inspecting it
+                never closes the viewer or interferes with the backdrop. */}
+            {entryInfo && (isMobile ? (
+                <ViewerInfoPanelMobile
+                    data-testid="viewer-entry-info"
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        revealMobileOptions();
+                    }}
+                >
+                    {entryInfo}
+                </ViewerInfoPanelMobile>
+            ) : (
+                <ViewerInfoPanelDesktop
+                    data-testid="viewer-entry-info"
+                    onClick={(e) => e.stopPropagation()}
+                >
+                    {entryInfo}
+                </ViewerInfoPanelDesktop>
+            ))}
 
             {/* Top-left action cluster — the preview workflow dropdown
                 ("Default" uses the viewed image's own prompt; a workflow
@@ -732,28 +819,43 @@ export const ResultViewer: React.FC<ResultViewerProps> = ({
                 </div>
             )}
 
-            {/* Mobile Delete — part of the revealed chrome (hidden with the
-                rerun bar etc. until the first tap), bottom-right while that
-                bar yields it the right edge. Quick-delete: it reports the
-                current generationId and the parent removes the generation
-                immediately (no confirmation dialog), then advances this
-                viewer to the next available entry. */}
-            {isMobile && optionsVisible && onDeleteGeneration && current && (
-                <ViewerMobileDeleteDock data-testid="viewer-delete-dock">
-                    <BtnDanger
-                        className="sg-danger"
-                        title="Delete this generation and all of its results"
-                        data-testid="viewer-delete"
-                        onClick={(e) => {
-                            // Do not independently close/reveal — Delete is a
-                            // normal option tap (the reveal is already on).
-                            e.stopPropagation();
-                            onDeleteGeneration(current.generationId);
-                        }}
-                    >
-                        Delete
-                    </BtnDanger>
-                </ViewerMobileDeleteDock>
+            {/* Delete — quick-delete (no confirmation dialog) reporting the
+                current generationId; the parent deletes that exact source
+                generation and advances/closes the viewer. Mobile renders it
+                inside the revealed chrome; desktop renders it only when the
+                caller opts in (Gallery has no separate desktop row delete). */}
+            {optionsVisible && onDeleteGeneration && current && (isMobile || desktopDelete) && (
+                isMobile ? (
+                    <ViewerMobileDeleteDock data-testid="viewer-delete-dock">
+                        <BtnDanger
+                            className="sg-danger"
+                            title="Delete this generation and all of its results"
+                            data-testid="viewer-delete"
+                            onClick={(e) => {
+                                // Do not independently close/reveal — Delete
+                                // is a normal option tap (the reveal is on).
+                                e.stopPropagation();
+                                onDeleteGeneration(current.generationId);
+                            }}
+                        >
+                            Delete
+                        </BtnDanger>
+                    </ViewerMobileDeleteDock>
+                ) : (
+                    <ViewerDesktopDeleteDock data-testid="viewer-delete-desktop-dock">
+                        <BtnDanger
+                            className="sg-danger"
+                            title="Delete this generation and all of its results"
+                            data-testid="viewer-delete"
+                            onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteGeneration(current.generationId);
+                            }}
+                        >
+                            Delete
+                        </BtnDanger>
+                    </ViewerDesktopDeleteDock>
+                )
             )}
         </div>
     );

@@ -22,11 +22,12 @@ import { formatBuildStamp, formatComfyDashboardUiLabel } from '../../build-label
 import { ComfyDashboard } from '../../components';
 import { resolveBaseUrl } from '../../config';
 import { useDashboardStore } from '../../context';
-import { GalleryPage } from '../gallery';
+import { GalleryPage, type GalleryViewerActions } from '../gallery';
 import {
     DashboardHeaderControls,
     DeleteWorkflowDialog,
     FooterActions,
+    GalleryFooterActions,
     GenerationErrorDialog,
     GenerationLogDialog,
     GenerationSettingsDialog,
@@ -53,7 +54,8 @@ import {
     type GenerationSnapshot,
     type OutputViewMode,
     type PodEntry,
-    type RunIntent
+    type RunIntent,
+    type ViewerAssetTarget
 } from './components';
 
 // Header app-name fallback: the deployed build's date stamp
@@ -69,6 +71,15 @@ const APP_TITLE =
 export type WorkflowDashboardProps = {
     baseUrl?: string;
 };
+
+// GPU picker target discriminates footer/editor runs, viewer (Preview or
+// Gallery) asset runs and failed-generation retries. Viewer targets capture
+// the full source asset identity when the dialog opens, never reading a
+// potentially navigated current viewer entry after awaiting selection.
+type GpuPickerTarget =
+    | { kind: 'footer' }
+    | { kind: 'viewer'; target: ViewerAssetTarget }
+    | { kind: 'generation-log'; generationId: string; workflowId: string };
 
 export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
     // Default mirrors the store's host-aware resolution (frontend/config.ts):
@@ -141,20 +152,35 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
             baseUrl: store.config.baseUrl
         });
 
+        // ── Top-level page + Gallery presentation state ──────────────
+        // The dashboard has no router: local page state flips between the
+        // workflow editor and the Gallery asset browser. Gallery's list/thumbs
+        // view is INDEPENDENT of the Workflows OUTPUT view state and starts
+        // on list for the session.
+        const [activePage, setActivePage] = React.useState<'workflows' | 'gallery'>('workflows');
+        const openGallery = React.useCallback(() => setActivePage('gallery'), []);
+        const openWorkflows = React.useCallback(() => setActivePage('workflows'), []);
+        const [galleryView, setGalleryView] = React.useState<OutputViewMode>('list');
+
         // ── Viewer rerun / create-workflow actions ────────────────────
         // Reruns no longer upload a fetched prompt: the viewer sends the
         // viewed generation's id and the server resubmits its stored document.
         // The full entry is fetched on demand ONLY for "Fork", which
         // copies that stored document verbatim into a new workflow; the copy
-        // is cached per generation id while the workflow stays selected.
+        // is cached per workflow/generation pair.
 
         const viewerSnapshotCacheRef = React.useRef<Map<string, GenerationSnapshot>>(new Map());
         const [viewerActionBusy, setViewerActionBusy] = React.useState(false);
+        // Synchronous busy guard: two clicks in the same frame must not start
+        // two target actions before React commits the disabled state.
+        const viewerActionBusyRef = React.useRef(false);
+        const setViewerBusy = React.useCallback((busy: boolean) => {
+            viewerActionBusyRef.current = busy;
+            setViewerActionBusy(busy);
+        }, []);
         // The picker target distinguishes editor generation, viewer rerun, and
         // failed-generation retry while reusing one GPU selection dialog.
-        const [gpuPickerTarget, setGpuPickerTarget] = React.useState<
-            null | 'footer' | 'viewer' | 'generation-log'
-        >(null);
+        const [gpuPickerTarget, setGpuPickerTarget] = React.useState<GpuPickerTarget | null>(null);
 
         // Cached snapshots belong to the currently loaded workflow.
         React.useEffect(() => {
@@ -180,16 +206,6 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                 return snapshot;
             },
             [fetchGeneration]
-        );
-
-        // Fork's entry point: the viewed generation belongs to the CURRENTLY
-        // selected workflow, which may be null (nothing selected → no fetch).
-        const getViewerGenerationSnapshot = React.useCallback(
-            async (generationId: string): Promise<GenerationSnapshot | null> => {
-                if (!editingWorkflowId) return null;
-                return getGenerationSnapshot(editingWorkflowId, generationId);
-            },
-            [editingWorkflowId, getGenerationSnapshot]
         );
 
         // ── Viewer Input-target selection ────────────────────────────
@@ -228,67 +244,85 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         // Input-field injection stays client-side for now; the resulting
         // document is sent as the run's `prompt` payload.
         const buildViewerInputSnapshot = React.useCallback(
-            async (targetWorkflowId: string): Promise<{ snapshot: GenerationSnapshot; name: string }> => {
-                const entry = viewer.viewerCurrent;
-                if (!entry || entry.type !== 'image' || !viewer.viewerMediaUrl) {
+            async (
+                assetTarget: ViewerAssetTarget,
+                targetWorkflowId: string
+            ): Promise<{ snapshot: GenerationSnapshot; name: string }> => {
+                // Target-neutral: the viewed image's bytes are addressed by
+                // the captured asset's OWN workflow/generation/result index.
+                if (assetTarget.type !== 'image') {
                     throw new Error('Only image results can feed workflow Inputs.');
                 }
+                const mediaUrl = generationResultUrl(
+                    store.config.baseUrl,
+                    assetTarget.workflowId,
+                    assetTarget.generationId,
+                    assetTarget.resultIndex
+                );
                 // The image's bytes as a base64 data stream — what a
                 // Universal Data Input (data_uri) widget consumes.
-                const dataUri = await fetchMediaAsDataUri(viewer.viewerMediaUrl, entry.mimeType || 'image/png');
-                const { workflow: target } = await fetchWorkflowApi(
+                const dataUri = await fetchMediaAsDataUri(mediaUrl, assetTarget.mimeType || 'image/png');
+                const { workflow: targetWorkflow } = await fetchWorkflowApi(
                     `${store.config.baseUrl}/workflows`,
                     targetWorkflowId
                 );
-                const injected = buildWorkflowWithInputs(target.raw, dataUri);
+                const injected = buildWorkflowWithInputs(targetWorkflow.raw, dataUri);
                 if (!injected) {
                     throw new Error(
-                        `Workflow "${target.name}" has no usable Input fields — ` +
+                        `Workflow "${targetWorkflow.name}" has no usable Input fields — ` +
                             'mark a Data URI (Universal Data Input) field as Input in its PROMPT tab first.'
                     );
                 }
-                return { snapshot: injected, name: target.name };
+                return { snapshot: injected, name: targetWorkflow.name };
             },
-            [viewer.viewerCurrent, viewer.viewerMediaUrl, store.config.baseUrl]
+            [store.config.baseUrl]
         );
 
-        // Shared spine for the viewer rerun buttons. "Default" sends the
-        // viewed generation's id — the server owns its stored document, so no
-        // prompt is uploaded. With an Input target armed, the fed in-memory
-        // copy of that workflow is sent as the run's `prompt` document.
-        // Either way the generation is recorded under the CURRENTLY VIEWED
-        // workflow (same as every other rerun) and carries a `namePrefix`:
-        // "Default" for the Default option, the SELECTED target workflow's
-        // name (from buildViewerInputSnapshot) when one is armed — never the
-        // currently open workflow's name. The server appends the timestamp;
-        // no timestamp is built here.
-        const runViewerIntent = React.useCallback(
-            async (run: (intent: RunIntent) => void) => {
-                const generationId = viewer.viewerCurrent?.generationId;
-                if (!generationId || viewerActionBusy) return;
-                setViewerActionBusy(true);
+        // Shared spine for viewer rerun buttons (Preview + Gallery). The
+        // caller passes the asset target captured synchronously at click time.
+        // "Default" sends the viewed generation's id — the server owns its
+        // stored document, so no prompt is uploaded. With an Input target
+        // armed, the fed in-memory copy of that workflow is sent as the run's
+        // `prompt` document. Either way the generation is recorded under the
+        // VIEWED ASSET'S source workflow (explicit target workflow id, even if
+        // the editor has another workflow selected) and carries a `namePrefix`:
+        // "Default" for Default, the SELECTED target workflow's name when armed.
+        const runTargetIntent = React.useCallback(
+            async (
+                assetTarget: ViewerAssetTarget,
+                run: (intent: RunIntent) => void | Promise<void>
+            ) => {
+                if (viewerActionBusyRef.current) return;
+                setViewerBusy(true);
+                // Capture the dropdown selection before awaiting bytes/fetches.
+                const inputTargetId = viewerInputTargetId;
                 try {
-                    if (viewerInputTargetId) {
-                        const { snapshot, name } = await buildViewerInputSnapshot(viewerInputTargetId);
-                        run({ prompt: snapshot, namePrefix: name });
+                    if (inputTargetId) {
+                        const { snapshot, name } = await buildViewerInputSnapshot(
+                            assetTarget,
+                            inputTargetId
+                        );
+                        await run({ prompt: snapshot, namePrefix: name });
                     } else {
-                        run({ sourceGenerationId: generationId, namePrefix: 'Default' });
+                        await run({ sourceGenerationId: assetTarget.generationId, namePrefix: 'Default' });
                     }
                 } catch (err: any) {
                     alert(`Failed to regenerate: ${err.message ?? String(err)}`);
                 } finally {
-                    setViewerActionBusy(false);
+                    setViewerBusy(false);
                 }
             },
-            [viewer.viewerCurrent, viewerActionBusy, viewerInputTargetId, buildViewerInputSnapshot]
+            [viewerInputTargetId, buildViewerInputSnapshot, setViewerBusy]
         );
 
         // A failed generation's plus button opens the existing GPU picker, but
         // selection is tagged so the chosen GPU runs the failed generation by
         // id instead of the current editor contents or a viewer generation.
         const handleGenerationLogGenerate = React.useCallback(() => {
-            setGpuPickerTarget('generation-log');
-        }, []);
+            const generationId = generationLog.logTarget;
+            if (!generationId || !editingWorkflowId) return;
+            setGpuPickerTarget({ kind: 'generation-log', generationId, workflowId: editingWorkflowId });
+        }, [generationLog.logTarget, editingWorkflowId]);
 
         // Existing pod buttons retry the failed generation directly: the run
         // command sends its id (sourceGenerationId) + this pod, and the server
@@ -307,90 +341,151 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         // GPU is forwarded to usePods.handleGenerate as placement 'new'.
         const handleGpuSelected = React.useCallback(
             (gpu: string) => {
-                if (gpuPickerTarget === 'footer') {
+                const pickerTarget = gpuPickerTarget;
+                if (!pickerTarget) return;
+                if (pickerTarget.kind === 'footer') {
                     // Fire and forget — the server lists the pod when spawned.
                     void handleGenerate(gpu);
-                } else if (gpuPickerTarget === 'viewer') {
-                    void runViewerIntent((intent) => void handleGenerate(gpu, intent));
-                } else if (gpuPickerTarget === 'generation-log') {
+                } else if (pickerTarget.kind === 'viewer') {
+                    // Run against the full asset target CAPTURED when the
+                    // picker opened — never the currently navigated viewer item.
+                    const assetTarget = pickerTarget.target;
+                    void runTargetIntent(assetTarget, (intent) =>
+                        handleGenerate(gpu, intent, assetTarget.workflowId)
+                    );
+                } else {
                     // Retry the failed generation by id on a fresh GPU pod.
-                    const generationId = generationLog.logTarget;
-                    if (generationId) {
-                        void handleGenerate(gpu, { sourceGenerationId: generationId });
-                    }
+                    void handleGenerate(
+                        gpu,
+                        { sourceGenerationId: pickerTarget.generationId },
+                        pickerTarget.workflowId
+                    );
                 }
                 setGpuPickerTarget(null);
             },
-            [gpuPickerTarget, generationLog.logTarget, handleGenerate, runViewerIntent]
+            [gpuPickerTarget, handleGenerate, runTargetIntent]
+        );
+
+        // Target-neutral Preview asset identity for the current viewer entry.
+        // Uses the entry's own snapshot workflow id (never blindly the editor's
+        // current selection) and fallback only for legacy entries.
+        const getCurrentViewerTarget = React.useCallback((): ViewerAssetTarget | null => {
+            const current = viewer.viewerCurrent;
+            if (!current) return null;
+            const workflowId = current.workflowId ?? editingWorkflowId;
+            if (!workflowId) return null;
+            return {
+                workflowId,
+                generationId: current.generationId,
+                resultIndex: current.resultIndex,
+                type: current.type,
+                mimeType: current.mimeType
+            };
+        }, [viewer.viewerCurrent, editingWorkflowId]);
+
+        // Shared Fork spine for Preview and Gallery. Captures target/input
+        // selection synchronously; on success closes via caller-provided
+        // onCreated, returns to Workflows editor and selects the new workflow.
+        const forkTargetWorkflow = React.useCallback(
+            async (assetTarget: ViewerAssetTarget, onCreated: () => void): Promise<boolean> => {
+                if (viewerActionBusyRef.current) return false;
+                setViewerBusy(true);
+                const inputTargetId = viewerInputTargetId;
+                try {
+                    let snapshot: GenerationSnapshot | null;
+                    let name: string;
+                    let description: string;
+                    if (inputTargetId) {
+                        // Fork the SELECTED target workflow with the viewed
+                        // image fed into its Input fields — the fed copy
+                        // becomes the new workflow (target stays untouched).
+                        const fed = await buildViewerInputSnapshot(assetTarget, inputTargetId);
+                        snapshot = fed.snapshot;
+                        name = `${fed.name} (Fork)`;
+                        description =
+                            `Fork of workflow "${fed.name}" with the image of generation "${assetTarget.generationId}" ` +
+                            'fed into its Input fields.';
+                    } else {
+                        // Copy the stored original workflow json VERBATIM from
+                        // the ASSET'S source workflow — no parse/serialize.
+                        snapshot = await getGenerationSnapshot(
+                            assetTarget.workflowId,
+                            assetTarget.generationId
+                        );
+                        if (!snapshot) return false;
+                        name = assetTarget.generationId;
+                        const sourceWorkflowMeta = store.workflows.find(
+                            (workflow) => workflow.id === assetTarget.workflowId
+                        );
+                        const sourceWorkflowName =
+                            sourceWorkflowMeta?.name ??
+                            (store.selectedWorkflow?.id === assetTarget.workflowId
+                                ? store.selectedWorkflow.name
+                                : undefined);
+                        description = sourceWorkflowName
+                            ? `Forked from generation "${assetTarget.generationId}" of workflow "${sourceWorkflowName}".`
+                            : `Forked from generation "${assetTarget.generationId}".`;
+                    }
+                    const created = await createWorkflow({ name, description, raw: snapshot });
+                    // Close the viewer first (matches Preview's existing flow),
+                    // return to the Workflows editor and load the new workflow.
+                    onCreated();
+                    setActivePage('workflows');
+                    await selectWorkflow(created.id);
+                    return true;
+                } catch (err: any) {
+                    alert(`Failed to fork workflow: ${err.message ?? String(err)}`);
+                    return false;
+                } finally {
+                    setViewerBusy(false);
+                }
+            },
+            [
+                viewerInputTargetId,
+                buildViewerInputSnapshot,
+                getGenerationSnapshot,
+                store.workflows,
+                store.selectedWorkflow,
+                createWorkflow,
+                selectWorkflow,
+                setViewerBusy
+            ]
         );
 
         const handleViewerGenerate = React.useCallback(() => {
-            // Viewer "New" routes through the same GPU picker.
-            setGpuPickerTarget('viewer');
-        }, []);
+            // Viewer "New" captures the full source target when opening the
+            // GPU picker so navigation while the dialog is open can't drift.
+            const target = getCurrentViewerTarget();
+            if (!target) return;
+            setGpuPickerTarget({ kind: 'viewer', target });
+        }, [getCurrentViewerTarget]);
 
         const handleViewerPodGenerate = React.useCallback(
             (pod: PodEntry) => {
+                const target = getCurrentViewerTarget();
+                if (!target) return;
                 // Fire and forget — the server-owned queue reports state.
-                void runViewerIntent((intent) => void handlePodGenerate(pod, intent));
+                void runTargetIntent(target, (intent) =>
+                    handlePodGenerate(pod, intent, target.workflowId)
+                );
             },
-            [runViewerIntent, handlePodGenerate]
+            [getCurrentViewerTarget, runTargetIntent, handlePodGenerate]
         );
 
         const handleViewerAutoGenerate = React.useCallback(() => {
+            const target = getCurrentViewerTarget();
+            if (!target) return;
             // Fire and forget — the SERVER picks the least-loaded pod.
-            void runViewerIntent((intent) => void handleAutoGenerate(intent));
-        }, [runViewerIntent, handleAutoGenerate]);
+            void runTargetIntent(target, (intent) =>
+                handleAutoGenerate(intent, target.workflowId)
+            );
+        }, [getCurrentViewerTarget, runTargetIntent, handleAutoGenerate]);
 
         const handleViewerForkWorkflow = React.useCallback(async () => {
-            const generationId = viewer.viewerCurrent?.generationId;
-            if (!generationId || viewerActionBusy) return;
-            setViewerActionBusy(true);
-            try {
-                let snapshot: GenerationSnapshot | null;
-                let name: string;
-                let description: string;
-                if (viewerInputTargetId) {
-                    // Fork the SELECTED workflow with the viewed image fed
-                    // into its Input fields — the fed copy becomes the new
-                    // workflow (the selected one stays untouched).
-                    const fed = await buildViewerInputSnapshot(viewerInputTargetId);
-                    snapshot = fed.snapshot;
-                    name = `${fed.name} (Fork)`;
-                    description =
-                        `Fork of workflow "${fed.name}" with the image of generation "${generationId}" ` +
-                        'fed into its Input fields.';
-                } else {
-                    // Copy the stored original workflow json VERBATIM — no
-                    // parse → re-serialize round trip, so widgets/links/groups
-                    // arrive exactly as stored.
-                    snapshot = await getViewerGenerationSnapshot(generationId);
-                    if (!snapshot) return;
-                    name = generationId;
-                    description = store.selectedWorkflow
-                        ? `Forked from generation "${generationId}" of workflow "${store.selectedWorkflow.name}".`
-                        : `Forked from generation "${generationId}".`;
-                }
-                const created = await createWorkflow({ name, description, raw: snapshot });
-                // Load the new workflow the same way the sidebar does.
-                viewer.closeViewer();
-                await selectWorkflow(created.id);
-            } catch (err: any) {
-                alert(`Failed to fork workflow: ${err.message ?? String(err)}`);
-            } finally {
-                setViewerActionBusy(false);
-            }
-        }, [
-            viewer.viewerCurrent,
-            viewerActionBusy,
-            viewerInputTargetId,
-            buildViewerInputSnapshot,
-            getViewerGenerationSnapshot,
-            createWorkflow,
-            store.selectedWorkflow,
-            viewer,
-            selectWorkflow
-        ]);
+            const target = getCurrentViewerTarget();
+            if (!target) return;
+            await forkTargetWorkflow(target, viewer.closeViewer);
+        }, [getCurrentViewerTarget, forkTargetWorkflow, viewer.closeViewer]);
 
         // ── OUTPUT tab view mode (list vs thumbnail masonry grid) ──────
 
@@ -505,27 +600,85 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
         }, [generationErrorTarget, generationLog.openGenerationLog]);
 
         // Viewer's Delete: quick-delete — the generation is removed
-        // immediately (no confirmation dialog). The viewer snapshot was
-        // captured when it opened, so the accepted delete also drops that
-        // generation from the snapshot; the viewer then shows the next
-        // available entry (or closes when none is left).
+        // immediately (no confirmation dialog). Capture the exact source
+        // target (workflow + generation) synchronously before awaiting; the
+        // viewer snapshot was captured at open, so the accepted delete drops
+        // that generation and advances/closes the viewer.
         const handleViewerDeleteGeneration = React.useCallback(
             async (generationId: string) => {
-                const deleted = await actions.handleDeleteGeneration(generationId);
-                if (deleted) viewer.removeGeneration(generationId);
+                if (viewerActionBusyRef.current) return;
+                const current = viewer.viewerCurrent;
+                if (!current || current.generationId !== generationId) return;
+                const workflowId = current.workflowId ?? editingWorkflowId;
+                if (!workflowId) return;
+                const target: ViewerAssetTarget = {
+                    workflowId,
+                    generationId: current.generationId,
+                    resultIndex: current.resultIndex,
+                    type: current.type,
+                    mimeType: current.mimeType
+                };
+                setViewerBusy(true);
+                try {
+                    const deleted = await actions.handleDeleteGeneration(
+                        target.generationId,
+                        target.workflowId
+                    );
+                    if (deleted) viewer.removeGeneration(target.generationId);
+                } finally {
+                    setViewerBusy(false);
+                }
             },
-            [actions.handleDeleteGeneration, viewer.removeGeneration]
+            [
+                viewer.viewerCurrent,
+                viewer.removeGeneration,
+                editingWorkflowId,
+                actions.handleDeleteGeneration,
+                setViewerBusy
+            ]
         );
 
-        // ── Top-level page state (workflows editor vs Gallery) ────────
-        // The dashboard has no router: local page state flips between the
-        // workflow editor and the Gallery asset browser. Workflow-scoped tabs
-        // and FooterActions stay editor-only; Gallery mounts its own content
-        // and hides the generation footer controls instead of showing broken
-        // actions there.
-        const [activePage, setActivePage] = React.useState<'workflows' | 'gallery'>('workflows');
-        const openGallery = React.useCallback(() => setActivePage('gallery'), []);
-        const openWorkflows = React.useCallback(() => setActivePage('workflows'), []);
+        // Gallery viewer action bundle — same target-neutral handlers wired to
+        // the Gallery ResultViewer. Delete resolves through the store-safe
+        // target path (an asset from workflow B never mutates workflow A's
+        // OUTPUT list); run/fork capture the exact passed target.
+        const galleryViewerActions = React.useMemo<GalleryViewerActions>(
+            () => ({
+                actionBusy: viewerActionBusy,
+                // Synchronous busy getter for same-frame Gallery viewer clicks.
+                isActionBusy: () => viewerActionBusyRef.current,
+                pods,
+                inputTargets,
+                inputTargetId: viewerInputTargetId,
+                onInputTargetChange: setViewerInputTargetId,
+                onGenerate: (target) => setGpuPickerTarget({ kind: 'viewer', target }),
+                onPodGenerate: (target, pod) => {
+                    void runTargetIntent(target, (intent) =>
+                        handlePodGenerate(pod, intent, target.workflowId)
+                    );
+                },
+                onAutoGenerate: (target) => {
+                    void runTargetIntent(target, (intent) =>
+                        handleAutoGenerate(intent, target.workflowId)
+                    );
+                },
+                onForkWorkflow: (target, onCreated) => forkTargetWorkflow(target, onCreated),
+                onDeleteGeneration: (target) =>
+                    actions.handleDeleteGeneration(target.generationId, target.workflowId)
+            }),
+            [
+                viewerActionBusy,
+                pods,
+                inputTargets,
+                viewerInputTargetId,
+                setViewerInputTargetId,
+                runTargetIntent,
+                handlePodGenerate,
+                handleAutoGenerate,
+                forkTargetWorkflow,
+                actions.handleDeleteGeneration
+            ]
+        );
 
         // ── Sidebar & search ──────────────────────────────────────────
 
@@ -613,6 +766,8 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                             <GalleryPage
                                 baseUrl={store.config.baseUrl}
                                 workflows={store.workflows}
+                                view={galleryView}
+                                viewerActions={galleryViewerActions}
                             />
                         ) : (
                             <WorkflowEditorContent
@@ -654,12 +809,17 @@ export const WorkflowDashboard: React.FC<WorkflowDashboardProps> = React.memo(
                         )
                     }
                     footer={
-                        activePage === 'gallery' ? null : (
+                        activePage === 'gallery' ? (
+                            <GalleryFooterActions
+                                view={galleryView}
+                                onViewChange={setGalleryView}
+                            />
+                        ) : (
                             <FooterActions
                                 pods={pods}
                                 nodeCount={editor.nodes.length}
                                 onPodGenerate={handlePodGenerate}
-                                onGenerate={() => setGpuPickerTarget('footer')}
+                                onGenerate={() => setGpuPickerTarget({ kind: 'footer' })}
                                 onAutoGenerate={handleAutoGenerate}
                                 contentTab={editor.contentTab}
                                 outputView={outputView}

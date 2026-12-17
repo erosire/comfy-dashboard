@@ -68,7 +68,22 @@ const fixtures = vi.hoisted(() => {
         nodes: [],
         raw: WORKFLOW_RAW
     };
-    return { WORKFLOW_ID, WORKFLOW_NAME, WORKFLOW_META, WORKFLOW_DETAIL };
+    const ASSET: import('../../api').ResultAsset = {
+        workflowId: WORKFLOW_ID,
+        generationId: 'gen-gallery-1',
+        resultIndex: 0,
+        title: 'Gallery asset',
+        createdDate: '2026-10-06T00:00:00.000Z',
+        result: {
+            type: 'image',
+            url: '/v1/comfy/media/root-relative.png',
+            mimeType: 'image/png',
+            size: 3,
+            nodeId: '901',
+            tags: []
+        }
+    };
+    return { WORKFLOW_ID, WORKFLOW_NAME, WORKFLOW_META, WORKFLOW_DETAIL, ASSET };
 });
 
 vi.mock('../../api', async (importOriginal) => {
@@ -78,7 +93,12 @@ vi.mock('../../api', async (importOriginal) => {
         fetchWorkflows: vi.fn(async () => ({ workflows: [fixtures.WORKFLOW_META] })),
         fetchWorkflow: vi.fn(async () => ({ workflow: fixtures.WORKFLOW_DETAIL })),
         fetchGenerations: vi.fn(async () => ({ generations: [] })),
-        listResultAssets: vi.fn(async () => ({ results: [], total: 0, limit: 100, offset: 0 })),
+        listResultAssets: vi.fn(async () => ({
+            results: [fixtures.ASSET],
+            total: 1,
+            limit: 100,
+            offset: 0
+        })),
         cloudListPods: vi.fn(async () => ({ available_gpus: [], pods: [] }))
     };
 });
@@ -131,8 +151,16 @@ function click(el: Element | null): void {
     });
 }
 
+function fireInput(el: Element, value: string): void {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    act(() => {
+        setter.call(el, value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+}
+
 describe('WorkflowDashboard Gallery page composition', () => {
-    it('shows icon navigation above Workflows, opens Gallery, hides editor/footer controls, and returns to Workflows', async () => {
+    it('shows icon navigation above Workflows, opens Gallery with its own footer toggle, hides editor controls, and returns to Workflows', async () => {
         await renderApp();
 
         const nav = container.querySelector('[data-testid="sidebar-nav"]')!;
@@ -160,15 +188,25 @@ describe('WorkflowDashboard Gallery page composition', () => {
         expect(vi.mocked(listResultAssets).mock.calls).toEqual([[BASE, {}]]);
         await flushAsync();
 
-        // Gallery hides workflow-scoped editor tabs/content and the generation footer.
+        // Gallery hides workflow-scoped editor tabs/content and editor-scoped
+        // footer generation controls, while keeping its own footer toggle only.
         expect(container.querySelector('[data-testid="cloud-drop-zone"]')).toBeNull();
         expect(container.querySelector('[data-testid="cloud-content-area"]')).toBeNull();
-        expect(container.querySelector('[data-testid="dashboard-footer"]')).toBeNull();
-        expect(container.querySelector('[data-testid="output-view-toggle"]')).toBeNull();
+        expect(container.querySelector('[data-testid="gallery-footer"]')).not.toBeNull();
+        const toggle = container.querySelector<HTMLButtonElement>(
+            '[data-testid="output-view-toggle"]'
+        )!;
+        expect(toggle).not.toBeNull();
+        expect(toggle.textContent).toBe('List');
+        expect(toggle.getAttribute('title')).toBe('Switch to thumbnail grid view');
         expect(container.querySelector('[data-testid="auto-generate"]')).toBeNull();
+        expect(container.querySelector('[data-testid^="pod-generate-"]')).toBeNull();
         expect(
             Array.from(container.querySelectorAll('button')).some((button) => button.textContent === '+')
         ).toBe(false);
+        // Gallery defaults to list view.
+        expect(container.querySelector('[data-testid="gallery-list"]')).not.toBeNull();
+        expect(container.querySelector('[data-testid="gallery-grid"]')).toBeNull();
         expect(container.querySelector('[data-testid="sidebar-nav-gallery"]')?.getAttribute('data-active')).toBe(
             'true'
         );
@@ -179,11 +217,66 @@ describe('WorkflowDashboard Gallery page composition', () => {
         click(container.querySelector('[data-testid="sidebar-nav-workflows"]'));
 
         expect(container.querySelector('[data-testid="gallery-page"]')).toBeNull();
+        expect(container.querySelector('[data-testid="gallery-footer"]')).toBeNull();
         expect(container.querySelector('[data-testid="cloud-drop-zone"]')).not.toBeNull();
         expect(container.querySelector('[data-testid="dashboard-footer"]')).not.toBeNull();
         expect(
             container.querySelector('[data-testid="sidebar-nav-workflows"]')?.getAttribute('data-active')
         ).toBe('true');
+    });
+
+    it('owns an independent Gallery view state: toggling list/thumbs does not refetch or change Workflows OUTPUT view', async () => {
+        localStorage.setItem('comfyDashboard:selectedId', fixtures.WORKFLOW_ID);
+        await renderApp();
+
+        // Workflows OUTPUT starts in list and can be switched to thumbs.
+        click(container.querySelector('[data-testid="tab-results"]'));
+        const outputToggle = () =>
+            container.querySelector<HTMLButtonElement>('[data-testid="output-view-toggle"]')!;
+        expect(outputToggle().textContent).toBe('List');
+        click(outputToggle());
+        expect(outputToggle().textContent).toBe('Thumbs');
+
+        // Gallery starts at its own independent list state.
+        click(container.querySelector('[data-testid="sidebar-nav-gallery"]'));
+        await flushAsync();
+        expect(container.querySelector('[data-testid="gallery-list"]')).not.toBeNull();
+        expect(outputToggle().textContent).toBe('List');
+        expect(outputToggle().getAttribute('title')).toBe('Switch to thumbnail grid view');
+        expect(vi.mocked(listResultAssets).mock.calls).toEqual([[BASE, {}]]);
+
+        // Search in gallery, then switch view repeatedly: no extra fetches and
+        // the search value / loaded cards are preserved.
+        const search = container.querySelector<HTMLInputElement>('[data-testid="gallery-search"]')!;
+        fireInput(search, 'portrait');
+        await flushAsync();
+        expect(vi.mocked(listResultAssets).mock.calls).toEqual([
+            [BASE, {}],
+            [BASE, { q: 'portrait' }]
+        ]);
+
+        click(outputToggle());
+        expect(outputToggle().textContent).toBe('Thumbs');
+        expect(outputToggle().getAttribute('title')).toBe('Switch to list view');
+        expect(container.querySelector('[data-testid="gallery-list"]')).toBeNull();
+        expect(container.querySelector('[data-testid="gallery-grid"]')).not.toBeNull();
+        expect(
+            container.querySelector<HTMLInputElement>('[data-testid="gallery-search"]')?.value
+        ).toBe('portrait');
+        expect(container.querySelectorAll('[data-testid^="gallery-card-"]')).toHaveLength(1);
+        expect(vi.mocked(listResultAssets).mock.calls).toHaveLength(2);
+
+        click(outputToggle());
+        expect(outputToggle().textContent).toBe('List');
+        expect(container.querySelector('[data-testid="gallery-list"]')).not.toBeNull();
+        expect(container.querySelector('[data-testid="gallery-grid"]')).toBeNull();
+        expect(vi.mocked(listResultAssets).mock.calls).toHaveLength(2);
+
+        // Returning to Workflows keeps its own OUTPUT view state (Thumbs) —
+        // Gallery's toggles never mutated it.
+        click(container.querySelector('[data-testid="sidebar-nav-workflows"]'));
+        expect(outputToggle().textContent).toBe('Thumbs');
+        expect(outputToggle().getAttribute('title')).toBe('Switch to list view');
     });
 
     it('returns to the Workflows path when a workflow is selected from the sidebar while on Gallery', async () => {

@@ -19,6 +19,7 @@ import { theme } from '../../../styles';
 import type { ResultAsset } from '../../../api';
 import { formatByteSize } from '../../workflow/components/utils/pod-utils';
 import { useMediaQuery } from '../../workflow/components/utils/useMediaQuery';
+import type { OutputViewMode } from '../../workflow/components/utils/types';
 import {
     resultAssetKey,
     resultAssetMediaUrl,
@@ -144,6 +145,15 @@ const Grid = styled('div')({
     }
 });
 
+// Compact vertical stack of per-result rows used by Gallery's default list
+// view. Thumbs keeps the established 4/2 grid above.
+const List = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    minWidth: 0
+});
+
 const LoadMoreRow = styledComponent('div', {
     display: 'flex',
     flexDirection: 'row',
@@ -200,6 +210,34 @@ const Card = styled('div', {
     }
 }));
 
+// Shared card/row clickable surface for the list variant.
+const ListRow = styled('div', {
+    shouldForwardProp: (prop) => prop !== 'busy'
+})<{ busy: boolean }>(({ busy }) => ({
+    display: 'flex',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    minWidth: 0,
+    padding: 8,
+    boxSizing: 'border-box' as const,
+    backgroundColor: theme.surface1,
+    border: `1px solid ${theme.border}`,
+    borderRadius: theme.radiusMd,
+    cursor: busy ? 'default' : 'pointer',
+    opacity: busy ? 0.62 : 1,
+    outline: 'none',
+    transition: `border-color ${theme.transition}, background-color ${theme.transition}`,
+    '&:hover': {
+        borderColor: busy ? theme.border : theme.accentRing,
+        backgroundColor: busy ? theme.surface1 : theme.surface2
+    },
+    '&:focus-visible': {
+        outline: `2px solid ${theme.accentRing}`,
+        outlineOffset: 1
+    }
+}));
+
 const MediaFrame = styledComponent('div', {
     position: 'relative',
     width: '100%',
@@ -211,6 +249,38 @@ const MediaFrame = styledComponent('div', {
     borderRadius: theme.radiusSm,
     backgroundColor: '#070b11',
     border: `1px solid ${theme.border}`
+});
+
+// Fixed square thumbnail frame for the compact list row.
+const ListMediaFrame = styled('div')({
+    position: 'relative',
+    width: 76,
+    height: 76,
+    flex: '0 0 auto',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+    borderRadius: theme.radiusSm,
+    backgroundColor: '#070b11',
+    border: `1px solid ${theme.border}`
+});
+
+const ListInfo = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 3,
+    minWidth: 0,
+    flex: '1 1 auto'
+});
+
+const ListMetaLine = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0
 });
 
 const CardImage = styled('img')({
@@ -292,6 +362,12 @@ export type AssetBrowserProps = {
     busy?: boolean;
     /** Identity of the asset currently being copied (picker busy affordance). */
     busyAssetKey?: string | null;
+    /**
+     * Presentation mode. Defaults to 'thumbs' so AssetPickerDialog keeps its
+     * existing image-only grid unchanged; Gallery explicitly passes its own
+     * independent list/thumbs state (defaulting to list there).
+     */
+    view?: OutputViewMode;
 };
 
 const AssetCard: React.FC<{
@@ -302,7 +378,8 @@ const AssetCard: React.FC<{
     onOpen: (asset: ResultAsset) => void;
     busy: boolean;
     busyAssetKey: string | null;
-}> = ({ asset, baseUrl, prefix, workflowNames, onOpen, busy, busyAssetKey }) => {
+    variant: OutputViewMode;
+}> = ({ asset, baseUrl, prefix, workflowNames, onOpen, busy, busyAssetKey, variant }) => {
     const key = resultAssetKey(asset);
     const mediaUrl = resultAssetMediaUrl(baseUrl, asset);
     const title = asset.title?.trim() || `${asset.generationId} #${asset.resultIndex + 1}`;
@@ -322,71 +399,106 @@ const AssetCard: React.FC<{
         }
     };
 
+    // Shared media/metadata nodes keep both views' activation semantics,
+    // media kinds, metadata and data-testid contract identical.
+    const mediaNode =
+        asset.result.type === 'image' ? (
+            <CardImage
+                src={mediaUrl}
+                alt={title}
+                loading="lazy"
+                draggable={false}
+                data-testid={mediaTestId}
+            />
+        ) : asset.result.type === 'video' ? (
+            <CardVideo
+                src={mediaUrl}
+                muted
+                preload="metadata"
+                playsInline
+                data-testid={mediaTestId}
+            />
+        ) : (
+            <CardAudio
+                src={mediaUrl}
+                controls
+                preload="metadata"
+                onClick={(event) => event.stopPropagation()}
+                data-testid={mediaTestId}
+            />
+        );
+    const titleNode = (
+        <CardTitle title={title} data-testid={`${prefix}-title-${key}`}>
+            {title}
+        </CardTitle>
+    );
+    const workflowNode = <CardMeta data-testid={`${prefix}-workflow-${key}`}>{workflowLabel}</CardMeta>;
+    const dateNode = (
+        <CardMeta>
+            <time dateTime={asset.createdDate} data-testid={`${prefix}-date-${key}`}>
+                {asset.createdDate}
+            </time>
+        </CardMeta>
+    );
+    const kindNode = (
+        <CardMeta data-testid={`${prefix}-kind-${key}`}>
+            {asset.result.type} · {asset.result.mimeType} · {formatByteSize(asset.result.size)}
+        </CardMeta>
+    );
+    const tagsNode = (
+        <CardTags data-testid={`${prefix}-tags-${key}`}>
+            {tags.length > 0 ? (
+                tags.map((tag, index) => (
+                    <TagChip key={`${tag}-${index}`} data-testid={`${prefix}-tag-${key}-${index}`}>
+                        {tag}
+                    </TagChip>
+                ))
+            ) : (
+                <UntaggedChip data-testid={`${prefix}-untagged-${key}`}>untagged</UntaggedChip>
+            )}
+        </CardTags>
+    );
+
+    const activationProps = {
+        role: 'button' as const,
+        tabIndex: busy ? -1 : 0,
+        'aria-disabled': busy ? true : undefined,
+        'aria-label': `Open asset ${title}`,
+        onClick: () => {
+            if (!busy) onOpen(asset);
+        },
+        onKeyDown: handleKeyDown,
+        'data-testid': `${prefix}-card-${key}`,
+        'data-asset-key': key,
+        'data-busy': isBusyAsset ? 'true' : undefined,
+        'data-view': variant
+    };
+
+    if (variant === 'list') {
+        return (
+            <ListRow {...activationProps} busy={busy}>
+                <ListMediaFrame>{mediaNode}</ListMediaFrame>
+                <ListInfo>
+                    {titleNode}
+                    <ListMetaLine>
+                        {workflowNode}
+                        {dateNode}
+                        {kindNode}
+                    </ListMetaLine>
+                    {tagsNode}
+                </ListInfo>
+            </ListRow>
+        );
+    }
+
     return (
-        <Card
-            role="button"
-            tabIndex={busy ? -1 : 0}
-            aria-disabled={busy ? true : undefined}
-            aria-label={`Open asset ${title}`}
-            busy={busy}
-            onClick={() => {
-                if (!busy) onOpen(asset);
-            }}
-            onKeyDown={handleKeyDown}
-            data-testid={`${prefix}-card-${key}`}
-            data-asset-key={key}
-            data-busy={isBusyAsset ? 'true' : undefined}
-        >
-            <MediaFrame>
-                {asset.result.type === 'image' ? (
-                    <CardImage
-                        src={mediaUrl}
-                        alt={title}
-                        loading="lazy"
-                        draggable={false}
-                        data-testid={mediaTestId}
-                    />
-                ) : asset.result.type === 'video' ? (
-                    <CardVideo
-                        src={mediaUrl}
-                        muted
-                        preload="metadata"
-                        playsInline
-                        data-testid={mediaTestId}
-                    />
-                ) : (
-                    <CardAudio
-                        src={mediaUrl}
-                        controls
-                        preload="metadata"
-                        onClick={(event) => event.stopPropagation()}
-                        data-testid={mediaTestId}
-                    />
-                )}
-            </MediaFrame>
-            <CardTitle title={title} data-testid={`${prefix}-title-${key}`}>
-                {title}
-            </CardTitle>
-            <CardMeta data-testid={`${prefix}-workflow-${key}`}>{workflowLabel}</CardMeta>
-            <CardMeta>
-                <time dateTime={asset.createdDate} data-testid={`${prefix}-date-${key}`}>
-                    {asset.createdDate}
-                </time>
-            </CardMeta>
-            <CardMeta data-testid={`${prefix}-kind-${key}`}>
-                {asset.result.type} · {asset.result.mimeType} · {formatByteSize(asset.result.size)}
-            </CardMeta>
-            <CardTags data-testid={`${prefix}-tags-${key}`}>
-                {tags.length > 0 ? (
-                    tags.map((tag, index) => (
-                        <TagChip key={`${tag}-${index}`} data-testid={`${prefix}-tag-${key}-${index}`}>
-                            {tag}
-                        </TagChip>
-                    ))
-                ) : (
-                    <UntaggedChip data-testid={`${prefix}-untagged-${key}`}>untagged</UntaggedChip>
-                )}
-            </CardTags>
+        <Card {...activationProps} busy={busy}>
+            <MediaFrame>{mediaNode}</MediaFrame>
+            {titleNode}
+            {workflowNode}
+            {dateNode}
+            {kindNode}
+            {tagsNode}
         </Card>
     );
 };
@@ -398,14 +510,15 @@ export const AssetBrowser: React.FC<AssetBrowserProps> = ({
     testIdPrefix = 'assets',
     workflowNames,
     busy = false,
-    busyAssetKey = null
+    busyAssetKey = null,
+    view = 'thumbs'
 }) => {
     const prefix = testIdPrefix;
     const isMobile = useMediaQuery('(max-width: 767px)');
     const showErrorOnly = browser.error !== null && browser.results.length === 0;
 
     return (
-        <BrowserRoot data-testid={`${prefix}-browser`}>
+        <BrowserRoot data-testid={`${prefix}-browser`} data-view={view}>
             {/* Search keeps the same two-field criteria model in Gallery and picker:
                 free text (q) and comma-separated tags (AND-combined server-side). */}
             <SearchRow data-testid={`${prefix}-search-row`}>
@@ -473,20 +586,43 @@ export const AssetBrowser: React.FC<AssetBrowserProps> = ({
                         </ErrorBanner>
                     )}
 
-                    <Grid data-testid={`${prefix}-grid`} data-columns={isMobile ? 2 : 4}>
-                        {browser.results.map((asset) => (
-                            <AssetCard
-                                key={resultAssetKey(asset)}
-                                asset={asset}
-                                baseUrl={baseUrl}
-                                prefix={prefix}
-                                workflowNames={workflowNames}
-                                onOpen={onOpenAsset}
-                                busy={busy}
-                                busyAssetKey={busyAssetKey}
-                            />
-                        ))}
-                    </Grid>
+                    {view === 'list' ? (
+                        <List data-testid={`${prefix}-list`} data-view="list">
+                            {browser.results.map((asset) => (
+                                <AssetCard
+                                    key={resultAssetKey(asset)}
+                                    asset={asset}
+                                    baseUrl={baseUrl}
+                                    prefix={prefix}
+                                    workflowNames={workflowNames}
+                                    onOpen={onOpenAsset}
+                                    busy={busy}
+                                    busyAssetKey={busyAssetKey}
+                                    variant="list"
+                                />
+                            ))}
+                        </List>
+                    ) : (
+                        <Grid
+                            data-testid={`${prefix}-grid`}
+                            data-columns={isMobile ? 2 : 4}
+                            data-view="thumbs"
+                        >
+                            {browser.results.map((asset) => (
+                                <AssetCard
+                                    key={resultAssetKey(asset)}
+                                    asset={asset}
+                                    baseUrl={baseUrl}
+                                    prefix={prefix}
+                                    workflowNames={workflowNames}
+                                    onOpen={onOpenAsset}
+                                    busy={busy}
+                                    busyAssetKey={busyAssetKey}
+                                    variant="thumbs"
+                                />
+                            ))}
+                        </Grid>
+                    )}
 
                     {/* Load more is offered exactly while the loaded unique
                         identities are fewer than the server's filtered total. */}

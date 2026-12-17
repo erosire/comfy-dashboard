@@ -85,7 +85,7 @@ export type ComfyDashboardProps = {
     headerControls: React.ReactNode;
     sidebar: React.ReactNode;
     content: React.ReactNode;
-    /** Footer fragment; omitted/null hides the footer entirely (Gallery page). */
+    /** Footer fragment; omitted/null hides the footer bar entirely. */
     footer?: React.ReactNode;
     sidebarOpen: boolean;
     onOverlayClick?: () => void;
@@ -136,9 +136,9 @@ export const ComfyDashboard: React.FC<ComfyDashboardProps> = React.memo(
                         {content}
                     </DashboardContent>
                 </DashboardBody>
-                {/* Gallery (and any future non-editor page) passes no footer:
-                    hide the bar so workflow generation controls never appear
-                    as broken actions outside the editor. */}
+                {/* Each page supplies its own footer fragment: the editor's
+                    generation controls on Workflows, the shared List/Thumbs
+                    view toggle on Gallery. */}
                 {footer && <DashboardFooter data-testid="dashboard-footer">{footer}</DashboardFooter>}
             </DashboardShell>
         );

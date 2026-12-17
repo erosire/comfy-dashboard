@@ -311,4 +311,34 @@ describe('ResultViewer — desktop chrome', () => {
         click(byTestId('viewer-root'));
         expect(spies.onClose).toHaveBeenCalledTimes(1);
     });
+
+    it('renders desktop Delete only when opt-in desktopDelete is enabled, with whole-generation title', () => {
+        const onDeleteGeneration = vi.fn<(generationId: string) => void>();
+        const onClose = vi.fn<() => void>();
+        act(() =>
+            root.render(
+                <ResultViewer
+                    isMobile={false}
+                    entriesCount={1}
+                    current={imageEntry}
+                    currentIndex={0}
+                    mediaUrl="/result/image.png"
+                    onClose={onClose}
+                    onNavigate={() => undefined}
+                    onDeleteGeneration={onDeleteGeneration}
+                    desktopDelete
+                />
+            )
+        );
+
+        const deleteBtn = byTestId('viewer-delete');
+        expect(deleteBtn).toBeTruthy();
+        expect(deleteBtn?.textContent).toBe('Delete');
+        expect(deleteBtn?.getAttribute('title')).toBe(
+            'Delete this generation and all of its results'
+        );
+        click(deleteBtn);
+        expect(onDeleteGeneration).toHaveBeenCalledWith('gen-viewer');
+        expect(onClose).not.toHaveBeenCalled();
+    });
 });

@@ -147,6 +147,36 @@ describe('AssetPickerDialog', () => {
         ]);
     });
 
+    it('remains an image-only thumbnail picker with no generation/delete/footer controls', async () => {
+        renderPicker();
+        await flush();
+
+        // Default AssetBrowser view stays thumbs for the picker.
+        expect(
+            container.querySelector('[data-testid="asset-picker-browser"]')?.getAttribute('data-view')
+        ).toBe('thumbs');
+        expect(container.querySelector('[data-testid="asset-picker-grid"]')).not.toBeNull();
+        expect(container.querySelector('[data-testid="asset-picker-list"]')).toBeNull();
+        expect(container.querySelector('[data-testid="asset-picker-card-wf 1:gen 1:2"]')?.getAttribute('data-view')).toBe(
+            'thumbs'
+        );
+
+        // No shared Preview/Gallery viewer actions or footer controls appear.
+        expect(container.querySelector('[data-testid="viewer-root"]')).toBeNull();
+        expect(container.querySelector('[data-testid="viewer-delete"]')).toBeNull();
+        expect(container.querySelector('[data-testid="viewer-fork-workflow"]')).toBeNull();
+        expect(container.querySelector('[data-testid="viewer-generate"]')).toBeNull();
+        expect(container.querySelector('[data-testid="viewer-input-workflow"]')).toBeNull();
+        expect(container.querySelector('[data-testid="auto-generate"]')).toBeNull();
+        expect(container.querySelector('[data-testid="output-view-toggle"]')).toBeNull();
+        expect(container.querySelector('[data-testid="gallery-footer"]')).toBeNull();
+        expect(
+            Array.from(container.querySelectorAll('button')).filter((button) =>
+                ['Delete', 'Fork', '+', 'Auto'].includes(button.textContent ?? '')
+            )
+        ).toEqual([]);
+    });
+
     it('shows busy while fetching, selects the exact inline data URI, and only then closes', async () => {
         const { onSelect, onClose } = renderPicker();
         await flush();

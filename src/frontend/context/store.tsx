@@ -286,6 +286,12 @@ export const DashboardStoreProvider: React.FC<{
         setSelectedIdToStorage(store.selectedId);
     }, [store.selectedId]);
 
+    // Latest selected workflow id for async continuations (deleteGeneration):
+    // decides whether a refresh/commit belongs to the currently selected
+    // workflow without reading stale render state.
+    const selectedIdRef = useRef<string | null>(store.selectedId);
+    selectedIdRef.current = store.selectedId;
+
     // Auto-persist workflows to localStorage.
     const didHydrateRef = useRef(false);
     useEffect(() => {
@@ -550,14 +556,28 @@ export const DashboardStoreProvider: React.FC<{
     // confirm with a refresh (the delete also removes the .log trail on
     // the server; a still-processing run is NOT cancelled, it just stops
     // updating the gone file).
+    //
+    // `store.generations` always belongs to the currently SELECTED workflow.
+    // Gallery deletes can target a different workflow (or the editor selection
+    // can change while the delete/refetch is in flight), so every local
+    // mutation and the refresh commit are conditional on the selected id at
+    // that moment — another workflow's OUTPUT list is never replaced.
     const deleteGeneration = useCallback(async (workflowId: string, generateId: string) => {
         await deleteGenerationApi(`${store.config.baseUrl}`, workflowId, generateId);
-        setStore((prev) => ({ ...prev, generations: prev.generations.filter((g) => g.id !== generateId) }));
+        setStore((prev) =>
+            prev.selectedId === workflowId
+                ? { ...prev, generations: prev.generations.filter((g) => g.id !== generateId) }
+                : prev
+        );
+        // Skip even the refresh request when the deleted workflow is not the
+        // selected one; its list is not ours to replace.
+        if (selectedIdRef.current !== workflowId) return;
         try {
             const { generations } = await fetchGenerationsApi(`${store.config.baseUrl}`, workflowId);
-            setStore((prev) => ({ ...prev, generations }));
+            setStore((prev) => (prev.selectedId === workflowId ? { ...prev, generations } : prev));
         } catch {
-            // Non-fatal — the local list already dropped the entry.
+            // Non-fatal — the local list already dropped the entry when the
+            // deleted workflow was the selected one.
         }
     }, [store.config.baseUrl, setStore]);
 

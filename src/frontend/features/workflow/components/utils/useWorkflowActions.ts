@@ -101,11 +101,16 @@ export function useWorkflowActions({
     // available entry. A still-processing generation stops being recorded
     // but keeps running on its pod — see the API docs.
 
+    // `workflowId` is optional so Gallery/Preview asset actions can delete a
+    // generation from its own source workflow even when the editor has a
+    // different workflow selected (or none at all). Omitted callers keep the
+    // selected-editor-workflow behavior.
     const handleDeleteGeneration = React.useCallback(
-        async (generateId: string): Promise<boolean> => {
-            if (!editingWorkflowId) return false;
+        async (generateId: string, workflowId?: string): Promise<boolean> => {
+            const targetWorkflowId = workflowId ?? editingWorkflowId;
+            if (!targetWorkflowId) return false;
             try {
-                await deleteGeneration(editingWorkflowId, generateId);
+                await deleteGeneration(targetWorkflowId, generateId);
                 return true;
             } catch (err: any) {
                 alert(`Failed to delete generation: ${err.message ?? String(err)}`);

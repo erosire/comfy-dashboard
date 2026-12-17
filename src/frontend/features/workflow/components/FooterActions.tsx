@@ -19,6 +19,7 @@
 // simply disappears — no client-side probing).
 
 import React from 'react';
+import { styledComponent } from '@presource/react';
 import { theme } from '../../../styles';
 import { Btn, BtnPrimary, PodButton, PodQueueBadge } from './ui';
 import {
@@ -30,6 +31,55 @@ import {
     type OutputViewMode,
     type PodEntry
 } from './utils';
+
+// Shared footer row layout for the editor footer and the Gallery footer.
+const FooterRow = styledComponent('div', {
+    display: 'flex',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap'
+});
+
+export type OutputViewToggleProps = {
+    /** Current presentation mode. */
+    view: OutputViewMode;
+    onViewChange: (view: OutputViewMode) => void;
+};
+
+// Reusable List/Thumbs single-toggle control — shared by the Workflows OUTPUT
+// footer (workflow-scoped generations pane) and the Gallery footer (global
+// result assets). The displayed label names the CURRENT mode; clicking flips
+// to the other one, preserving the original FooterActions contract.
+export const OutputViewToggle: React.FC<OutputViewToggleProps> = ({ view, onViewChange }) => (
+    <Btn
+        className="sg-hover"
+        onClick={() => onViewChange(view === 'list' ? 'thumbs' : 'list')}
+        title={view === 'list' ? 'Switch to thumbnail grid view' : 'Switch to list view'}
+        data-testid="output-view-toggle"
+        style={{
+            padding: '3px 10px',
+            fontSize: theme.fontSize.xs,
+            fontWeight: 600
+        }}
+    >
+        {view === 'list' ? 'List' : 'Thumbs'}
+    </Btn>
+);
+
+export type GalleryFooterActionsProps = {
+    view: OutputViewMode;
+    onViewChange: (view: OutputViewMode) => void;
+};
+
+// Gallery footer intentionally shows ONLY the shared view toggle — the
+// editor-scoped +/pod/Auto generation controls live inside the asset viewer,
+// never in this footer.
+export const GalleryFooterActions: React.FC<GalleryFooterActionsProps> = ({ view, onViewChange }) => (
+    <FooterRow data-testid="gallery-footer">
+        <OutputViewToggle view={view} onViewChange={onViewChange} />
+    </FooterRow>
+);
 
 export type FooterActionsProps = {
     pods: PodEntry[];
@@ -61,23 +111,11 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
     // server-listed pod exists. The least-loaded choice is NOT computed here.
     const hasReadyPod = pods.length > 0;
     return (
-        <div style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' as const }}>
+        <FooterRow>
             {/* The list/thumbnail control belongs only to the OUTPUT page;
                 PROMPT and JSON use the footer space exclusively for generation actions. */}
             {contentTab === 'results' && (
-                <Btn
-                    className="sg-hover"
-                    onClick={() => onOutputViewChange(outputView === 'list' ? 'thumbs' : 'list')}
-                    title={outputView === 'list' ? 'Switch to thumbnail grid view' : 'Switch to list view'}
-                    data-testid="output-view-toggle"
-                    style={{
-                        padding: '3px 10px',
-                        fontSize: theme.fontSize.xs,
-                        fontWeight: 600
-                    }}
-                >
-                    {outputView === 'list' ? 'List' : 'Thumbs'}
-                </Btn>
+                <OutputViewToggle view={outputView} onViewChange={onOutputViewChange} />
             )}
 
             <div style={{ flex: '1 1 auto' }} />
@@ -162,6 +200,6 @@ export const FooterActions: React.FC<FooterActionsProps> = ({
                     Auto
                 </Btn>
             )}
-        </div>
+        </FooterRow>
     );
 };
