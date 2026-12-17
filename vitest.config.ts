@@ -1,6 +1,7 @@
 // Vitest config scoped to the comfy-dashboard distribution.
-// Uses jsdom environment for React component testing with global APIs.
+// Uses happy-dom environment for React component testing with global APIs.
 import { defineConfig } from 'vitest/config';
+import { fileURLToPath } from 'node:url';
 
 // Same define as vite.config.ts: vitest.config.ts takes precedence over
 // vite.config.ts under tests, so without this `__APP_BUILD_TIMESTAMP__` would
@@ -13,7 +14,8 @@ export default defineConfig({
         __APP_BUILD_TIMESTAMP__: JSON.stringify(BUILD_TIMESTAMP),
     },
     test: {
-        environment: 'jsdom',
+        setupFiles: [fileURLToPath(new URL('../../vitest.setup.ts', import.meta.url))],
+        environment: 'happy-dom',
         globals: true,
         include: ['src/**/*.{test,spec}.{ts,tsx}'],
         passWithNoTests: true,

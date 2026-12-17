@@ -1562,10 +1562,11 @@ describe('GenerateTextDialog message array', () => {
         expect(resolvedStyle(textarea, 'padding-right')).toBe('30px');
 
         expect(textarea.getAttribute('rows')).toBe('3');
-        // 3 visible rows (3 × 1.4em + 6px padding) up to 6 (6 × 1.4em + 6px).
+        // 3 visible rows (3 × 1.4em + 6px padding) up to 6 (6 × 1.4em + 6px);
+        // happy-dom resolves 1.4em against the field's 10px font-size.
         const styles = window.getComputedStyle(textarea);
-        expect(styles.minHeight).toBe('calc(4.2em + 6px)');
-        expect(styles.maxHeight).toBe('calc(8.4em + 6px)');
+        expect(styles.minHeight).toBe('calc(3 * 14px + 6px)');
+        expect(styles.maxHeight).toBe('calc(6 * 14px + 6px)');
     });
 });
 
