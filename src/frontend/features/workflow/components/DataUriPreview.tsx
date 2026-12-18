@@ -12,7 +12,7 @@
 
 import React from 'react';
 import styled from '@emotion/styled';
-import { CloseIcon } from '@rightless/icons';
+import { CloseIcon, ImageIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
 import { parseBase64DataUri } from './utils';
 
@@ -79,28 +79,6 @@ export function resolveDataUriPreviewSource(value: string): DataUriPreviewSource
     }
     return { kind: 'image', src: text };
 }
-
-// Inline SVG picture glyph for the preview trigger (the shared icon package
-// has no image glyph) — decorative, the button owns the accessible name.
-const ImageGlyph: React.FC = () => (
-    <svg
-        data-icon="image"
-        width={14}
-        height={14}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-        focusable="false"
-    >
-        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-        <circle cx="8.5" cy="8.5" r="1.5" />
-        <path d="m21 15-5-5L5 21" />
-    </svg>
-);
 
 // Compact trigger matching the row's other ghost controls. alignSelf keeps the
 // icon at the field's top-left corner when the textarea is four lines tall.
@@ -336,7 +314,9 @@ export const DataUriImagePreview: React.FC<DataUriImagePreviewProps> = ({ value,
                 aria-label="Preview image"
                 data-testid={testId ? `${testId}-preview` : undefined}
             >
-                <ImageGlyph />
+                {/* Picture glyph from @rightless/icons at the trigger's 14px edge —
+                    decorative; the button owns the accessible name. */}
+                <ImageIcon size={14} />
             </PreviewButton>
             {open && (
                 <DataUriImagePreviewDialog

@@ -8,6 +8,7 @@
 
 import React from 'react';
 import styled from '@emotion/styled';
+import { ImageIcon, WorkflowsIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
 import type { WorkflowMeta } from '../../../api';
 import { EmptyHint } from './ui';
@@ -20,52 +21,13 @@ const SidebarPanel = styled('div')({
     overflow: 'hidden'
 });
 
-// Local stroke glyphs for the top-level navigation (the shared icon package
-// has no gallery/image glyph; Workflows uses a simple stacked-rows glyph).
-// Both SVGs are decorative — their buttons carry aria-label + title.
-const GalleryNavGlyph: React.FC = () => (
-    <svg
-        data-icon="gallery"
-        width={16}
-        height={16}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-        focusable="false"
-    >
-        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-        <circle cx="8.5" cy="8.5" r="1.5" />
-        <path d="m21 15-5-5L5 21" />
-    </svg>
-);
-
-const WorkflowsNavGlyph: React.FC = () => (
-    <svg
-        data-icon="workflows"
-        width={16}
-        height={16}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-        focusable="false"
-    >
-        <rect x="3" y="4" width="18" height="4" rx="1" ry="1" />
-        <rect x="3" y="10" width="18" height="4" rx="1" ry="1" />
-        <rect x="3" y="16" width="18" height="4" rx="1" ry="1" />
-    </svg>
-);
-
 // Top-level page navigation sits ABOVE the "Workflows" heading: Gallery opens
 // the asset viewer page and Workflows returns to the workflow editor page.
 // Active state uses the dashboard's accent ring/soft fill convention.
+// Both nav glyphs come from @rightless/icons (ImageIcon replaces the local
+// gallery SVG, WorkflowsIcon the local stacked-rows SVG) at their original 16px
+// edge; the shell keeps them decorative (aria-hidden) while the buttons carry
+// aria-label + title. The package's data-icon hooks are "image"/"workflows".
 const SidebarNav = styled('div')({
     display: 'flex',
     flexDirection: 'row',
@@ -258,7 +220,7 @@ export const WorkflowSidebar: React.FC<WorkflowSidebarProps> = ({
                     data-testid="sidebar-nav-gallery"
                     data-active={activePage === 'gallery' ? 'true' : 'false'}
                 >
-                    <GalleryNavGlyph />
+                    <ImageIcon size={16} />
                 </SidebarNavButton>
                 <SidebarNavButton
                     type="button"
@@ -270,7 +232,7 @@ export const WorkflowSidebar: React.FC<WorkflowSidebarProps> = ({
                     data-testid="sidebar-nav-workflows"
                     data-active={activePage === 'workflows' ? 'true' : 'false'}
                 >
-                    <WorkflowsNavGlyph />
+                    <WorkflowsIcon size={16} />
                 </SidebarNavButton>
             </SidebarNav>
             <SidebarHeader data-testid="workflow-sidebar-heading">

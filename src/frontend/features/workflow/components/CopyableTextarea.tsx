@@ -20,84 +20,16 @@
 // never share a column. It is icon-only — the accessible name lives on the
 // button via `generateLabel`. The textarea's reserved padding accounts for the
 // controls; copy-only fields keep the original single-button layout and
-// padding. `@rightless/icons` has no wand export, so a small local SVG follows
-// the PasteGlyph precedent instead of adding a dependency for one icon.
+// padding. Every corner glyph (paste / wand / stop) is imported from
+// `@rightless/icons`; the icon shell's defaults already match the 12px
+// stroke-family conventions these buttons used (24-unit viewBox, round caps,
+// currentColor, aria-hidden), so only `size` is passed.
 
 import React from 'react';
 import styled from '@emotion/styled';
-import { CheckIcon, CopyIcon } from '@rightless/icons';
+import { CheckIcon, CopyIcon, PasteIcon, StopIcon, WandIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
 import { AutoGrowTextarea, type AutoGrowTextareaProps } from './AutoGrowTextarea';
-
-// Clipboard glyph for the paste mode of the shared corner control. Kept local
-// (the shared icon package has no paste glyph) and pinned on data-icon so
-// tests and styling can identify it.
-const PasteGlyph: React.FC = () => (
-    <svg
-        data-icon="paste"
-        width={12}
-        height={12}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-        focusable="false"
-    >
-        <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
-        <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
-    </svg>
-);
-
-// Wand glyph for the generation action of the shared corner cluster. Kept
-// local (the shared icon package has no wand export) and pinned on data-icon so
-// tests and styling can identify it. Geometry follows Lucide's wand-sparkles
-// stroke icon (24px viewBox, rendered at 12px like the sibling corner glyphs):
-//   - path 1 is ONE long rounded shaft/handle running from the bottom-left to
-//     the top-right — the dominant shape, so the icon reads as a wand instead
-//     of the old diamond/gem silhouette;
-//   - path 2 holds the short shine slash plus three plus-shaped sparkles that
-//     surround the shaft (merged into one path to keep the two-path structure).
-// The SVG is decorative (the button owns the accessible name).
-const WandGlyph: React.FC = () => (
-    <svg
-        data-icon="wand"
-        width={12}
-        height={12}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-        focusable="false"
-    >
-        <path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z" />
-        <path d="m14 7 3 3M5 6v4M7 8H3M19 14v4M21 16h-4M10 2v2M11 3H9" />
-    </svg>
-);
-
-// Stop glyph for the SAME corner control while a field-directed generation is
-// streaming: the wand becomes the stop control so a click aborts and keeps the
-// text streamed so far. A filled square is the conventional "stop" silhouette
-// and needs no text alongside the icon.
-const StopGlyph: React.FC = () => (
-    <svg
-        data-icon="stop"
-        width={12}
-        height={12}
-        viewBox="0 0 24 24"
-        fill="currentColor"
-        stroke="none"
-        aria-hidden="true"
-        focusable="false"
-    >
-        <rect x="6" y="6" width="12" height="12" rx="2" ry="2" />
-    </svg>
-);
 
 /** How long a successful copy keeps its check glyph before the icon returns. */
 export const COPY_FEEDBACK_MS = 1000;
@@ -421,12 +353,14 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
                     data-paste={pasteMode ? 'true' : 'false'}
                     data-testid={copyTestId}
                 >
-                    {pasteMode ? <PasteGlyph /> : copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                    {pasteMode ? <PasteIcon size={12} /> : copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                 </CornerButton>
             </CornerTopRight>
             {/* The wand generation action owns the BOTTOM-right corner. While a
                 field-directed generation streams it becomes the stop control
-                (same position, stop glyph); the caller's onGenerate aborts. */}
+                (same position, StopIcon — normalized to the shared stroke-family
+                square instead of the old filled rect); the caller's onGenerate
+                aborts. */}
             {onGenerate && (
                 <CornerBottomRight data-testid={generateTestId ? `${generateTestId}-corner` : undefined}>
                     <CornerButton
@@ -437,7 +371,7 @@ export const CopyableTextarea: React.FC<CopyableTextareaProps> = ({
                         data-generating={generateStreaming ? 'true' : 'false'}
                         data-testid={generateTestId}
                     >
-                        {generateStreaming ? <StopGlyph /> : <WandGlyph />}
+                        {generateStreaming ? <StopIcon size={12} /> : <WandIcon size={12} />}
                     </CornerButton>
                 </CornerBottomRight>
             )}

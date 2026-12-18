@@ -12,9 +12,10 @@
 
 import React from 'react';
 import styled from '@emotion/styled';
-// Inline SVG glyphs from the workspace icon package — the base64 clear (✕)
-// and JSON-editor done/invalid (▾ / ✕) controls
-import { ChevronDownIcon, CloseIcon } from '@rightless/icons';
+// Inline SVG glyphs from the workspace icon package — the base64 clear (✕),
+// JSON-editor done/invalid (▾ / ✕) controls and the Data URI asset trigger's
+// picture (🖼) glyph
+import { ChevronDownIcon, CloseIcon, ImageIcon } from '@rightless/icons';
 import { theme } from '../../../styles';
 import { resolveBaseUrl } from '../../../config';
 import type { WidgetDef } from '@presource/comfy';
@@ -234,29 +235,6 @@ const FieldStreamStatus = styled('div')({
     pointerEvents: 'none' as const
 });
 
-// Inline picture glyph for the Data URI asset trigger (local convention —
-// @rightless/icons has no image/gallery glyph). Decorative: the button owns
-// the accessible name via aria-label/title.
-const ImageAssetGlyph: React.FC = () => (
-    <svg
-        data-icon="image"
-        width={12}
-        height={12}
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={2}
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-        focusable="false"
-    >
-        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-        <circle cx="8.5" cy="8.5" r="1.5" />
-        <path d="m21 15-5-5L5 21" />
-    </svg>
-);
-
 /**
  * Gallery asset selector action for the Data URI field.
  *
@@ -267,6 +245,10 @@ const ImageAssetGlyph: React.FC = () => (
  * to the global image asset list and copies the selected asset's bytes as a
  * complete inline `data:<mime>;base64,<payload>` string through onDataUri —
  * never an asset route, stored file: value or URL.
+ *
+ * The trigger's picture glyph is `ImageIcon` from @rightless/icons at the old
+ * local glyph's 12px edge — decorative, since the button owns the accessible
+ * name via aria-label/title.
  */
 const DataUriImageActions: React.FC<{
     onDataUri: (dataUri: string) => void;
@@ -286,7 +268,7 @@ const DataUriImageActions: React.FC<{
                 aria-label="Choose image asset"
                 data-testid={testId ? `${testId}-asset` : undefined}
             >
-                <ImageAssetGlyph />
+                <ImageIcon size={12} />
             </DataUriAction>
             {pickerOpen && (
                 <AssetPickerDialog

@@ -141,7 +141,10 @@ describe('WorkflowSidebar top-level navigation', () => {
         expect(gallery.getAttribute('title')).toBe('Open Gallery');
         expect(gallery.getAttribute('aria-current')).toBe('page');
         expect(gallery.getAttribute('data-active')).toBe('true');
-        expect(gallery.querySelector('svg[data-icon="gallery"]')).not.toBeNull();
+        // The nav glyphs are @rightless/icons exports, so the machine hook is
+        // the package's own name ("image"), not the old local "gallery".
+        expect(gallery.querySelector('svg[data-icon="image"]')).not.toBeNull();
+        expect(gallery.querySelector('svg[data-icon="gallery"]')).toBeNull();
         expect(workflows.getAttribute('aria-label')).toBe('Workflows');
         expect(workflows.getAttribute('title')).toBe('Back to Workflows');
         expect(workflows.getAttribute('aria-current')).toBeNull();

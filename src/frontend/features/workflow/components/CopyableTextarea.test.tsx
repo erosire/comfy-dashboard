@@ -11,6 +11,10 @@
 // accessible name on the button, the textarea reserves room for both only when
 // generation exists, and the wand's exact path data is a canonical diagonal
 // shaft + sparkles (never the old diamond/gem silhouette).
+//
+// Every corner glyph (paste / check / copy / wand / stop) is an
+// `@rightless/icons` export — the stop pin documents the filled-rect → stroke-
+// square normalization the shared StopIcon brings with it.
 
 import React from 'react';
 import { act } from 'react-dom/test-utils';
@@ -344,5 +348,55 @@ describe('CopyableTextarea generation action', () => {
         expect(writeText).toHaveBeenCalledWith('prompt value');
         expect(copyButton.getAttribute('aria-label')).toBe('Copied');
         expect(onGenerate).toHaveBeenCalledTimes(1);
+    });
+
+    it('swaps the wand for the shared stroke-square stop icon while streaming', () => {
+        act(() =>
+            root.render(
+                <CopyableTextarea
+                    value="prompt value"
+                    onChange={() => undefined}
+                    data-testid="copy-field"
+                    copyTestId="copy-field-button"
+                    onGenerate={() => undefined}
+                    generateLabel="Stop generation"
+                    generateTestId="copy-field-generate"
+                    generateStreaming
+                />
+            )
+        );
+
+        const button = container.querySelector<HTMLButtonElement>(
+            '[data-testid="copy-field-generate"]'
+        )!;
+        const stop = button.querySelector<SVGSVGElement>('svg[data-icon="stop"]')!;
+
+        expect(stop).not.toBeNull();
+        // The wand is gone and the control reports the streaming state.
+        expect(button.querySelector('svg[data-icon="wand"]')).toBeNull();
+        expect(button.getAttribute('data-generating')).toBe('true');
+
+        // @rightless/icons' StopIcon normalizes the old FILLED rect to the
+        // family stroke square: 12px edge, 24-unit grid, stroke-only geometry in
+        // currentColor with a single rx=1 square — no fill, no stroke override.
+        expect(stop.getAttribute('width')).toBe('12');
+        expect(stop.getAttribute('height')).toBe('12');
+        expect(stop.getAttribute('viewBox')).toBe('0 0 24 24');
+        expect(stop.getAttribute('fill')).toBe('none');
+        expect(stop.getAttribute('stroke')).toBe('currentColor');
+        expect(stop.getAttribute('stroke-width')).toBe('2');
+        const rect = stop.querySelector('rect')!;
+        expect([...rect.attributes].map((attr) => [attr.name, attr.value])).toEqual([
+            ['x', '6'],
+            ['y', '6'],
+            ['width', '12'],
+            ['height', '12'],
+            ['rx', '1'],
+            ['fill', 'none'],
+            ['stroke', 'currentColor'],
+            ['stroke-width', '2'],
+            ['stroke-linecap', 'round'],
+            ['stroke-linejoin', 'round']
+        ]);
     });
 });
